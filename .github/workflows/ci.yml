@@ -68,7 +68,8 @@ jobs:
       # The workspace already denies warnings via [workspace.lints]; the flag keeps that explicit.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # #[ignore]d tests (real herdr, helper children) are never run here.
-      - run: cargo test --workspace --locked
+      # --no-fail-fast: one run reports every crate's failures, not just the first's.
+      - run: cargo test --workspace --locked --no-fail-fast
 
       # Keep only third-party dependency artifacts: workspace crates rebuild every run anyway.
       - name: Save cargo cache
