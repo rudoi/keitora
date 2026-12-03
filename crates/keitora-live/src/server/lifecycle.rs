@@ -161,10 +161,12 @@ fn from_herdr(e: HerdrError) -> ServerError {
 
 // ---- home -------------------------------------------------------------------
 
-/// Whether `a` is, holds, or lies under `b`.
+/// Whether `a` is, holds, or lies under `b`: as written, or where they are on disk (one
+/// spelled with an 8.3 short name, a link or another case is still the same folder).
 pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
-    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
-    is_under(&a, &b) || is_under(&b, &a)
+    use keitora_tasks::path_key::under;
+    let (ta, tb) = (a.to_string_lossy(), b.to_string_lossy());
+    is_under(&ta, &tb) || is_under(&tb, &ta) || under(a, b) || under(b, a)
 }
 
 /// What a server's home serves: a pane only in one of the `allowed` worktrees (or an agent

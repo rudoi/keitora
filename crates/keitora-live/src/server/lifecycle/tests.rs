@@ -647,6 +647,20 @@ fn a_pane_launch_s_herdr_paths_point_inside_the_server_s_herdr_home() {
     }
 }
 
+// A live home spelled with its 8.3 short name (as `%TEMP%` is on some machines) is still
+// the same folder. Where the volume makes no short names the two spellings are one.
+#[test]
+fn an_overlap_is_seen_through_a_short_name() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let long = tmp.path().join("a long folder name");
+    std::fs::create_dir_all(long.join("inner")).unwrap();
+    let short = PathBuf::from(keitora_tasks::short_path(&long.to_string_lossy()));
+    assert!(overlaps(&short, &long.join("inner")));
+    assert!(overlaps(&long.join("inner"), &short));
+    assert!(overlaps(&short, &long));
+    assert!(!overlaps(&short, &tmp.path().join("other")));
+}
+
 #[test]
 fn the_home_refuses_live_homes_and_a_relative_data_folder() {
     let sb = test_home();
