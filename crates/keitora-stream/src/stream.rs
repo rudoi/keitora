@@ -155,12 +155,15 @@ impl History {
 
     /// Takes a chunk: `false` if it answers nothing in flight or is stale.
     fn take(&mut self, chunk: &HistoryChunk) -> bool {
-        if self.in_flight != Some(chunk.before_row) {
+        // A request in flight is always of this epoch (a renumbering forgets the
+        // rest), so a chunk of another epoch answers a forgotten one, even when it
+        // names the same row: the request in flight still waits for its own reply.
+        if chunk.history_epoch != self.epoch || self.in_flight != Some(chunk.before_row) {
             // A reply to a request that was forgotten: not wanted any more.
             return false;
         }
         self.in_flight = None;
-        if chunk.history_epoch != self.epoch || self.next_before != Some(chunk.before_row) {
+        if self.next_before != Some(chunk.before_row) {
             return false;
         }
         self.next_before = Some(chunk.first_row);

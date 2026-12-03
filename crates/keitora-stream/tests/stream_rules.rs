@@ -343,6 +343,42 @@ fn stale_history_chunk_is_dropped_after_a_resize() {
     assert_eq!(server.history_requests()[1].0, first_row);
 }
 
+// The stale chunk arriving after the renumbering Snapshot, when the new fill
+// asks for the same row: the stale reply doesn't stand in for the new request,
+// so the stream asks once and waits for its own answer.
+#[test]
+fn a_stale_chunk_naming_the_same_row_does_not_answer_the_new_fill() {
+    let server = MemServer::new(common::SIZE);
+    server.history(2000, 1500, 300);
+    server.hold_history(true);
+    let (stream, _screen, _) = connected(&server, 1500);
+    wait_until("the first fill request", || {
+        server.history_requests().len() == 1
+    });
+    server.event(StreamEvent::Resize {
+        cols: 100,
+        rows: 30,
+        cell_width_px: 0,
+        cell_height_px: 0,
+    });
+    wait_until("the new fill request", || {
+        server.history_requests().len() == 2
+    });
+    let [old, new] = server.history_requests()[..] else {
+        unreachable!()
+    };
+    assert_eq!(old.0, new.0, "the case: both ask for the same row");
+    // The held first request's chunk, of the old epoch.
+    assert!(server.answer_history());
+    common::settle(&server, &stream);
+    assert_eq!(
+        server.history_requests().len(),
+        2,
+        "the stale chunk made the stream ask again: {:?}",
+        server.history_requests()
+    );
+}
+
 // A confirmed resize renumbers the server's history, so the stream asks for
 // one Snapshot to number it again and older history can be fetched after it.
 // While a newer request is pending (a drag) it waits: one Snapshot for the
