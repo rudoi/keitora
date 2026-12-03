@@ -5837,6 +5837,9 @@ relay_url = \"https://relay.example\"
 
     #[test]
     fn resolve_from_registered_worktree_uses_main_root_db_path() {
+        // `resolve_in` reads $KEITORA_PROJECT first, which other tests set under the lock.
+        let mut env = EnvOverride::lock();
+        env.remove("KEITORA_PROJECT");
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
 
