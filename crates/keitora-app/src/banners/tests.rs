@@ -368,7 +368,7 @@ fn install_from_the_release_channel_commits_the_verified_installer(cx: &mut Test
     // committed for `main` to start after the quit.
     if cfg!(target_os = "macos") {
         assert_eq!(pending.take_committed(), None);
-        assert_eq!(runner.runs(), vec![InstallCommand::nsis(&installer)]);
+        assert_eq!(runner.runs(), vec![InstallCommand::reopen(&installer)]);
     } else {
         assert_eq!(
             pending.take_committed(),
