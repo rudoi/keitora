@@ -1,0 +1,433 @@
+{
+  "about": "Committed baselines for the GPUI perf harness (scripts/perf.ps1, tools/keitora-perf/README.md). One value per suite and metric: the median of the harness's runs on the local trunk, on the machine described under 'machine' (release build, Windows 11, mock backend). 'historical' is an earlier recording of the same measurement, kept for reference only; the gate never reads it. Times in ms, memory in MiB (private working set), CPU in percent of one core.",
+  "threshold_pct": 10,
+  "suites": {
+    "rail-startup-normal": {
+      "startup.first_frame_ms": {
+        "value": 350.382,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 317.044,
+        "historical_source": "perf-rail.json startup.normal (median of 5)"
+      },
+      "startup.loaded_ms": {
+        "value": 324.087,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 300.045,
+        "historical_source": "perf-rail.json startup.normal (median of 5)"
+      },
+      "memory_after_load.private_working_set_mib": {
+        "value": 26.65,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 24.8,
+        "historical_source": "perf-rail.json startup.normal (median of 5)"
+      }
+    },
+    "rail-startup-large": {
+      "startup.first_frame_ms": {
+        "value": 338.637,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 323.728,
+        "historical_source": "perf-rail.json startup.large (median of 5)"
+      },
+      "startup.loaded_ms": {
+        "value": 311.518,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 303.124,
+        "historical_source": "perf-rail.json startup.large (median of 5)"
+      },
+      "memory_after_load.private_working_set_mib": {
+        "value": 29.95,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 28.3,
+        "historical_source": "perf-rail.json startup.large (median of 5)"
+      }
+    },
+    "focus-startup-large": {
+      "startup.first_frame_ms": {
+        "value": 344.126,
+        "source": "keitora-perf bb182562, median of 10 runs"
+      },
+      "startup.loaded_ms": {
+        "value": 314.039,
+        "source": "keitora-perf bb182562, median of 10 runs"
+      },
+      "memory_after_load.private_working_set_mib": {
+        "value": 30.65,
+        "source": "keitora-perf bb182562, median of 10 runs"
+      }
+    },
+    "rail-live-large": {
+      "live.cpu_percent_of_one_core": {
+        "value": 4.685,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 14.76,
+        "historical_source": "perf-rail.json live.large-all-t250-pulse (older large scenario: 96 lanes; 20 s window; one run)"
+      },
+      "live.group_renders_per_s": {
+        "value": 20.38,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 161.35,
+        "historical_source": "perf-rail.json live.large-all-t250-pulse (older large scenario: 96 lanes; 20 s window; one run)"
+      },
+      "tick_cost.apply.p50_ms": {
+        "value": 0.028,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 0.14,
+        "historical_source": "perf-rail.json live.large-all-t250-pulse (older large scenario: 96 lanes; 20 s window; one run)"
+      },
+      "tick_cost.draw.p50_ms": {
+        "value": 0.697,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 0.545,
+        "historical_source": "perf-rail.json live.large-all-t250-pulse (older large scenario: 96 lanes; 20 s window; one run)"
+      },
+      "tick_cost.draw.p95_ms": {
+        "value": 8.074,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 6.107,
+        "historical_source": "perf-rail.json live.large-all-t250-pulse (older large scenario: 96 lanes; 20 s window; one run)"
+      },
+      "memory_after_live.private_working_set_mib": {
+        "value": 39.25,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 35.5,
+        "historical_source": "perf-rail.json live.large-all-t250-pulse (older large scenario: 96 lanes; 20 s window; one run)"
+      }
+    },
+    "rail-idle-reduced": {
+      "live.cpu_percent_of_one_core": {
+        "value": 0.16,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 2.03,
+        "historical_source": "perf-rail.json live.large-all-t0-reduced (older large scenario: 96 lanes; 20 s window; one run)"
+      }
+    },
+    "focus-live-large": {
+      "live.cpu_percent_of_one_core": {
+        "value": 5.07,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 16.41,
+        "historical_source": "perf-shell-rail.json live.large-all-t250-pulse.after (20 s window; one run)"
+      },
+      "live.group_renders_per_s": {
+        "value": 20.38,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 144.59,
+        "historical_source": "perf-shell-rail.json live.large-all-t250-pulse.after (20 s window; one run)"
+      },
+      "tick_cost.apply.p50_ms": {
+        "value": 0.029,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 0.296,
+        "historical_source": "perf-shell-rail.json live.large-all-t250-pulse.after (20 s window; one run)"
+      },
+      "tick_cost.draw.p50_ms": {
+        "value": 0.934,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 1.082,
+        "historical_source": "perf-shell-rail.json live.large-all-t250-pulse.after (20 s window; one run)"
+      },
+      "tick_cost.draw.p95_ms": {
+        "value": 8.864,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 10.595,
+        "historical_source": "perf-shell-rail.json live.large-all-t250-pulse.after (20 s window; one run)"
+      },
+      "memory_after_live.private_working_set_mib": {
+        "value": 40.0,
+        "source": "keitora-perf bb182562, median of 10 runs",
+        "historical": 40.1,
+        "historical_source": "perf-shell-rail.json live.large-all-t250-pulse.after (20 s window; one run)"
+      }
+    },
+    "board": {
+      "startup.first_frame_ms": {
+        "value": 355.36,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 399.235,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "memory_after_settle.private_working_set_mib": {
+        "value": 39.4,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 42.4,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "redraw_breakdown.roots_only.p50_ms": {
+        "value": 0.601,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 0.786,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "redraw_breakdown.one_row.p50_ms": {
+        "value": 0.815,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 1.032,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "redraw_breakdown.open_lane.p50_ms": {
+        "value": 1.689,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 2.03,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "redraw_breakdown.whole_window.p50_ms": {
+        "value": 6.829,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 8.083,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "tasks_changed.draw.p50_ms": {
+        "value": 2.154,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 2.608,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "drag.per_move.draw.p50_ms": {
+        "value": 8.869,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 9.699,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "drag.per_move_board_notifies_only.retarget_and_draw.p50_ms": {
+        "value": 0.802,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 1.128,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "dispatch_menu.open_and_draw.p50_ms": {
+        "value": 9.624,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 10.443,
+        "historical_source": "perf-board.json summary (median of 5)"
+      },
+      "tag_filter.key_and_draw.p50_ms": {
+        "value": 2.526,
+        "source": "keitora-perf 468e20a3, median of 10 runs",
+        "historical": 3.548,
+        "historical_source": "perf-board.json summary (median of 5)"
+      }
+    },
+    "rail-drag": {
+      "frame_deltas.p50_ms": {
+        "value": 4.134,
+        "source": "keitora-perf 5396b67, median of 5 runs",
+        "historical": 4.16,
+        "historical_source": "docs/history/FRICTION.md drag perf (release, two runs; midpoint of the reported range)"
+      },
+      "frame_deltas.p95_ms": {
+        "value": 5.471,
+        "source": "keitora-perf 5396b67, median of 5 runs",
+        "historical": 4.685,
+        "historical_source": "docs/history/FRICTION.md drag perf (release, two runs; midpoint of the reported range)"
+      },
+      "draw.p50_ms": {
+        "value": 1.411,
+        "source": "keitora-perf 5396b67, median of 5 runs",
+        "historical": 1.16,
+        "historical_source": "docs/history/FRICTION.md drag perf (release, two runs; midpoint of the reported range)"
+      },
+      "draw.p95_ms": {
+        "value": 1.868,
+        "source": "keitora-perf 5396b67, median of 5 runs",
+        "historical": 1.315,
+        "historical_source": "docs/history/FRICTION.md drag perf (release, two runs; midpoint of the reported range)"
+      }
+    },
+    "focus-typing-mock": {
+      "runs[repeat=0].hops.frame_read_to_painted.p50": {
+        "value": 2.395,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.frame_read_to_painted.p95": {
+        "value": 4.835,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.t0_to_painted.p50": {
+        "value": 2.537,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.ui_applied_to_render.p50": {
+        "value": 0.56,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.ui_render_to_presented.p50": {
+        "value": 0.894,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.ui_presented_to_painted.p50": {
+        "value": 0.737,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.ui_read_to_vblank.p50": {
+        "value": 3.592,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.ui_read_to_target.p50": {
+        "value": 7.657,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.ui_read_to_target.p95": {
+        "value": 9.592,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.ui_read_to_presented.p50": {
+        "value": 1.527,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      },
+      "runs[repeat=0].hops.ui_read_to_presented.p95": {
+        "value": 2.089,
+        "source": "keitora-perf 0196f9a, median of 10 runs",
+        "present": "eager"
+      }
+    },
+    "focus-smoke-mock": {
+      "lanes[lane=1].select_search.select_copy.move_to_paint_ms.p50": {
+        "value": 8.22,
+        "source": "keitora-perf 5396b67, median of 5 runs"
+      },
+      "lanes[lane=1].select_search.select_copy.move_to_paint_ms.p95": {
+        "value": 9.4,
+        "source": "keitora-perf 5396b67, median of 5 runs"
+      },
+      "lanes[lane=1].select_search.search.older.jump_to_highlight_ms": {
+        "value": 45.86,
+        "source": "keitora-perf 5396b67, median of 5 runs"
+      }
+    },
+    "diff": {
+      "open.to_file_painted.p50_ms": {
+        "value": 13.057,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "open.to_tree.p50_ms": {
+        "value": 11.462,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "memory_after_settle.private_working_set_mib": {
+        "value": 43.65,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "select.draw.p50_ms": {
+        "value": 2.732,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "scroll.inline.draw.p50_ms": {
+        "value": 2.848,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "scroll.sbs.draw.p50_ms": {
+        "value": 2.898,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "scroll.sbs.draw.p95_ms": {
+        "value": 4.168,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "toggle.draw.p50_ms": {
+        "value": 3.045,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "redraw.whole_window.p50_ms": {
+        "value": 3.876,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "remeasure.draw_ms": {
+        "value": 3.394,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      },
+      "jump_end.draw_ms": {
+        "value": 3.258,
+        "source": "keitora-perf 8c69ba7a-dirty, median of 10 runs"
+      }
+    },
+    "rail-idle-pulsing": {
+      "live.group_renders_per_s": {
+        "value": 0.0,
+        "source": "keitora-perf bb182562, median of 10 runs"
+      },
+      "live.cpu_percent_of_one_core": {
+        "value": 2.89,
+        "source": "keitora-perf bb182562, median of 10 runs"
+      },
+      "live.presents_per_s": {
+        "value": 14.99,
+        "source": "keitora-perf bb182562, median of 10 runs"
+      }
+    },
+    "all-surfaces": {
+      "memory_all_surfaces.private_working_set_mib": {
+        "value": 40.55,
+        "source": "keitora-perf bb182562, median of 10 runs"
+      },
+      "board.first_show_ms": {
+        "value": 35.15,
+        "source": "keitora-perf bb182562, median of 10 runs"
+      }
+    },
+    "focus-typing-isolated-patched": {
+      "runs[repeat=0].hops.ui_read_to_presented.p50": {
+        "value": 1.41,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.ui_read_to_presented.p95": {
+        "value": 1.988,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.frame_read_to_painted.p50": {
+        "value": 2.494,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.frame_read_to_painted.p95": {
+        "value": 4.856,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.t0_to_painted.p50": {
+        "value": 2.904,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.ui_applied_to_render.p50": {
+        "value": 0.515,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.ui_render_to_presented.p50": {
+        "value": 0.874,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.ui_presented_to_painted.p50": {
+        "value": 0.982,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.ui_read_to_vblank.p50": {
+        "value": 3.43,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.ui_read_to_target.p50": {
+        "value": 5.293,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.ui_read_to_target.p95": {
+        "value": 9.12,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      },
+      "runs[repeat=0].hops.stdin_to_echo_frame.p50": {
+        "value": 0.282,
+        "source": "keitora-perf a8d0e031-dirty, median of 10 runs"
+      }
+    }
+  },
+  "machine": {
+    "logical_cpus": 32,
+    "refresh_interval_ms": 4.167
+  }
+}

@@ -1,7 +1,7 @@
 //! Factory function for constructing a [`TaskBackend`] from a [`ProjectConfig`].
 //!
-//! This is the single, canonical entry point for opening a backend — both the GUI
-//! (`src-tauri`) and the CLI (`keitora-cli`) should call `open_backend` rather than
+//! This is the single, canonical entry point for opening a backend — both the app
+//! and the CLI (`keitora-cli`) should call `open_backend` rather than
 //! constructing a [`SqliteBackend`] directly, so that future backend kinds (e.g.
 //! `"github"`) slot in without touching call sites.
 
@@ -112,6 +112,7 @@ mod tests {
     /// old unknown-kind message.
     #[test]
     fn factory_github_is_a_real_kind() {
+        let _env = crate::test_env::EnvOverride::isolated();
         let f = NamedTempFile::new().unwrap();
         let mut cfg = project_config_with(f.path().to_str().unwrap(), "github");
         // Point root at a non-repo temp dir so git-remote resolution fails

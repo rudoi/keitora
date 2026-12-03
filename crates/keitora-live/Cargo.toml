@@ -1,0 +1,67 @@
+[package]
+name = "keitora-live"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The live Keitora world: every Surface over Keitora's backend core on the one home a run is on, the herdr server module and the first-run migration."
+
+[features]
+# Lets another crate's tests bind sessions on a `SessionMap` (the backend alone does at run
+# time).
+test-support = []
+
+[dependencies]
+# Latest-release lookups for the agent update checks, over the same HTTP stack as the
+# GPUI updater.
+chrono = "0.4"
+dirs = "6"
+futures = "0.3"
+keitora-core = { path = "../keitora-core" }
+keitora-tasks = { path = "../keitora-tasks" }
+# The herdr variables a dependency probe never inherits (the terminal's own rule).
+keitora-terminal = { path = "../keitora-terminal" }
+keitora-surfaces = { path = "../keitora-surfaces" }
+# The first-run migration reads the desktop app's WebKit localStorage copies (macOS); the
+# tests also age a dispatch request row past the expiry, as only the store's own tests can.
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# The server module: a pane's byte stream port, its exit signal and its start log line.
+keitora-stream = { path = "../keitora-stream" }
+async-channel = "2"
+log = "0.4"
+
+# The flow guard holds a vetted exe open and reads its final path by handle.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+# The server's process, pipe, Job and registry work.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+keitora-core = { path = "../keitora-core", features = ["test-support"] }
+keitora-tasks = { path = "../keitora-tasks", features = ["live-path-guard"] }
+keitora-surfaces = { path = "../keitora-surfaces", features = ["contract"] }
+# The Demo world's pane feed, which the session map's feed must agree with.
+keitora-demo = { path = "../keitora-demo" }
+# The canary runs the contract over the test host.
+keitora-live = { path = ".", features = ["test-support"] }
+# Tests run on Test homes.
+keitora-test-home = { path = "../../tools/keitora-test-home" }
+tempfile = "3"
+
+# Test junctions through the file system API, never a shell.
+[target.'cfg(windows)'.dev-dependencies]
+junction = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,217 @@
+# Packaging the app
+
+There is one identity. `pwsh scripts/bundle.ps1` bundles the app (`keitora-app`) for release
+on the machine it runs on, under the **Tauri Keitora's own identity**, so its installer replaces a
+Tauri install in place and an installed Tauri Keitora updates itself into it. That the Tauri
+updater finds and accepts these files is proved by the frozen oracle,
+`tools/keitora-bundle/tests/tauri_updater.rs` (ADR 0002).
+
+## How a release is built
+
+
+| | |
+|---|---|
+| Product name | `Keitora` |
+| Identifier / AppUserModelID | `com.keitora.dispatch` (= `shell::identity::APP_ID`) |
+| Install folder (per user) | `%LOCALAPPDATA%\Keitora` |
+| Uninstall key | `HKCU\…\Uninstall\Keitora` |
+| Data | `%LOCALAPPDATA%\com.keitora.dispatch` |
+| Log | `%LOCALAPPDATA%\com.keitora.dispatch\logs\keitora-app-live.log` |
+| Version | the app crate's (`crates/keitora-app/Cargo.toml`), above the last Tauri release, 0.5.2 |
+| Exe | `keitora-app.exe`, the Tauri app's own name |
+| Published names | `Keitora_<v>_x64-setup.exe` with its `.sig` (and `Keitora.app.tar.gz` with its `.sig` from a macOS bundle; macOS releases are paused) |
+
+The installer stops the old `keitora-app.exe`, replaces it in place, and drops Tauri's top-level
+Start-menu shortcut. Its uninstaller removes only named files and `herdr\`, and never `bin\` (the managed
+CLI). User-facing text names the app "Keitora" (`keitora_surfaces::brand`).
+
+**Taskbar pins keep working.** The new exe has the Tauri app's name and install folder, so a
+pin, a Start-menu or desktop shortcut and the uninstall key made for the Tauri app all point at
+it after the update.
+
+The script runs `keitora-bundle` (crate `tools/keitora-bundle`), which uses
+[cargo-packager](https://github.com/crabnebula-dev/cargo-packager) **as a library**, pinned in
+`Cargo.lock` (0.11.8): there is nothing to install first. It:
+
+1. builds `keitora-app` in release (default features; Windows release builds need `fxc.exe`, found
+   through the Windows SDK or `GPUI_FXC_PATH`),
+2. on Windows, refuses an exe without the app icon at resource 1 or the app's version
+   information (`crates/keitora-app/build.rs`),
+3. packages it: **NSIS** on Windows (per-user install, no MSI), the **app and DMG** on macOS,
+4. on macOS, notarizes and staples the DMG and verifies the app (`codesign --verify --deep
+   --strict`, `spctl --assess`, `stapler validate`) when it was signed and notarized,
+5. publishes the set to `target/keitora-bundle/<version>/` under the published names and, when the
+   updater key is set, signs the published installer and `Keitora.app.tar.gz` there (the
+   packager's own `.sig` files are dropped) and checks each signature against the app's embedded
+   key (`--updater-pubkey` swaps in another, for the dry run),
+6. writes `bundle-summary.json` beside them (each file's size and SHA-256, the signing steps that
+   ran, the bundled keitora-herdr's version, and what's missing).
+
+The first bundle downloads NSIS 3.09 and its plugins (Windows) or `create-dmg` (macOS) into the
+user cache folder; later ones reuse them.
+
+```powershell
+pwsh scripts/bundle.ps1                 # build, package, publish
+pwsh scripts/bundle.ps1 -SkipBuild      # package the release build already there
+pwsh scripts/bundle.ps1 -Jobs 8
+```
+
+## Signing
+
+Every step is opt-in: with nothing set, the bundle is unsigned and the summary says so. The macOS
+rows are for a local macOS bundle; the release workflow builds Windows only while macOS releases
+are paused. Secret
+values are never printed, and never written to the summary.
+
+| Step | Set | Notes |
+|---|---|---|
+| Windows Authenticode | `KEITORA_WINDOWS_CERT_THUMBPRINT` (a certificate in the user's store; its 40 hex digits, spaces and pasted marks ignored), or `KEITORA_WINDOWS_SIGN_COMMAND` | signs the exe, the installer and the uninstaller with SHA-256 and an RFC 3161 timestamp (`KEITORA_WINDOWS_TIMESTAMP_URL`, default DigiCert's). The Tauri app has no Authenticode today, so these are new. |
+| macOS codesign | `APPLE_SIGNING_IDENTITY` | the identity must already be in a keychain. |
+| Notarization | `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH` | the same App Store Connect key as the Tauri release; all three, or none, and only with `APPLE_SIGNING_IDENTITY` (an unsigned app can't be notarized: the bundle refuses). Other Apple variables cargo-packager would read (`APPLE_ID`, `APPLE_CERTIFICATE`, …) are cleared, so only this flow runs. |
+| Updater signatures | `TAURI_SIGNING_PRIVATE_KEY` (+ `_PASSWORD`) | the Tauri channel's minisign key (ADR 0002), as its text or the path of its file: signs the published installer and `Keitora.app.tar.gz` (exactly one `.sig` beside each), with the trusted comment the updater requires (see Updates). |
+
+`KEITORA_WINDOWS_SIGN_COMMAND` is split on single spaces, its first token run as the program, and
+written into the generated installer script, so: a program path without spaces, a standalone `%1`
+after it for the file, and **no secret in it** (have a wrapper script read secrets from its own
+environment). The bundle refuses a command without one.
+
+On macOS, once the app is signed, the bundle verifies three copies of it: the packaged app, the one inside the mounted DMG, and the one inside
+`Keitora.app.tar.gz`. Each must pass `codesign --verify --deep --strict` and have a
+designated requirement naming `com.keitora.dispatch` (macOS keys privacy grants on it), and,
+when notarized, `spctl --assess` and `stapler validate`. A notarization Apple rejects fails the
+bundle with Apple's log.
+
+## No console window
+
+On Windows a release build is a GUI-subsystem exe, so launching it opens no console. The bundle
+reads the exe's PE header and refuses a console exe. Debug builds stay console exes.
+
+The same exe still runs from a terminal. When its stdout or stderr isn't already a pipe or a
+file, it attaches to the parent's console and writes there. A plain interactive run then
+detaches, so closing that terminal doesn't close the app. Scripts that capture the output
+(a pipe, a file, `Command::output`, NSIS's `nsExec`) get it as before. The installer's
+`--stop-managed-server` runs that way, with no console. One difference: PowerShell neither
+waits for a GUI exe it runs bare nor captures it with `$x = & keitora-app.exe …`. Pipe it into
+a cmdlet (`& keitora-harness.exe smoke … 2>&1 | Out-String`, for the harness, which is built the
+same way), or use `Start-Process -Wait` with `-RedirectStandardOutput`, and prefer the harness's
+`--perf-out` for anything you parse.
+
+## The herdr sidecar
+
+The app ships its own terminal server, **keitora-herdr** (the fork of herdr with the byte stream),
+and runs it as its managed server (`crates/keitora-live/src/server/lifecycle.rs`). The user's own herdr is never
+used or touched.
+
+- **Pinned and built by script.** `scripts/herdr-fork.json` pins the fork commit; from it come the
+  build id (its first 12 hex) and the version the server reports, `0.9.5-keitora.<build id>`, which
+  the app accepts by an exact match only (`keitora_core::herdr_bundle`). Its `repo` is the fork's
+  clone URL, the one place the fork's location is set (empty until the fork is hosted, and then it
+  must be a public repository). Build it with `python scripts/herdr-fork-build.py` (from `repo`), or
+  `--fork <a checkout or URL holding the pinned commit>` (Zig 0.16.0 pinned; pass `--zig` to reuse
+  one). It writes `target\keitora-herdr\<build id>\sidecar\`:
+  `herdr\keitora-herdr.exe`, `herdr\conpty\{conpty.dll, x64\OpenConsole.exe, arm64\OpenConsole.exe,
+  herdr-conpty.json}` (exactly that set: the fork refuses any other), `licenses\keitora-herdr\` (the
+  fork's `LICENSE` and `NOTICE`, a third-party list with each crate's license files, libghostty-vt
+  and the ConPTY runtime's MIT notices) and `build-info.json` (version, commit, file hashes).
+- **Bundled.** `-SidecarDir <that sidecar folder>` (or `KEITORA_SIDECAR_DIR`). The bundle checks
+  the folder is whole and the pinned build, then maps `herdr\` and `licenses\` into the install
+  folder. Only `herdr\` goes on an agent pane's `PATH`, so the app and its uninstaller never reach
+  one. macOS waits for the fork's macOS build.
+- **Installer.** cargo-packager's template plus two marked blocks (`packaging/nsis/`): install and
+  uninstall run the installed app's `--stop-managed-server` after the running-app check, then clear
+  `herdr\`, so the server's locked files can be replaced and no stale file stays beside it. A pristine
+  copy of the template is kept and checked against the packager's own on every Windows bundle.
+- **Signed with the app.** cargo-packager Authenticode-signs only the app, the installer and the
+  uninstaller, so the bundle packs a copy of the sidecar (in `target\keitora-bundle\bin\sidecar`;
+  the build's folder stays as built) and signs its `keitora-herdr.exe` with the same settings
+  first. `conpty.dll` and `OpenConsole.exe` are Microsoft's, hash-pinned and never re-signed: the
+  release job only checks their signatures hold.
+
+## Using your real projects
+
+A run of the app is on a home or on the demo data, and the Run settings it resolves once at start
+decide which (`keitora_core::run`). There are no sign-offs and no switches in Settings.
+
+- **The installed app uses your home.** A release build with its bundled keitora-herdr opens your
+  own Keitora home: your registry, your projects and their task databases.
+- **Any other build is given its home.** A development or harness build never defaults to your
+  home. Give it one with `--home <dir>` or the other Run-settings flags (`--keitora-home`,
+  `--config-home`, `--data-dir`, `--herdr-home`, `--herdr-bin`, `--agents`, `--pane-env`; the
+  app's `--help` lists them), or start it on a throwaway Test home with
+  `pwsh scripts/test-home.ps1 -Reset -Launch app`. Given no home, it shows the demo data.
+- **One terminal server per home.** A lane's shell runs on the home's own keitora-herdr server
+  (`<data folder>\live-herdr`), never on your own herdr. The server outlives the app, so lanes
+  keep running across a restart, and the next start adopts it only once it passes every
+  ownership check. The installer, and `keitora-app --stop-managed-server`, stop it.
+- **What the app does on a home.** Everything the app offers works the same on any home: agents
+  launch on lanes, projects, worktrees and settings can be edited, tasks change, and dispatch and
+  drive requests are served. Requests are served only while no other Keitora app holds the home's
+  `status.db`; while one does, they stay pending for it.
+- **If it can't start** (a data folder that overlaps a project, no worktree on disk), the app opens
+  on the demo data instead, so Settings stays reachable. A terminal server that can't start shows
+  its error in the terminal area.
+
+## Updates
+
+The installed app updates itself the way the Tauri Keitora did, from the same channel: crate
+`crates/keitora-updater`, wired in `crates/keitora-app/src/updates.rs`.
+
+- **Where it looks.** GitHub's latest release,
+  `https://api.github.com/repos/rudoi/keitora/releases/latest`: a `v<version>` tag newer than the
+  running app offers this platform's file (`Keitora_<v>_x64-setup.exe`, or `Keitora.app.tar.gz`)
+  and its `.sig`, both assets of that release. Files are fetched over https from `github.com`,
+  `api.github.com` and the release-download hosts only, following at most 5 redirects, each one
+  checked.
+- **What must be signed, and how.** The `.sig` is the minisign signature made with the release
+  key (the public key is embedded). Its **trusted comment must name the published file and the
+  version**: `timestamp:<unix>\tfile:Keitora_0.6.0_x64-setup.exe\tversion:0.6.0` (tab-separated;
+  macOS: `file:Keitora.app.tar.gz`). The updater refuses any other file or version.
+  cargo-packager's own `.sig` names the file it built and no version, so the bundle signs
+  **after** renaming each file to its published name.
+- **One unit.** An update replaces everything shipped together: the NSIS installer rewrites the
+  whole install folder (the app, the bundled `keitora-herdr` and its `conpty/` files), and the
+  macOS update swaps the whole `.app` (which must hold the app and every executable the installed
+  bundle has). The app stops its own managed server before the installer runs. One version names
+  the whole unit.
+- **How it installs.** Applying only stages the verified installer; the app quits (its windows
+  close through their close path) and starts it once its loop has ended:
+  `Keitora_<v>_x64-setup.exe /P /R /NS` (passive, relaunch, shortcuts left as they are),
+  detached. On macOS the bundle is swapped in place and reopened with `open -n`. A development
+  build never installs, and on Windows the running exe must sit in the app's install folder
+  (next to its `uninstall.exe`).
+- **When.** 30 s after launch, then every 6 h, unless `"updates.auto_check": false` is in the
+  app's `state.json`; the banner's Install does the rest. Downloads land in
+  `<data folder>\updates`, emptied at every start.
+- **Trying it in development.** `keitora-app --updater release --update-dry-run --update-url
+  http://127.0.0.1:<port>/releases/latest` runs the whole flow against a local server (loopback
+  is reachable only through `--update-url` or `KEITORA_UPDATE_URL`) without the install
+  guards, and prints the install command instead of running it. Run it on a Test home
+  (`--home`), or point `KEITORA_DATA_DIR` at a throwaway folder. The signatures must still verify against the embedded key; the updater's
+  own tests use throwaway keys over an in-process mock release server instead.
+
+## Releasing
+
+One workflow, `.github/workflows/release.yml`, publishes. `yarn release` bumps, commits, tags
+`v<version>` and pushes; the tag push builds keitora-herdr from the pin, bundles and signs the
+Windows installer, checks its `.sig` against the committed updater key, and creates the GitHub
+release. The tag must name the app crate's version. A pull request touching the release's files,
+a manual run or the weekly schedule builds the installer unsigned, as an artifact, and publishes
+nothing. The workflow's header comment has the details.
+
+**Dry run** (Windows): `pwsh scripts/release-dry-run.ps1 -Fork <keitora-herdr checkout>` (or
+`-NoSidecar`) runs the same steps locally (sidecar, bundle, then `keitora-bundle check-release`,
+which verifies the installer and its signature as the updater would, then the publish job's
+checks) with a throwaway minisign key made in a temp folder and deleted afterwards. Authenticode
+is skipped and nothing is installed or published.
+
+`keitora-bundle` also has `keygen --out <dir>` (a throwaway key pair, password `dry-run`) and
+`check-release <dir> <version> [--updater-pubkey <key or file>]`.
+
+## What isn't automated here
+
+- Installing, uninstalling and upgrading: a human runs those, by the packaging task's smoke
+  steps (in its plan folder).
+- Starting a release (`yarn release`): a person does it.
+- Linux packages.
+- The macOS release, and keitora-herdr's macOS build, are a follow-up: until then no macOS bundle
+  is published.

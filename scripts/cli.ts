@@ -1,10 +1,10 @@
-// Shared IO helpers for the small CI scripts (bundle-overlay.ts, check-updater-sig.ts). The pure
+// Shared IO helpers for the small CI scripts (check-updater-sig.ts, release-version.ts). The pure
 // logic they call lives in ./release.lib.ts.
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readUpdaterPubkey } from "./release.lib.ts";
+import { readGpuiUpdaterPubkey } from "./release.lib.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -15,7 +15,9 @@ export function failCli(message: string, code: number): never {
   process.exit(code);
 }
 
-/** `plugins.updater.pubkey` from the committed src-tauri/tauri.conf.json. */
+/** The app's updater public key, from the committed crates/keitora-updater/updater-key.pub. */
 export function committedUpdaterPubkey(): string {
-  return readUpdaterPubkey(readFileSync(join(ROOT, "src-tauri", "tauri.conf.json"), "utf8"));
+  return readGpuiUpdaterPubkey(
+    readFileSync(join(ROOT, "crates", "keitora-updater", "updater-key.pub"), "utf8"),
+  );
 }

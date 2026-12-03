@@ -304,7 +304,9 @@ fn version_mismatch_is_kept_with_a_fresh_owner() {
         WriterOpen::Held {
             pid, heartbeat_at, ..
         } => assert_eq!((pid, heartbeat_at), (42, T0)),
-        WriterOpen::Ready(_) => panic!("a live writer's file must be left alone"),
+        WriterOpen::Ready(_) => {
+            panic!("a live writer's file must be left alone")
+        }
     }
     let c = Connection::open(&path).unwrap();
     let v: i64 = c
@@ -329,6 +331,25 @@ fn corrupt_file_is_recreated() {
     drop(w);
     let r = reader(&path);
     assert_eq!(r.writer().unwrap(), None);
+}
+
+/// Taking the lease from a writer that stopped heartbeating clears its session rows: they
+/// were that writer's view, and the new holder writes its own.
+#[test]
+fn taking_a_stale_lease_clears_the_old_writer_s_sessions() {
+    let (_d, path) = db();
+    {
+        let mut a = owned(&path, "a", T0);
+        a.publish_sessions(&[view("proj", "alpha", "idle", "present")], T0)
+            .unwrap();
+    }
+    let mut b = StatusWriter::open(&path).unwrap();
+    assert_eq!(
+        b.try_acquire(&me("b"), T0 + 16_000).unwrap(),
+        LeaseOutcome::Owned
+    );
+    b.publish_sessions(&[], T0 + 16_000).unwrap();
+    assert!(reader(&path).sessions("proj").unwrap().is_empty());
 }
 
 #[test]
@@ -736,20 +757,9 @@ fn now_ms_is_unix_millis() {
 
 #[test]
 fn status_db_path_is_under_keitora_home() {
-    let _g = crate::TEST_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let prev = std::env::var_os(crate::KEITORA_HOME_ENV);
-    std::env::set_var(crate::KEITORA_HOME_ENV, "/tmp/keitora-status-test");
-    let got = status_db_path();
-    match prev {
-        Some(v) => std::env::set_var(crate::KEITORA_HOME_ENV, v),
-        None => std::env::remove_var(crate::KEITORA_HOME_ENV),
-    }
-    assert_eq!(
-        got,
-        PathBuf::from("/tmp/keitora-status-test").join("status.db")
-    );
+    let mut env = crate::test_env::EnvOverride::lock();
+    let home = env.temp_dir_for(crate::KEITORA_HOME_ENV);
+    assert_eq!(status_db_path(), home.join("status.db"));
 }
 
 // ── overlay_sessions ─────────────────────────────────────────────────────────
@@ -809,6 +819,31 @@ fn overlay_sessions_table() {
     assert_eq!(a.agent.as_deref(), Some("absent"));
     assert_eq!((a.current_task_id, a.pid), (None, None));
     assert!(!a.brokered);
+
+    // A stale view (a worktree the writer has no lane in, or an old snapshot) keeps the
+    // hook row's state, task and pid, only marked stale.
+    let mut stale = view("proj", "alpha", "offline", "absent");
+    stale.stale = true;
+    let v = views(&[stale]);
+    let out = overlay_sessions(vec![row("alpha", "busy")], Some(&v), &[], &none);
+    let a = find(&out, "alpha");
+    assert_eq!(a.state, "busy", "the hook row's state");
+    assert_eq!(
+        (a.current_task_id, a.pid),
+        (Some(5), row("alpha", "busy").pid)
+    );
+    assert!(a.stale);
+    // With no hook row either, the stale view's own offline state, not a blank one.
+    let mut stale = view("proj", "delta", "offline", "absent");
+    stale.stale = true;
+    let v = views(&[stale]);
+    let out = overlay_sessions(vec![], Some(&v), &[], &none);
+    let d = find(&out, "delta");
+    assert_eq!(
+        (d.state.as_str(), d.agent.as_deref()),
+        ("offline", Some("absent"))
+    );
+    assert!(d.stale);
 
     // Row without a view, engine ready: offline, absent, offline rule applied.
     let v = views(&[]);
@@ -1136,4 +1171,56 @@ fn touches_merge_later_fields_over_earlier_ones() {
             oldest_pending_at: Some(None),
         }
     );
+}
+
+// ── The live writer gate ─────────────────────────────────────────────────────
+
+#[test]
+fn no_live_writer_only_without_a_file_or_with_a_stale_one_of_this_schema() {
+    let (_d, path) = db();
+    assert!(no_live_writer(&path, T0, None), "no file");
+    let mut w = owned(&path, "a", T0);
+    // Just acquired: no snapshot yet, so not ready, and an app holds it.
+    assert!(!no_live_writer(&path, T0, None));
+    w.heartbeat("a", T0 + 1_000).unwrap();
+    assert!(!no_live_writer(&path, T0 + 1_000, None));
+    // The app quit or crashed: its heartbeat goes stale.
+    assert!(no_live_writer(
+        &path,
+        T0 + 1_000 + STATUS_FRESH_MS + 1,
+        None
+    ));
+    drop(w);
+}
+
+/// This app's own lease is no other app, however fresh; anyone else's still is.
+#[test]
+fn no_live_writer_except_passes_this_app_s_own_lease_only() {
+    let (_d, path) = db();
+    let mut w = owned(&path, "a", T0);
+    w.heartbeat("a", T0 + 1_000).unwrap();
+    assert!(no_live_writer(&path, T0 + 1_000, Some("a")));
+    assert!(!no_live_writer(&path, T0 + 1_000, Some("b")));
+    assert!(!no_live_writer(&path, T0 + 1_000, None));
+    drop(w);
+}
+
+#[test]
+fn no_live_writer_fails_closed_on_another_schema_or_an_unreadable_file() {
+    let (_d, path) = db();
+    let w = owned(&path, "a", T0);
+    drop(w);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", STATUS_SCHEMA_VERSION + 1)
+        .unwrap();
+    drop(conn);
+    assert!(
+        !no_live_writer(&path, T0 + 10 * STATUS_FRESH_MS, None),
+        "another build's app"
+    );
+    let (_d2, garbage) = db();
+    std::fs::write(&garbage, b"not a database").unwrap();
+    assert!(!no_live_writer(&garbage, T0, None));
+    let (d3, _) = db();
+    assert!(!no_live_writer(d3.path(), T0, None), "a folder");
 }

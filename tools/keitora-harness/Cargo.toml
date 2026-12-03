@@ -1,0 +1,63 @@
+[package]
+name = "keitora-harness"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Keitora's test and perf harness: the keitora-harness binary (the demo, screenshot, perf and smoke runs over the keitora-app library), and the perf fork (a private keitora-herdr behind every isolation guard), over the measurement core in keitora-probe."
+publish = false
+
+[[bin]]
+name = "keitora-harness"
+path = "src/main.rs"
+
+# Only the harness turns on the app's measurement and screenshot hooks; the shipping bin
+# never does. `default` is empty: the perf gate measures a `--features perf` build without
+# the screenshot feature (which brings GPUI's test support).
+[features]
+default = []
+perf = ["keitora-app/perf", "dep:keitora-test-home"]
+screenshot = ["keitora-app/screenshot", "dep:image"]
+
+[dependencies]
+keitora-terminal = { path = "../../crates/keitora-terminal" }
+# The server module: herdr calls, Scratch panes and the isolation seam.
+keitora-live = { path = "../../crates/keitora-live" }
+# The fork's bundled ConPTY files.
+keitora-core = { path = "../../crates/keitora-core" }
+# The isolated session's byte stream port.
+keitora-stream = { path = "../../crates/keitora-stream" }
+# The measurement core (the typing run, the injector, the scrubbed writer).
+keitora-probe = { path = "../keitora-probe" }
+serde = { version = "1", features = ["derive"] }
+# `preserve_order`: the perf reports keep their fields in order.
+serde_json = { version = "1", features = ["preserve_order"] }
+# The isolated server's exit signal.
+async-channel = "2"
+# The app the runs drive (the library, its boot and its harness facade).
+keitora-app = { path = "../../crates/keitora-app" }
+keitora-demo = { path = "../../crates/keitora-demo" }
+keitora-surfaces = { path = "../../crates/keitora-surfaces" }
+clap = { version = "4", features = ["derive"] }
+gpui-kit = "=0.11.0"
+futures = "0.3"
+# The screenshot's PNG.
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+# The session smoke's Test home (the perf feature).
+keitora-test-home = { path = "../keitora-test-home", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+# Arms the live-path guard in test builds (the runs reach it through the real backend).
+keitora-tasks = { path = "../../crates/keitora-tasks", features = ["live-path-guard"] }
+
+[lints]
+workspace = true

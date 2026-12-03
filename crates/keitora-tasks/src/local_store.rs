@@ -191,6 +191,29 @@ impl LocalStore {
         })
     }
 
+    /// Open the existing DB at `db_path` for writing without changing its schema, by
+    /// [`crate::SqliteBackend::open_existing`]'s rules. A missing DB or another schema is
+    /// `Config`, in its own words.
+    pub fn open_existing(db_path: &std::path::Path) -> Result<Self> {
+        let conn = crate::existing::open_existing_conn(db_path).map_err(|e| match e {
+            crate::existing::ExistingDbError::Sqlite(e) => Error::Sqlite(e),
+            other => Error::Config(other.to_string()),
+        })?;
+        Ok(LocalStore {
+            conn,
+            drive_tables_seen: std::cell::Cell::new(false),
+            session_id_seen: std::cell::Cell::new(false),
+            delivery_columns_seen: std::cell::Cell::new(false),
+            drive_turns_seen: std::cell::Cell::new(false),
+        })
+    }
+
+    /// The DB's task revision: the same marker as [`crate::SqliteBackend::revision_blocking`],
+    /// so a reader can tell when any task changed.
+    pub fn task_revision(&self) -> Result<String> {
+        Ok(crate::sqlite_backend::task_revision(&self.conn)?)
+    }
+
     // ---- Worktree sessions ----
 
     /// Upsert `worktree`'s session state. (In the original `Store` the worktree
@@ -481,6 +504,29 @@ impl LocalStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Store `row`, another store's, for `(project, worktree)` exactly as it is (its ids,
+    /// source, presence and time), only when there is no row for that key yet: one
+    /// statement, so it lands whole or not at all. True when it was stored.
+    pub fn resume_import(&self, project: &str, worktree: &str, row: &ResumeRow) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT INTO resume_sessions \
+               (project, worktree, cli, session_id, source, agent_present, cleared_id, observed_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(project, worktree) DO NOTHING",
+            params![
+                project,
+                worktree,
+                cli_to_sql(row.cli),
+                row.session_id,
+                row.source,
+                row.agent_present,
+                row.cleared_id,
+                row.observed_at
+            ],
+        )?;
+        Ok(n == 1)
     }
 
     /// The resume row for `(project, worktree)`, if any.
@@ -1379,6 +1425,29 @@ mod tests {
         ls.resume_replace("p", "w", CliKind::Codex, "thr-1", "keitora:transfer", 1)
             .unwrap();
         assert_eq!(row(&ls).unwrap().session_id.as_deref(), Some("thr-1"));
+    }
+
+    #[test]
+    fn resume_import_stores_a_row_whole_and_never_over_an_existing_one() {
+        let db = TempDb::new();
+        let ls = db.open();
+        let theirs = ResumeRow {
+            cli: CliKind::Claude,
+            session_id: Some("new-1".into()),
+            source: "herdr:claude".into(),
+            agent_present: false,
+            cleared_id: Some("old-1".into()),
+            observed_at: 7,
+        };
+        assert!(ls.resume_import("p", "w", &theirs).unwrap());
+        assert_eq!(row(&ls), Some(theirs.clone()));
+        let mine = ResumeRow {
+            session_id: Some("mine-1".into()),
+            cleared_id: None,
+            ..theirs.clone()
+        };
+        assert!(!ls.resume_import("p", "w", &mine).unwrap());
+        assert_eq!(row(&ls), Some(theirs));
     }
 
     #[test]

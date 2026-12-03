@@ -1,0 +1,100 @@
+name: Release check
+
+# The app's release build on Windows, plus an opportunistic perf-harness smoke. A workflow of
+# its own so its long cold build never holds ci.yml's concurrency group. Never
+# gating: it runs on pushes to main that touch the app or its build inputs, and by hand;
+# never on PRs, and the job may fail without failing the run. Only GitHub-authored actions
+# (actions/*), like the rest of the repo.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/**
+      - tools/**
+      - vendor/**
+      - packaging/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - .github/actions/**
+      - .github/workflows/release-check.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-check-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # gpui-pre-windows compiles its HLSL with fxc.exe in release builds only, found through
+  # GPUI_FXC_PATH, PATH or the Windows SDK, which the hosted image ships. This is the build that
+  # proves it.
+  release-build:
+    runs-on: windows-latest
+    # Informational: a red release build or smoke shows on the run but never blocks anything.
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # Its own cache entry, so it never reads or evicts the debug or the release workflow's entries.
+      - uses: ./.github/actions/setup-rust
+        id: cargo-cache
+        with:
+          key-prefix: cargo-release-check
+
+      # The same build scripts/perf.ps1 makes.
+      - run: cargo build --release --locked -p keitora-harness -p keitora-perf --features keitora-harness/perf
+
+      # Several suites check that animations are on (the app reads Windows' "Show animations"),
+      # and server images often turn them off. This changes the runner only, for this session.
+      - name: Turn on client-area animations
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Ci -Name Spi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SystemParametersInfoW(uint a, uint b, System.IntPtr c, uint d);'
+          # SPI_SETCLIENTAREAANIMATION = 0x1043, pvParam = TRUE, SPIF_SENDCHANGE = 2
+          if (-not [Ci.Spi]::SystemParametersInfoW(0x1043, 0, [System.IntPtr]1, 2)) { Write-Output '::warning::could not turn on client-area animations' }
+
+      # Does every mock suite still run, report and pass its checks? Hosted runners have no GPU
+      # (DirectX falls back to WARP) and may not show windows at all, so the numbers mean nothing
+      # and a failure only warns. It records into a throwaway baselines file instead of comparing
+      # against tools/keitora-perf/baselines.json, which belongs to one machine; it can still exit 2 when
+      # GPUI can't report the display's refresh rate. Perf gating stays local
+      # (scripts/perf.ps1). Nothing here touches herdr.
+      - name: Perf smoke (mock suites, one run, informational)
+        shell: pwsh
+        run: |
+          target/release/keitora-perf.exe --runs 1 --warmup 0 --no-confirm --update-baselines --baselines "$env:RUNNER_TEMP/gpui-baselines.json" --out "$env:RUNNER_TEMP/keitora-perf"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Output "::warning title=perf smoke::keitora-perf exited $code; see the perf-smoke artifact"
+            "Perf smoke: keitora-perf exited $code (informational)." >> $env:GITHUB_STEP_SUMMARY
+          }
+          exit 0
+
+      # The harness scrubs the username, machine name and repo root from everything it writes.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: perf-smoke
+          path: ${{ runner.temp }}/keitora-perf
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # Last, after the smoke has used the binaries: the trim deletes them.
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/save-rust-cache
+        with:
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          trim: >-
+            target/release/build/keitora-* target/release/deps/keitora* target/release/deps/libkeitora*
+            target/release/.fingerprint/keitora* target/release/keitora* target/release/keitora-perf*
+            target/release/deps/keitora_perf* target/release/keitora_perf* target/release/.fingerprint/keitora-perf*

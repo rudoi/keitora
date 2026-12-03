@@ -12,7 +12,7 @@
 //! ## Transitional duplication
 //!
 //! This stage **duplicates** the SQL bodies rather than moving them off `Store`. The prompt
-//! permits either; duplication keeps `Store` (and all its current consumers — CLI, Tauri)
+//! permits either; duplication keeps `Store` (and all its current consumers — the app and the CLI)
 //! untouched and the tree green with the least risk. A later change reconciles the two
 //! by making `Store` delegate to / wrap `SqliteBackend`.
 
@@ -26,6 +26,7 @@ use crate::backend::{
 use crate::model::{
     DepNode, DispatchLogEntry, ListFilter, LogEntry, Task, TaskUpdate, TaskWithDeps,
 };
+use crate::rules;
 use crate::{row_to_dispatch_log_entry, row_to_task};
 
 /// Shared connection opener used by both `SqliteBackend` and, later,
@@ -58,6 +59,21 @@ pub(crate) fn open_conn(db_path: &str) -> rusqlite::Result<Connection> {
          PRAGMA busy_timeout = 3000;",
     )?;
     Ok(conn)
+}
+
+/// The task revision of `conn`'s DB, `"<max log id>:<task count>:<max dispatch log id>"`:
+/// it moves on every task write (log rows and ids are never reused). Shared by
+/// [`SqliteBackend::revision_blocking`] and the read-only `LocalStore` so the two can't
+/// drift.
+pub(crate) fn task_revision(conn: &Connection) -> rusqlite::Result<String> {
+    let (max_log, count, max_dispatch): (i64, i64, i64) = conn.query_row(
+        "SELECT COALESCE((SELECT MAX(id) FROM task_log), 0), \
+                (SELECT COUNT(*) FROM tasks), \
+                COALESCE((SELECT MAX(id) FROM dispatch_log), 0)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(format!("{max_log}:{count}:{max_dispatch}"))
 }
 
 /// Whether table `name` exists.
@@ -221,7 +237,7 @@ pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         conn,
         &TableRebuild {
             table: "drive_requests",
-            marker: "'wake'",
+            marker: DRIVE_REQUESTS_MARKER,
             ddl: crate::drive::drive_requests_ddl,
             columns: &drive_requests_columns,
             after: crate::drive::DRIVE_REQUESTS_INDEX_DDL,
@@ -238,7 +254,7 @@ pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         conn,
         &TableRebuild {
             table: "resume_sessions",
-            marker: "'antigravity'",
+            marker: RESUME_SESSIONS_MARKER,
             ddl: resume_sessions_ddl,
             columns: "project, worktree, cli, session_id, source, agent_present, cleared_id,                       observed_at",
             after: "",
@@ -247,6 +263,18 @@ pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
 
     Ok(())
 }
+
+/// Text `drive_requests`' current CREATE statement holds: its `kind` CHECK allows `wake`.
+const DRIVE_REQUESTS_MARKER: &str = "'wake'";
+/// Text `resume_sessions`' current CREATE statement holds: its `cli` CHECK allows Antigravity.
+const RESUME_SESSIONS_MARKER: &str = "'antigravity'";
+
+/// The tables whose CHECK constraint [`init_schema`] rebuilds, with the text their current
+/// CREATE statement holds: part of a DB's schema version (`crate::existing`).
+pub(crate) const CHECK_MARKERS: [(&str, &str); 2] = [
+    ("drive_requests", DRIVE_REQUESTS_MARKER),
+    ("resume_sessions", RESUME_SESSIONS_MARKER),
+];
 
 /// The agent conversation each (project, worktree) should resume. Only the
 /// global resume DB uses it; project DBs carry it empty. `{name}` is the table
@@ -388,6 +416,33 @@ impl SqliteBackend {
     pub fn open(db_path: &str) -> Result<Self, BackendError> {
         let conn = open_conn(db_path).map_err(|e| BackendError::Permanent(e.to_string()))?;
         init_schema(&conn).map_err(|e| BackendError::Permanent(e.to_string()))?;
+        Ok(SqliteBackend {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Open the existing DB at `db_path` read-only: never created, no directories made, no
+    /// PRAGMA writes, no schema init. Every read works on it; every write fails. For a
+    /// reader that must not create or migrate a DB it was pointed at.
+    pub fn open_read_only(db_path: &std::path::Path) -> Result<Self, BackendError> {
+        let path =
+            crate::config::normalize(&crate::config::strip_extended_prefix(db_path.to_path_buf()));
+        let conn = crate::local_store::open_ro_conn(&path)
+            .map_err(|e| BackendError::Permanent(e.to_string()))?;
+        Ok(SqliteBackend {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Open the existing DB at `db_path` for writing without changing its schema (see
+    /// [`crate::existing`]): never created (no file, no folder), no `journal_mode`, no schema
+    /// init or migration, and refused unless its schema version is exactly this build's. For
+    /// a writer on a DB another app owns. A missing DB or another schema is `Unavailable`.
+    pub fn open_existing(db_path: &std::path::Path) -> Result<Self, BackendError> {
+        let conn = crate::existing::open_existing_conn(db_path).map_err(|e| match e {
+            crate::existing::ExistingDbError::Sqlite(e) => BackendError::Permanent(e.to_string()),
+            other => BackendError::Unavailable(other.to_string()),
+        })?;
         Ok(SqliteBackend {
             conn: Mutex::new(conn),
         })
@@ -616,16 +671,7 @@ impl SqliteBackend {
 
     pub fn revision_blocking(&self) -> BackendResult<String> {
         let conn = self.lock()?;
-        let (max_log, count, max_dispatch): (i64, i64, i64) = conn
-            .query_row(
-                "SELECT COALESCE((SELECT MAX(id) FROM task_log), 0), \
-                        (SELECT COUNT(*) FROM tasks), \
-                        COALESCE((SELECT MAX(id) FROM dispatch_log), 0)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .map_err(map_sqlite)?;
-        Ok(format!("{max_log}:{count}:{max_dispatch}"))
+        task_revision(&conn).map_err(map_sqlite)
     }
 
     // ---- Writes ----
@@ -685,33 +731,17 @@ impl SqliteBackend {
             .map_err(map_sqlite)?;
         if changed == 0 {
             let task = Self::require_locked(&conn, id)?; // NotFound if missing
-            if let Some(owner) = &task.assigned_to {
-                if owner != actor {
-                    return Err(BackendError::Conflict(format!(
-                        "task #{id} is already assigned to @{owner}"
-                    )));
-                }
-            }
             let blocked = Self::blocked_by_locked(&conn, id)?;
-            if !blocked.is_empty() {
-                let list = blocked
-                    .iter()
-                    .map(|b| format!("#{b}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(BackendError::Conflict(format!(
-                    "task #{id} is blocked by: {list}"
-                )));
-            }
-            if task.status == "done" || task.status == "cancelled" {
-                return Err(BackendError::Conflict(format!(
-                    "task #{id} is already {}",
-                    task.status
-                )));
-            }
-            return Err(BackendError::Conflict(format!(
-                "could not claim task #{id}"
-            )));
+            let why = rules::claim_refusal(
+                id,
+                &task.status,
+                task.assigned_to.as_deref(),
+                &blocked,
+                actor,
+            );
+            return Err(BackendError::Conflict(
+                why.unwrap_or_else(|| format!("could not claim task #{id}")),
+            ));
         }
         Self::log_locked(&conn, id, actor, "claimed", "")?;
         let task = Self::require_locked(&conn, id)?;
@@ -734,14 +764,10 @@ impl SqliteBackend {
             .map_err(map_sqlite)?;
         if changed == 0 {
             let task = Self::require_locked(&conn, id)?;
-            if task.assigned_to.as_deref() != Some(actor) {
-                return Err(BackendError::Conflict(format!(
-                    "task #{id} is not assigned to @{actor}"
-                )));
-            }
-            return Err(BackendError::Conflict(format!(
-                "could not unclaim task #{id}"
-            )));
+            let why = rules::unclaim_refusal(id, task.assigned_to.as_deref(), actor);
+            return Err(BackendError::Conflict(
+                why.unwrap_or_else(|| format!("could not unclaim task #{id}")),
+            ));
         }
         Self::log_locked(&conn, id, actor, "unclaimed", "")?;
         Ok(())
@@ -765,10 +791,10 @@ impl SqliteBackend {
                     unblocked: vec![],
                 });
             }
-            let owner = task.assigned_to.as_deref().unwrap_or("nobody");
-            return Err(BackendError::Conflict(format!(
-                "task #{id} is not assigned to @{actor} (assigned to @{owner})"
-            )));
+            let why = rules::done_refusal(id, task.assigned_to.as_deref(), actor);
+            return Err(BackendError::Conflict(
+                why.unwrap_or_else(|| format!("could not mark task #{id} done")),
+            ));
         }
         Self::log_locked(&conn, id, actor, "status_changed", "done")?;
 
@@ -871,8 +897,8 @@ impl SqliteBackend {
         actor: &str,
         upd: &TaskUpdate,
     ) -> BackendResult<()> {
-        if upd.is_empty() {
-            return Err(BackendError::Conflict("nothing to update".to_string()));
+        if let Some(why) = rules::update_refusal(upd.is_empty()) {
+            return Err(BackendError::Conflict(why));
         }
         let conn = self.lock()?;
         Self::require_locked(&conn, id)?; // NotFound if missing
@@ -1052,34 +1078,18 @@ impl SqliteBackend {
             .map_err(map_sqlite)?;
         if changed == 0 {
             let task = Self::require_locked(&conn, id)?; // NotFound if missing
-            if let Some(owner) = &task.assigned_to {
-                if owner != worktree {
-                    return Err(BackendError::Conflict(format!(
-                        "task #{id} is already assigned to @{owner}"
-                    )));
-                }
-            }
             let blocked = Self::blocked_by_locked(&conn, id)?;
-            if !blocked.is_empty() {
-                let list = blocked
-                    .iter()
-                    .map(|b| format!("#{b}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(BackendError::Conflict(format!(
-                    "task #{id} is blocked by: {list}"
-                )));
-            }
             // Anything not `open` (active/backlog/done/cancelled) can't be reserved.
-            if task.status != "open" {
-                return Err(BackendError::Conflict(format!(
-                    "task #{id} is not open (it is {})",
-                    task.status
-                )));
-            }
-            return Err(BackendError::Conflict(format!(
-                "could not assign task #{id}"
-            )));
+            let why = rules::reserve_refusal(
+                id,
+                &task.status,
+                task.assigned_to.as_deref(),
+                &blocked,
+                worktree,
+            );
+            return Err(BackendError::Conflict(
+                why.unwrap_or_else(|| format!("could not assign task #{id}")),
+            ));
         }
         // Log as the dispatcher `actor` (the app = `keitora`), recording who dispatched; the
         // target worktree authors its own `claimed` log when it runs `./keitora task claim`.
@@ -1098,10 +1108,10 @@ impl SqliteBackend {
             .map_err(map_sqlite)?;
         if changed == 0 {
             let task = Self::require_locked(&conn, id)?; // NotFound if missing
-            return Err(BackendError::Conflict(format!(
-                "task #{id} cannot be released (it is {})",
-                task.status
-            )));
+            let why = rules::release_refusal(id, &task.status);
+            return Err(BackendError::Conflict(
+                why.unwrap_or_else(|| format!("could not release task #{id}")),
+            ));
         }
         Self::log_locked(&conn, id, actor, "released", "")?;
         Ok(())
@@ -1422,6 +1432,37 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    #[test]
+    fn a_read_only_backend_reads_never_creates_and_refuses_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("tasks.db");
+        assert!(
+            SqliteBackend::open_read_only(&path).is_err(),
+            "a missing DB is not created"
+        );
+        assert!(!path.parent().unwrap().exists(), "nor its folder");
+
+        let rw = SqliteBackend::open(&path.to_string_lossy()).unwrap();
+        let id = rw
+            .create_blocking("keitora", "first", "", "normal", &[], None)
+            .unwrap()
+            .id;
+        let ro = SqliteBackend::open_read_only(&path).unwrap();
+        assert_eq!(ro.get_blocking(id).unwrap().unwrap().task.title, "first");
+        assert_eq!(
+            ro.revision_blocking().unwrap(),
+            rw.revision_blocking().unwrap()
+        );
+        assert!(ro
+            .create_blocking("keitora", "second", "", "normal", &[], None)
+            .is_err());
+        let local = crate::LocalStore::open_read_only(&path.to_string_lossy()).unwrap();
+        assert_eq!(
+            local.task_revision().unwrap(),
+            rw.revision_blocking().unwrap()
+        );
+    }
 
     #[test]
     fn a_column_another_connection_added_after_the_check_is_not_an_error() {

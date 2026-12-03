@@ -214,6 +214,19 @@ pub struct ListFilter {
     pub archive_days: i64,
 }
 
+impl ListFilter {
+    /// This filter with `archive_days` as its archive window when it sets none.
+    pub fn or_archive_days(mut self, archive_days: i64) -> ListFilter {
+        if self.archive_days <= 0 {
+            self.archive_days = archive_days;
+        }
+        self
+    }
+}
+
+/// Log rows a task's detail view shows (newest first).
+pub const TASK_DETAIL_LOG_LIMIT: i64 = 50;
+
 /// Mutable fields for `Store::update`. `None` means "leave unchanged".
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

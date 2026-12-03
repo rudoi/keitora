@@ -1,0 +1,12 @@
+# LF in the repo and in every checkout, whatever core.autocrlf says, so a Windows working
+# tree matches CI's byte for byte (biome checks line endings). Subdirectories may add their
+# own rules.
+* text=auto eol=lf
+
+# Binary: never converted or diffed as text.
+*.png binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.woff binary
+*.woff2 binary

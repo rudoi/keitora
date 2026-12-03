@@ -1,0 +1,3736 @@
+{
+  "about": "Placeholder source files with the spans the diff highlighter produces for them. The mock backend builds its change sets from these lines. Regenerate with KEITORA_BLESS_DIFF_FIXTURE=1 cargo test -p keitora gpui_mock_fixture",
+  "files": [
+    {
+      "lines": [
+        {
+          "spans": [
+            {
+              "cls": 2,
+              "len": 37
+            }
+          ],
+          "text": "//! The game loop's fixed-step clock."
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 3
+            },
+            {
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "use std::time::{Duration, Instant};"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 2,
+              "len": 45
+            }
+          ],
+          "text": "/// How many simulation steps run per second."
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 17
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 3
+            },
+            {
+              "len": 3
+            },
+            {
+              "cls": 6,
+              "len": 2
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "pub const STEPS_PER_SECOND: u32 = 60;"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 2,
+              "len": 29
+            }
+          ],
+          "text": "/* A block comment that spans"
+        },
+        {
+          "spans": [
+            {
+              "cls": 2,
+              "len": 25
+            }
+          ],
+          "text": "   more than one line. */"
+        },
+        {
+          "spans": [
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 6
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 6
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "#[derive(Debug, Clone)]"
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "pub struct Clock {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 9,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    started: Instant,"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 9,
+              "len": 11
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    accumulated: Duration,"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    steps: u64,"
+        },
+        {
+          "spans": [
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "}"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "impl Clock {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 4,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    pub fn new(now: Instant) -> Self {"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 4,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 11
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 6,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "        Clock { started: now, accumulated: Duration::ZERO, steps: 0 }"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    }"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 2,
+              "len": 60
+            }
+          ],
+          "text": "    /// Advance by `dt` and return how many whole steps are due."
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 2
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 4,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    pub fn advance(&mut self, dt: Duration) -> u32 {"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 8
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "cls": 5,
+              "len": 9
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 6,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 19
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "        let step = Duration::from_secs(1) / STEPS_PER_SECOND;"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 11
+            },
+            {
+              "len": 6
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "        self.accumulated += dt;"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 7
+            },
+            {
+              "cls": 6,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "        let mut due = 0;"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 11
+            },
+            {
+              "len": 9
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "        while self.accumulated >= step {"
+        },
+        {
+          "spans": [
+            {
+              "len": 12
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 11
+            },
+            {
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "            self.accumulated -= step;"
+        },
+        {
+          "spans": [
+            {
+              "len": 12
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 6,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "            self.steps += 1;"
+        },
+        {
+          "spans": [
+            {
+              "len": 19
+            },
+            {
+              "cls": 6,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "            due += 1;"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "        }"
+        },
+        {
+          "spans": [
+            {
+              "len": 11
+            }
+          ],
+          "text": "        due"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    }"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 4,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    pub fn label(&self) -> String {"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 5,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 18
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 3
+            },
+            {
+              "len": 11
+            },
+            {
+              "cls": 8,
+              "len": 3
+            }
+          ],
+          "text": "        format!(\"step {} — {:.1}s\", self.steps, self.started.elapsed().as_secs_f32())"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    }"
+        },
+        {
+          "spans": [
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "}"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "#[cfg(test)]"
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "mod tests {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    use super::*;"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    #[test]"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 28
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    fn a_full_second_is_sixty_steps() {"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 5
+            },
+            {
+              "cls": 4,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "cls": 5,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "cls": 5,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 4
+            }
+          ],
+          "text": "        let mut c = Clock::new(Instant::now());"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 5,
+              "len": 10
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 9
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 6,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 6,
+              "len": 2
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "        assert_eq!(c.advance(Duration::from_secs(1)), 60);"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    }"
+        },
+        {
+          "spans": [
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "}"
+        }
+      ],
+      "path": "src/engine/tick.rs"
+    },
+    {
+      "lines": [
+        {
+          "spans": [
+            {
+              "cls": 2,
+              "len": 48
+            }
+          ],
+          "text": "// A tiny reactive store for the settings panel."
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 20
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "import { useSyncExternalStore } from \"react\";"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 9
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "export interface Settings {"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 1,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "  theme: \"dark\" | \"light\";"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 8
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 6
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "  fontSize: number;"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 2,
+              "len": 41
+            }
+          ],
+          "text": "  /** Lines kept in each pane's history. */"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 10
+            },
+            {
+              "len": 3
+            },
+            {
+              "cls": 4,
+              "len": 6
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "  scrollback?: number;"
+        },
+        {
+          "spans": [
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "}"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 1,
+              "len": 6
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 8
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 3,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "const DEFAULTS: Settings = { theme: \"dark\", fontSize: 13 };"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "type Listener = () => void;"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 13
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "export class SettingsStore {"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 0,
+              "len": 7
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "  private value: Settings = { ...DEFAULTS };"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 0,
+              "len": 7
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 9
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 4
+            }
+          ],
+          "text": "  private listeners = new Set<Listener>();"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 5,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "  get(): Settings {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "    return this.value;"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "  }"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 5,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 5
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 7
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 0,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "  set(patch: Partial<Settings>): void {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 10,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "    this.value = { ...this.value, ...patch };"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 9
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 3
+            }
+          ],
+          "text": "    for (const l of this.listeners) l();"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "  }"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 9
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 8,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "  subscribe = (l: Listener): (() => void) => {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 9
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "    this.listeners.add(l);"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 9
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 6
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "    return () => this.listeners.delete(l);"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 8,
+              "len": 2
+            }
+          ],
+          "text": "  };"
+        },
+        {
+          "spans": [
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "}"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 13
+            },
+            {
+              "cls": 8,
+              "len": 3
+            }
+          ],
+          "text": "export const store = new SettingsStore();"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 11
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "export function useSettings(): Settings {"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 20
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 9
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 4
+            }
+          ],
+          "text": "  return useSyncExternalStore(store.subscribe, () => store.get());"
+        },
+        {
+          "spans": [
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "}"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 5
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 3
+            },
+            {
+              "cls": 8,
+              "len": 2
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 8
+            },
+            {
+              "cls": 8,
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 10
+            },
+            {
+              "cls": 8,
+              "len": 1
+            }
+          ],
+          "text": "export const label = (s: Settings) => `${s.theme} · ${s.fontSize}px — café`;"
+        }
+      ],
+      "path": "src/ui/store.ts"
+    },
+    {
+      "lines": [
+        {
+          "spans": [
+            {
+              "cls": 2,
+              "len": 46
+            }
+          ],
+          "text": "// Copyright placeholder. All rights reserved."
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 22
+            }
+          ],
+          "text": "#include \"MyPlayerController.h\""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 11
+            }
+          ],
+          "text": "#include <algorithm>"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 9
+            },
+            {
+              "len": 9
+            }
+          ],
+          "text": "namespace mygame {"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 2,
+              "len": 39
+            }
+          ],
+          "text": "/* Clamp the camera pitch so the player"
+        },
+        {
+          "spans": [
+            {
+              "cls": 2,
+              "len": 42
+            }
+          ],
+          "text": "   can't look past straight up or down. */"
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 9
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 9
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 3,
+              "len": 5
+            },
+            {
+              "len": 1
+            }
+          ],
+          "text": "static constexpr float kMaxPitch = 89.0f;"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 4,
+              "len": 19
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 5,
+              "len": 19
+            },
+            {
+              "len": 2
+            }
+          ],
+          "text": "AMyPlayerController::AMyPlayerController()"
+        },
+        {
+          "spans": [
+            {
+              "len": 6
+            },
+            {
+              "cls": 9,
+              "len": 11
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 3,
+              "len": 4
+            },
+            {
+              "len": 3
+            },
+            {
+              "cls": 9,
+              "len": 8
+            },
+            {
+              "len": 10
+            }
+          ],
+          "text": "    : Sensitivity(1.5f), bInvertY(false) {}"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 4,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 19
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 5,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 8
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 10
+            },
+            {
+              "len": 3
+            }
+          ],
+          "text": "void AMyPlayerController::Look(float DeltaYaw, float DeltaPitch) {"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 8
+            },
+            {
+              "len": 3
+            },
+            {
+              "cls": 3,
+              "len": 5
+            },
+            {
+              "len": 3
+            },
+            {
+              "cls": 3,
+              "len": 4
+            },
+            {
+              "len": 1
+            }
+          ],
+          "text": "  const float Sign = bInvertY ? -1.0f : 1.0f;"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 10,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 11
+            },
+            {
+              "len": 1
+            }
+          ],
+          "text": "  Yaw += DeltaYaw * Sensitivity;"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 10,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 6
+            },
+            {
+              "cls": 5,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 10
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 11
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 9
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 10,
+              "len": 9
+            },
+            {
+              "len": 2
+            }
+          ],
+          "text": "  Pitch = std::clamp(Pitch + Sign * DeltaPitch * Sensitivity, -kMaxPitch, kMaxPitch);"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 0,
+              "len": 2
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 10,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 3,
+              "len": 6
+            },
+            {
+              "len": 3
+            }
+          ],
+          "text": "  if (Yaw > 360.0f) {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 10,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 3,
+              "len": 6
+            },
+            {
+              "len": 1
+            }
+          ],
+          "text": "    Yaw -= 360.0f;"
+        },
+        {
+          "spans": [
+            {
+              "len": 3
+            }
+          ],
+          "text": "  }"
+        },
+        {
+          "spans": [
+            {
+              "len": 1
+            }
+          ],
+          "text": "}"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 4,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 19
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 5,
+              "len": 11
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 6
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 6
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 0,
+              "len": 5
+            },
+            {
+              "len": 2
+            }
+          ],
+          "text": "bool AMyPlayerController::CanInteract(const AActor* Target) const {"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 6,
+              "len": 7
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 6
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "cls": 5,
+              "len": 14
+            },
+            {
+              "len": 3
+            }
+          ],
+          "text": "  return Target != nullptr && Target->IsInteractable();"
+        },
+        {
+          "spans": [
+            {
+              "len": 1
+            }
+          ],
+          "text": "}"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "len": 3
+            },
+            {
+              "cls": 2,
+              "len": 19
+            }
+          ],
+          "text": "}  // namespace mygame"
+        }
+      ],
+      "path": "Source/MyGame/MyPlayerController.cpp"
+    },
+    {
+      "lines": [
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 10
+            }
+          ],
+          "text": "#include <stddef.h>"
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 8
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 1,
+              "len": 10
+            }
+          ],
+          "text": "#include <string.h>"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 7
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 6,
+              "len": 8
+            },
+            {
+              "len": 4
+            }
+          ],
+          "text": "#define RING_CAP 256"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 2,
+              "len": 29
+            }
+          ],
+          "text": "/* A fixed-size byte ring. */"
+        },
+        {
+          "spans": [
+            {
+              "cls": 0,
+              "len": 7
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 2
+            }
+          ],
+          "text": "typedef struct {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 4,
+              "len": 13
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 6,
+              "len": 8
+            },
+            {
+              "len": 2
+            }
+          ],
+          "text": "    unsigned char buf[RING_CAP];"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 4,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 9,
+              "len": 4
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 3
+            },
+            {
+              "len": 1
+            }
+          ],
+          "text": "    size_t head, len;"
+        },
+        {
+          "spans": [
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 6
+            },
+            {
+              "len": 1
+            }
+          ],
+          "text": "} ring_t;"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 4,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 9
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "len": 3
+            }
+          ],
+          "text": "void ring_init(ring_t *r) {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 5,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 3,
+              "len": 1
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "len": 2
+            }
+          ],
+          "text": "    memset(r, 0, sizeof *r);"
+        },
+        {
+          "spans": [
+            {
+              "len": 1
+            }
+          ],
+          "text": "}"
+        },
+        {
+          "spans": [],
+          "text": ""
+        },
+        {
+          "spans": [
+            {
+              "cls": 4,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 5,
+              "len": 9
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 4,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 4,
+              "len": 13
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "len": 3
+            }
+          ],
+          "text": "int ring_push(ring_t *r, unsigned char b) {"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 2
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 3
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 6,
+              "len": 8
+            },
+            {
+              "len": 3
+            }
+          ],
+          "text": "    if (r->len == RING_CAP) {"
+        },
+        {
+          "spans": [
+            {
+              "len": 8
+            },
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 3,
+              "len": 2
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 2,
+              "len": 7
+            }
+          ],
+          "text": "        return -1; // full"
+        },
+        {
+          "spans": [
+            {
+              "len": 5
+            }
+          ],
+          "text": "    }"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 3
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 4
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 3
+            },
+            {
+              "len": 4
+            },
+            {
+              "cls": 6,
+              "len": 8
+            },
+            {
+              "len": 2
+            },
+            {
+              "cls": 7,
+              "len": 1
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "len": 1
+            }
+          ],
+          "text": "    r->buf[(r->head + r->len) % RING_CAP] = b;"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 10,
+              "len": 1
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "cls": 9,
+              "len": 3
+            },
+            {
+              "cls": 7,
+              "len": 2
+            },
+            {
+              "len": 1
+            }
+          ],
+          "text": "    r->len++;"
+        },
+        {
+          "spans": [
+            {
+              "len": 4
+            },
+            {
+              "cls": 0,
+              "len": 6
+            },
+            {
+              "len": 1
+            },
+            {
+              "cls": 3,
+              "len": 1
+            },
+            {
+              "len": 1
+            }
+          ],
+          "text": "    return 0;"
+        },
+        {
+          "spans": [
+            {
+              "len": 1
+            }
+          ],
+          "text": "}"
+        }
+      ],
+      "path": "native/ring.c"
+    },
+    {
+      "lines": [
+        {
+          "text": "# Release notes"
+        },
+        {
+          "text": ""
+        },
+        {
+          "text": "## Fixed"
+        },
+        {
+          "text": ""
+        },
+        {
+          "text": "- The clock no longer drifts after a long pause."
+        },
+        {
+          "text": "- Settings keep their font size across restarts."
+        },
+        {
+          "text": ""
+        },
+        {
+          "text": "## Changed"
+        },
+        {
+          "text": ""
+        },
+        {
+          "text": "- Interaction checks skip actors that are hidden."
+        }
+      ],
+      "path": "docs/notes.md"
+    }
+  ]
+}

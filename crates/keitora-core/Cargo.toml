@@ -1,0 +1,66 @@
+[package]
+name = "keitora-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Keitora's backend core, with no UI dependency: the project registry and worktrees, sessions and their resume, drive turns, transfers, health, deps and agent updates, behind the EmitSink seam, and the worktree diff engine. Shared by the app, the CLI and the harness."
+
+[features]
+# Test doubles (the agent update prober and event recorder) and the process liveness probe
+# for the hosts' own tests.
+test-support = []
+# Arms the Run settings' refusal of the user's real homes (`run::resolve`) together with
+# keitora-tasks' live-path guard, for the test builds of the crates that enable it.
+live-path-guard = ["keitora-tasks/live-path-guard"]
+
+[dependencies]
+chrono = "0.4"
+# The OS profile, config and local data folders the Run settings default to (`run::OsDirs`).
+dirs = "6"
+keitora-tasks = { path = "../keitora-tasks" }
+log = "0.4"
+semver = "1"
+# herdr install: sha256 verification of downloaded release assets and safe unpacking of
+# the Windows release zip, with flate2's pure-Rust backend chosen explicitly; `url` for the
+# download allowlist; `rand` for unique staging names.
+sha2 = "0.10"
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+url = "2"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+
+# Watches an open diff view's worktree for changes.
+notify = "6"
+
+# Syntax highlighting for the diff view. `tree-sitter` + `tree-sitter-highlight` pinned to the
+# same minor; grammars decouple via the `LANGUAGE: LanguageFn` constant, so their older pins
+# don't pull a second `tree-sitter`. Highlighting runs off the UI thread over full file
+# contents and is cached by content identity (see `diff::highlight`).
+tree-sitter = "0.25"
+tree-sitter-highlight = "0.25"
+tree-sitter-rust = "0.24"
+# TypeScript highlighting layers over the JavaScript base query; C++ over the C base query.
+tree-sitter-javascript = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["signal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+keitora-tasks = { path = "../keitora-tasks", features = ["live-path-guard"] }
+tempfile = "3"
+
+[lints]
+workspace = true

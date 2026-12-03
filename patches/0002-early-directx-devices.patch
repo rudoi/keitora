@@ -1,0 +1,368 @@
+diff --git a/PATCHED.md b/PATCHED.md
+index eea5c87..7cb9434 100644
+--- a/PATCHED.md
++++ b/PATCHED.md
+@@ -6,12 +6,13 @@ This is the published source of the crate **`gpui-pre-windows` 0.3.14** (crates.
+ `[patch.crates-io]` here.
+ 
+ **Notice (Apache-2.0, section 4(b)):** Keitora modified this crate. The modified files carry a
+-notice at their top and mark each changed region with `Keitora patch`. `src/frame_demand.rs` is
+-new. The unmodified files are as published.
++notice at their top and mark each changed region with `Keitora patch`. `src/frame_demand.rs` and
++`src/early_devices.rs` are new. The unmodified files are as published.
+ 
+ | Patch | Files |
+ |---|---|
+ | `0001-demand-driven-vsync` | `src/frame_demand.rs` (new), `src/gpui_windows.rs`, `src/platform.rs`, `src/window.rs`, `src/events.rs`, `src/direct_manipulation.rs`, this file |
++| `0002-early-directx-devices` | `src/early_devices.rs` (new), `src/gpui_windows.rs`, `src/platform.rs`, `src/frame_demand.rs` (the patch list), this file |
+ 
+ The patches themselves, what they do and how to rebuild or check this copy are in
+ `patches/` (`README.md`, `apply.ps1`). Don't edit this folder by hand without
+diff --git a/src/early_devices.rs b/src/early_devices.rs
+new file mode 100644
+index 0000000..6200eee
+--- /dev/null
++++ b/src/early_devices.rs
+@@ -0,0 +1,203 @@
++// Keitora patch (patches/0002-early-directx-devices.patch): the DirectX devices
++// are created on their own thread from the start of `WindowsPlatform::new`. This file is
++// new; it is not part of upstream gpui-pre-windows.
++//
++// Upstream creates them in `run`, on the main thread, after the platform is built and
++// before the app's launch callback. `D3D11CreateDevice` loads the GPU's user-mode driver,
++// which costs about 200 ms on a desktop NVIDIA driver, and nothing else runs meanwhile.
++// With the patch the devices are created while the platform builds the rest of itself
++// (OLE, DirectWrite, the platform window, the drag-and-drop helper), and `run` takes the
++// result, so that time comes off the first frame.
++//
++// Creating the devices off the main thread is what upstream already does after a device
++// loss (the vsync thread recreates them and hands them over). If the early creation
++// fails for any reason, `run` creates them again on the main thread as upstream does, so
++// a failure is reported the same way.
++//
++// `KEITORA_GPUI_DEVICES=serial` restores upstream's behaviour.
++
++use std::thread::JoinHandle;
++
++use anyhow::Result;
++
++use crate::DirectXDevices;
++
++/// The environment variable whose value `serial` turns the early creation off.
++pub(crate) const DEVICES_ENV: &str = "KEITORA_GPUI_DEVICES";
++
++/// Whether the devices are created early: only for a platform that can show windows, and
++/// unless `KEITORA_GPUI_DEVICES=serial`.
++pub(crate) fn early_from_env(headless: bool, value: Option<&str>) -> bool {
++    !headless && !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("serial"))
++}
++
++/// Which path made the devices the platform holds, as `WindowsPlatform::debug_state`
++/// reports it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Made {
++    /// On their own thread, from the start of `WindowsPlatform::new`.
++    Early,
++    /// On the main thread, as upstream does: the early creation was off, or this is a
++    /// later attach.
++    Serial,
++    /// On the main thread, after the early creation failed.
++    Retried,
++}
++
++impl Made {
++    pub(crate) fn name(self) -> &'static str {
++        match self {
++            Made::Early => "early",
++            Made::Serial => "serial",
++            Made::Retried => "retried",
++        }
++    }
++}
++
++/// What `debug_state` reports before any devices were made (a headless platform).
++pub(crate) const NOT_MADE: &str = "none";
++
++/// The early result if it is a success, else whatever `create` makes now, with the path
++/// that made it. `create` runs only when there was no early creation or it failed (an
++/// error or a panicked thread).
++pub(crate) fn resolve<T>(
++    early: Option<Result<T>>,
++    create: impl FnOnce() -> Result<T>,
++) -> (Result<T>, Made) {
++    match early {
++        Some(Ok(value)) => (Ok(value), Made::Early),
++        Some(Err(error)) => {
++            log::warn!("creating the DirectX devices early failed, retrying: {error:#}");
++            (create(), Made::Retried)
++        }
++        None => (create(), Made::Serial),
++    }
++}
++
++/// The devices crossing from the thread that made them to the main thread.
++struct Created(DirectXDevices);
++
++// SAFETY: the D3D11 device and the DXGI factory and adapter are free-threaded. The
++// immediate context isn't, but nothing touches it on the creating thread after it is
++// made: it is handed over whole, as upstream's device-loss recovery hands over devices
++// the vsync thread created.
++unsafe impl Send for Created {}
++
++/// The devices being created on their own thread, or nothing when the early creation is
++/// off, and the path that made the devices last taken.
++pub(crate) struct EarlyDevices {
++    thread: Option<JoinHandle<Result<Created>>>,
++    made: Option<Made>,
++}
++
++impl EarlyDevices {
++    /// Start creating the devices when `early`; otherwise hold nothing.
++    pub(crate) fn start(early: bool) -> Self {
++        let thread = if early { spawn() } else { None };
++        Self { thread, made: None }
++    }
++
++    /// The early devices if they were made, else devices made now on this thread. A
++    /// second call makes new ones. Records the path that made them for `made_name`.
++    pub(crate) fn take(&mut self) -> Result<DirectXDevices> {
++        let early = self.thread.take().map(|handle| match handle.join() {
++            Ok(result) => result.map(|created| created.0),
++            Err(_) => Err(anyhow::anyhow!("the DirectX devices thread panicked")),
++        });
++        let (devices, made) = resolve(early, DirectXDevices::new);
++        if devices.is_ok() {
++            self.made = Some(made);
++        }
++        devices
++    }
++
++    /// Drop the early devices (the app starts headless): the thread is left to finish and
++    /// its devices are released with it.
++    pub(crate) fn discard(&mut self) {
++        self.thread.take();
++    }
++
++    /// The path that made the devices last taken, or `NOT_MADE`.
++    pub(crate) fn made_name(&self) -> &'static str {
++        self.made.map_or(NOT_MADE, Made::name)
++    }
++}
++
++/// Starts the thread that creates the devices, or nothing if it can't start.
++fn spawn() -> Option<JoinHandle<Result<Created>>> {
++    let spawned = std::thread::Builder::new()
++        .name("DirectXDevices".to_owned())
++        .spawn(|| DirectXDevices::new().map(Created));
++    match spawned {
++        Ok(handle) => Some(handle),
++        Err(error) => {
++            log::warn!("could not start the DirectX devices thread: {error}");
++            None
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::Cell;
++
++    #[test]
++    fn early_unless_headless_or_serial() {
++        assert!(early_from_env(false, None));
++        assert!(early_from_env(false, Some("")));
++        assert!(early_from_env(false, Some("early")));
++        assert!(!early_from_env(false, Some("serial")));
++        assert!(!early_from_env(false, Some(" Serial ")));
++        assert!(!early_from_env(true, None));
++        assert!(!early_from_env(true, Some("early")));
++    }
++
++    #[test]
++    fn the_paths_are_named_for_debug_state() {
++        assert_eq!(Made::Early.name(), "early");
++        assert_eq!(Made::Serial.name(), "serial");
++        assert_eq!(Made::Retried.name(), "retried");
++    }
++
++    #[test]
++    fn an_early_success_is_used_and_nothing_is_created() {
++        let created = Cell::new(false);
++        let (got, made) = resolve(Some(Ok(7)), || {
++            created.set(true);
++            Ok(8)
++        });
++        assert_eq!(got.unwrap(), 7);
++        assert_eq!(made, Made::Early);
++        assert!(!created.get());
++    }
++
++    #[test]
++    fn an_early_failure_creates_again() {
++        let (got, made) = resolve(Some(Err(anyhow::anyhow!("no driver"))), || Ok(8));
++        assert_eq!(got.unwrap(), 8);
++        assert_eq!(made, Made::Retried, "reported as a retry, not as early");
++    }
++
++    #[test]
++    fn a_failure_on_retry_is_the_error_reported() {
++        let (got, _): (Result<i32>, _) = resolve(Some(Err(anyhow::anyhow!("early"))), || {
++            Err(anyhow::anyhow!("again"))
++        });
++        assert_eq!(got.unwrap_err().to_string(), "again");
++    }
++
++    #[test]
++    fn without_an_early_creation_the_devices_are_made_now() {
++        let (got, made) = resolve(None, || Ok(8));
++        assert_eq!(got.unwrap(), 8);
++        assert_eq!(made, Made::Serial);
++    }
++
++    #[test]
++    fn off_holds_no_thread_and_reports_nothing_made() {
++        let early = EarlyDevices::start(false);
++        assert!(early.thread.is_none());
++        assert_eq!(early.made_name(), NOT_MADE);
++    }
++}
+diff --git a/src/frame_demand.rs b/src/frame_demand.rs
+index 6bd940e..80b202a 100644
+--- a/src/frame_demand.rs
++++ b/src/frame_demand.rs
+@@ -32,7 +32,7 @@ pub(crate) const PARK_TIMEOUT: Duration = Duration::from_secs(1);
+ pub(crate) const VSYNC_ENV: &str = "KEITORA_GPUI_VSYNC";
+ 
+ /// The patches applied to this crate, reported by `WindowsPlatform::debug_state`.
+-pub(crate) const PATCHES: &[&str] = &["0001-demand-driven-vsync"];
++pub(crate) const PATCHES: &[&str] = &["0001-demand-driven-vsync", "0002-early-directx-devices"];
+ 
+ /// Whether the vsync thread invalidates every window on every vblank (upstream).
+ pub(crate) fn always_from_env(value: Option<&str>) -> bool {
+@@ -325,7 +325,10 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn only_the_demand_vsync_patch_is_listed() {
+-        assert_eq!(PATCHES, &["0001-demand-driven-vsync"]);
++    fn every_applied_patch_is_listed() {
++        assert_eq!(
++            PATCHES,
++            &["0001-demand-driven-vsync", "0002-early-directx-devices"]
++        );
+     }
+ }
+diff --git a/src/gpui_windows.rs b/src/gpui_windows.rs
+index 6df3d11..c763201 100644
+--- a/src/gpui_windows.rs
++++ b/src/gpui_windows.rs
+@@ -1,4 +1,5 @@
+-// Modified by Keitora (demand-driven vsync): see PATCHED.md and patches.
++// Modified by Keitora (demand-driven vsync, early DirectX devices): see PATCHED.md and
++// patches.
+ // Changed lines are marked "Keitora patch".
+ #![cfg(target_os = "windows")]
+ 
+@@ -10,6 +11,7 @@ mod direct_write;
+ mod directx_atlas;
+ mod directx_devices;
+ mod directx_renderer;
++mod early_devices; // Keitora patch
+ mod dispatcher;
+ mod display;
+ mod events;
+diff --git a/src/platform.rs b/src/platform.rs
+index 0e5ad4c..6143bf0 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -1,4 +1,5 @@
+-// Modified by Keitora (demand-driven vsync): see PATCHED.md and patches.
++// Modified by Keitora (demand-driven vsync, early DirectX devices): see PATCHED.md and
++// patches.
+ // Changed lines are marked "Keitora patch".
+ use std::{
+     cell::{Cell, RefCell},
+@@ -84,6 +85,9 @@ pub struct WindowsPlatform {
+     has_package_identity: bool,
+     app_identity: RefCell<Option<(String, String)>>,
+     system_notifications: RefCell<SystemNotificationState>,
++    /// Keitora patch: the DirectX devices, being created on their own thread since `new`
++    /// started; `connect_initially` takes them.
++    early_devices: RefCell<crate::early_devices::EarlyDevices>,
+ }
+ 
+ struct WindowsPlatformInner {
+@@ -191,6 +195,9 @@ impl Drop for PowerRequest {
+ 
+ impl WindowsPlatform {
+     pub fn new(headless: bool) -> Result<Self> {
++        // Keitora patch: start creating the DirectX devices now, so the GPU driver loads
++        // while the rest of the platform is built, unless `KEITORA_GPUI_DEVICES=serial`.
++        let early_devices = crate::early_devices::EarlyDevices::start(early_devices(headless));
+         unsafe {
+             OleInitialize(None).context("unable to initialize Windows OLE")?;
+         }
+@@ -295,6 +302,7 @@ impl WindowsPlatform {
+             invalidate_devices: Arc::new(AtomicBool::new(false)),
+             app_identity: RefCell::new(None),
+             system_notifications: RefCell::new(SystemNotificationState::new()),
++            early_devices: RefCell::new(early_devices), // Keitora patch
+         })
+     }
+ 
+@@ -407,10 +415,12 @@ impl WindowsPlatform {
+             .take()
+             .unwrap_or_else(|| WindowingRequest::Windowed(GraphicalEnvironment::detect()));
+         let WindowingRequest::Windowed(environment) = request else {
++            self.early_devices.borrow_mut().discard(); // Keitora patch
+             return;
+         };
+         if let Err(error) = check_can_show_windows(&environment) {
+             log::info!("starting headless: {error:#}");
++            self.early_devices.borrow_mut().discard(); // Keitora patch
+             return;
+         }
+         self.attach_gpu()
+@@ -419,7 +429,13 @@ impl WindowsPlatform {
+ 
+     /// Creates the DirectX devices that windows draw with, and starts vsync.
+     fn attach_gpu(&self) -> Result<()> {
+-        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
++        // Keitora patch: the devices created early when there are any (only the first
++        // attach), else created now.
++        let devices = self
++            .early_devices
++            .borrow_mut()
++            .take()
++            .context("Creating DirectX devices")?;
+         *self.inner.state.directx_devices.borrow_mut() = Some(devices);
+         self.begin_vsync_thread();
+         Ok(())
+@@ -593,6 +609,8 @@ impl Platform for WindowsPlatform {
+         gpui::private::serde_json::json!({
+             "keitora_patches": crate::frame_demand::PATCHES,
+             "vsync": crate::frame_demand::mode_name(crate::frame_demand::always()),
++            // Keitora patch: which path made the DirectX devices the platform holds.
++            "devices": self.early_devices.borrow().made_name(),
+             "paints": paints,
+             "presents": presents,
+         })
+@@ -1789,6 +1807,17 @@ fn check_device_lost(device: &ID3D11Device) -> bool {
+     }
+ }
+ 
++/// Keitora patch: whether this platform creates its DirectX devices early.
++fn early_devices(headless: bool) -> bool {
++    use std::sync::OnceLock;
++    static EARLY: OnceLock<bool> = OnceLock::new();
++    !headless
++        && *EARLY.get_or_init(|| {
++            let value = std::env::var(crate::early_devices::DEVICES_ENV).ok();
++            crate::early_devices::early_from_env(false, value.as_deref())
++        })
++}
++
+ /// Checks that this process can show windows in the session `environment` names.
+ fn check_can_show_windows(environment: &GraphicalEnvironment) -> Result<()> {
+     let current = GraphicalEnvironment::detect().session_id;

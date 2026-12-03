@@ -1,0 +1,2 @@
+note: keitora home: herdr\resume.db-wal changed (live writer)
+ok: live servers, the Keitora home and herdr folders unchanged

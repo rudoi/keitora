@@ -390,10 +390,11 @@ fn a_worktree_filter_adds_its_last_five_turns() {
     assert_eq!(wts[0]["name"], "bravo");
     let turns = out.value["detail"]["turns"].as_array().unwrap();
     assert_eq!(turns.len(), STATUS_TURNS);
-    assert_eq!(
-        turns[0].as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["completed_at", "kind", "reply_source", "signal"]
-    );
+    // Sorted here: a workspace build that turns on serde_json's `preserve_order` (GPUI
+    // does) keeps insertion order instead of sorting map keys.
+    let mut keys = turns[0].as_object().unwrap().keys().collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(keys, ["completed_at", "kind", "reply_source", "signal"]);
     assert_eq!(turns[0]["kind"], "human");
     assert_eq!(turns[0]["signal"], "hook", "newest first (the sixth turn)");
     assert!(turns[0]["completed_at"].as_str().unwrap().ends_with('Z'));

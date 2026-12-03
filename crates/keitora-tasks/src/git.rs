@@ -1,5 +1,5 @@
 //! Reusable `git` command construction for callers outside this crate (notably the
-//! Tauri app's diff subsystem). The low-level builder lives in [`crate::config`]
+//! diff engine). The low-level builder lives in [`crate::config`]
 //! (`git_command`) with the Windows no-window flag and the unix PATH augmentation that
 //! lets the LFS filter resolve `git-lfs`; this module re-exports it and adds a
 //! worktree-scoped variant with optional-locks disabled.

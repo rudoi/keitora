@@ -100,6 +100,19 @@ pub(crate) fn find_legacy_config_from(start: &Path) -> Option<PathBuf> {
 // Project-root derivation
 // ---------------------------------------------------------------------------
 
+/// The project root and the task DB a migration of the legacy file at `legacy_path` would
+/// use, read without writing anything: a caller confined to some folder checks both first.
+pub fn legacy_migration_paths(legacy_path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let text = std::fs::read_to_string(legacy_path)
+        .map_err(|e| Error::Config(format!("reading {}: {e}", legacy_path.display())))?;
+    let legacy: LegacyConfig = serde_json::from_str(&text)
+        .map_err(|e| Error::Config(format!("parsing {}: {e}", legacy_path.display())))?;
+    Ok((
+        derive_project_root(legacy_path),
+        PathBuf::from(legacy.db_path),
+    ))
+}
+
 /// Derive the committed project root for the implicit (`resolve()`) migration
 /// trigger.
 ///
@@ -182,10 +195,11 @@ fn deprecation_warning(keitora_toml: &Path) -> String {
 ///
 /// On success, prints the deprecation warning to stderr and returns the freshly
 /// loaded [`ProjectConfig`]. Idempotent: if the target `keitora.toml` already
-/// exists, returns the existing config with no warning.
-pub fn migrate_legacy(legacy_path: &Path) -> Result<(ProjectConfig, bool)> {
+/// exists, returns the existing config with no warning. The project is registered in
+/// the user registry at `registry`.
+pub fn migrate_legacy(registry: &Path, legacy_path: &Path) -> Result<(ProjectConfig, bool)> {
     let project_root = derive_project_root(legacy_path);
-    let migrated = migrate_legacy_inner(legacy_path, &project_root)?;
+    let migrated = migrate_legacy_inner(registry, legacy_path, &project_root)?;
 
     // Load the freshly written (or pre-existing) keitora.toml so resolution returns
     // a fully-canonicalized ProjectConfig.
@@ -210,7 +224,11 @@ pub fn migrate_legacy(legacy_path: &Path) -> Result<(ProjectConfig, bool)> {
 /// Returns `Ok(Some(keitora_toml_path))` when a new `keitora.toml` was written (so the
 /// caller can emit the one-time deprecation warning), or `Ok(None)` when the
 /// idempotency guard fired (a `keitora.toml` already existed — no-op, no warning).
-pub fn migrate_legacy_inner(legacy_path: &Path, project_root: &Path) -> Result<Option<PathBuf>> {
+pub fn migrate_legacy_inner(
+    registry: &Path,
+    legacy_path: &Path,
+    project_root: &Path,
+) -> Result<Option<PathBuf>> {
     let keitora_toml = project_root.join("keitora.toml");
 
     // Idempotency guard: already migrated → no-op, no warning.
@@ -268,16 +286,13 @@ pub fn migrate_legacy_inner(legacy_path: &Path, project_root: &Path) -> Result<O
         .map_err(|e| Error::Config(format!("writing {}: {e}", keitora_toml.display())))?;
 
     // 5. Register + activate in the user registry.
-    let _registry = UserConfig::write_lock();
-    let mut registry =
-        UserConfig::load().map_err(|e| Error::Config(format!("loading user registry: {e}")))?;
-    registry.register(&name, project_root.to_path_buf());
-    if registry.active.is_none() {
-        registry.set_active(&name);
-    }
-    registry
-        .save()
-        .map_err(|e| Error::Config(format!("saving user registry: {e}")))?;
+    UserConfig::modify_at(registry, |reg| {
+        reg.register(&name, project_root.to_path_buf());
+        if reg.active.is_none() {
+            reg.set_active(&name);
+        }
+    })
+    .map_err(|e| Error::Config(format!("updating user registry: {e}")))?;
 
     Ok(Some(keitora_toml))
 }
@@ -285,23 +300,19 @@ pub fn migrate_legacy_inner(legacy_path: &Path, project_root: &Path) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TEST_ENV_LOCK;
     use tempfile::TempDir;
 
     // --- Unit 3: JSON → TOML migration ---
 
     #[test]
     fn migrates_legacy_json_to_toml_and_is_idempotent() {
-        // The migration registers in the user registry; isolate it to a tempdir
-        // via $KEITORA_CONFIG_HOME (same mechanism + lock as the config tests).
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
+        // The migration registers in the user registry it is given: a tempdir one.
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().canonicalize().unwrap();
-
-        // Redirect the user registry into the tempdir so the real one is
-        // untouched.
-        std::env::set_var("KEITORA_CONFIG_HOME", base.join("user_config"));
+        let registry = base
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
 
         // Synthetic absolute db_path inside the tempdir, file created so
         // canonicalize() succeeds.
@@ -331,7 +342,7 @@ mod tests {
         let project_root = project_root.canonicalize().unwrap();
 
         // --- First migration ---
-        let written = migrate_legacy_inner(&legacy_path, &project_root)
+        let written = migrate_legacy_inner(&registry, &legacy_path, &project_root)
             .unwrap()
             .expect("first call writes keitora.toml");
         assert_eq!(written, project_root.join("keitora.toml"));
@@ -393,7 +404,7 @@ mod tests {
         );
 
         // Registry: project registered + active.
-        let reg = UserConfig::load().unwrap();
+        let reg = UserConfig::load_from(&registry).unwrap();
         assert!(reg.projects.contains_key("keitora"));
         assert_eq!(reg.projects["keitora"].path, project_root);
         assert_eq!(reg.active.as_deref(), Some("keitora"));
@@ -403,15 +414,13 @@ mod tests {
             .unwrap()
             .modified()
             .unwrap();
-        let second = migrate_legacy_inner(&legacy_path, &project_root).unwrap();
+        let second = migrate_legacy_inner(&registry, &legacy_path, &project_root).unwrap();
         assert!(second.is_none(), "second call is a no-op (no warning)");
         let mtime_after = std::fs::metadata(project_root.join("keitora.toml"))
             .unwrap()
             .modified()
             .unwrap();
         assert_eq!(mtime_before, mtime_after, "keitora.toml mtime unchanged");
-
-        std::env::remove_var("KEITORA_CONFIG_HOME");
     }
 
     // --- Worked-example path rewrite (design doc) ---

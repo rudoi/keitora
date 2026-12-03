@@ -1,5 +1,9 @@
 ﻿# Keitora — Logistics Dispatch · Build Plan
 
+> **Status:** historical. This plan was written for the Tauri app, which has been removed. The
+> current architecture is in docs/architecture.md; the decisions are in docs/adr/. Sections 3 and 8
+> below were updated to match; the phases in section 9 are kept as the record of how it was built.
+
 A cross-platform (Mac-first) desktop app that unifies **task tracking** and the **live Claude Code
 terminal sessions** across a multi-worktree repo, plus an **advisory dispatcher** that matches open
 tasks to available worktrees. The app is desktop-only; the former mobile/remote surface (iOS client,
@@ -51,41 +55,12 @@ online backend (below) without touching consumers.
 
 ---
 
-## 3. Architecture (Tauri)
+## 3. Architecture
 
-```
-┌─────────────────────────── Keitora (Tauri) ─────────────────────────┐
-│  Webview · React 19 + Vite + TS                                      │
-│   ┌────────────┐  ┌──────────────────────────────────────────────┐  │
-│   │ Task Board │  │ Terminal Grid — xterm.js, one pane / worktree │  │
-│   │ (Kanban,   │  │ sayo · sol · idris · chaerin · feng · vesper  │  │
-│   │  live)     │  │ each pane: idle/busy/waiting badge + task #   │  │
-│   └────────────┘  └──────────────────────────────────────────────┘  │
-│   ┌──────────────── Dispatcher (advisory) ─────────────────────────┐ │
-│   │ Suggestion cards: "idris idle + tag dialogue → #42"  [Approve] │ │
-│   └────────────────────────────────────────────────────────────────┘│
-├──────────────── Tauri commands (invoke) + events ───────────────────┤
-│  Rust backend (src-tauri/)                                          │
-│   • pty.rs       portable-pty: spawn/own one PTY per worktree,      │
-│                  stream output → events, accept input/resize        │
-│   • tasks.rs     rusqlite on shared/tasks.db (WAL); reuse atomic    │
-│                  claim SQL; poll for external changes → event       │
-│   • sessions.rs  worktree_sessions state, fed by Claude Code hooks  │
-│   • dispatch.rs  headless `claude -p` → assignment proposals        │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-### Backend ↔ frontend contract
-- **Events (Rust → JS):**
-  - `pty://output/<worktree>` — raw bytes for that pane's xterm.
-  - `pty://exit/<worktree>` — session ended.
-  - `tasks://changed` — DB changed (carries new revision); frontend refetches the board.
-  - `sessions://changed` — a worktree's idle/busy/waiting state changed.
-- **Commands (JS → Rust, `invoke`):**
-  - `pty_write(worktree, data)`, `pty_resize(worktree, cols, rows)`, `pty_restart(worktree)`.
-  - `tasks_list(filter)`, `task_claim(id, worktree)`, `task_done(id, worktree)`, `task_update(...)`,
-    `task_new(...)`, `task_board()` — thin wrappers over the same SQL the CLI uses.
-  - `dispatch_suggest()` → ranked proposals; `dispatch_apply(worktree, task_id)` → gated injection.
+The Tauri app this section described (a React webview over Tauri commands and events) has been
+replaced by one native GPUI app. The current architecture, with its crate map, the Surface seam the
+views call through, Run settings, Test homes, the herdr server and the release path, is in
+[docs/architecture.md](architecture.md).
 
 ---
 
@@ -285,35 +260,31 @@ headless-propose + UI-approve is more transparent and keeps the LLM out of the i
 
 ```
 keitora/
-  docs/build-plan.md            ← this document
-  package.json  vite.config.ts  tsconfig.json
-  src/                          ← React 19 frontend
-    main.tsx  App.tsx
-    components/
-      Shell/        AppShell.tsx Rail.tsx TopBar.tsx Inspector.tsx
-      TerminalGrid/ TerminalPane.tsx   (xterm.js + fit + webgl + search)
-      TaskBoard/                        (task board UI — kanban by worktree)
-      Dispatcher/   SuggestionsPanel.tsx
-    lib/ipc.ts  lib/events.ts           (invoke + event wrappers)
-    styles/tokens.css  tailwind.config.ts   (design-token layer)
   crates/
-    keitora-tasks/    (Rust task-store library: schema, atomic claim, deps — shared by CLI + app)  [done]
-    keitora-cli/      (clap CLI `task` over keitora-tasks)                                            [done]
-  task                                    (wrapper script for the CLI)                          [done]
-  Cargo.toml                              ([workspace] over crates + src-tauri)                 [done]
-  src-tauri/
-    Cargo.toml  tauri.conf.json
-    src/
-      main.rs        (setup, command/event registration)
-      pty.rs         (portable-pty session manager)
-      tasks.rs       (thin Tauri commands over the keitora-tasks crate; change polling)
-      sessions.rs    (worktree_sessions ingestion + watch)
-      dispatch.rs    (headless claude proposals)
+    keitora-app/          the app: window, views, store (lib + the keitora-app bin)
+    keitora-surfaces/     the Surface traits, the Keitora handle, seam rules, contract suites
+    keitora-live/         every Surface over a home: sessions, the herdr server, flows
+    keitora-demo/         the Demo world (in memory, JSON scenarios)
+    keitora-terminal/     the terminal model, render state, pane attach, paste
+    keitora-stream/       the keitora-herdr byte-stream client
+    keitora-core/         domain logic and Run settings
+    keitora-tasks/        the task store, registry, rules (shared by the CLI and the app)
+    keitora-cli/          the `keitora` CLI
+    keitora-updater/      the self-updater
+  tools/
+    keitora-bundle/       the installer and packager, the frozen Tauri-updater oracle
+    keitora-harness/      demo, screenshot, perf and smoke runs over the app lib
+    keitora-probe/        the perf measurement core
+    keitora-perf/         the perf regression gate and baselines.json
+    keitora-test-home/    Test homes: seed, rails, Run settings of a run on one
+    keitora-fake-agents/  the Fake agent CLIs
+  vendor/  patches/       GPUI, vendored, and the patch sets it carries
+  packaging/              icons and the NSIS installer script
+  scripts/                release scripts (slim Node), bundle, perf, test-home, cross-check
+  docs/                   architecture.md, adr/, this document
 ```
 
-Key crates: `tauri`, `portable-pty`, `rusqlite` (bundled, WAL), `serde`, `notify` (fs watch), `tokio`.
-Frontend: React 19, `@xterm/xterm` + `@xterm/addon-fit`/`-webgl`/`-search`, **Tailwind CSS + Radix UI**,
-`react-resizable-panels`, `lucide-react`, `motion`, `@dnd-kit/*` (drag-to-dispatch).
+See [docs/architecture.md](architecture.md) for what each crate depends on.
 
 ---
 

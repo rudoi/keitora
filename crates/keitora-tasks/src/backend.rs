@@ -19,7 +19,7 @@ pub struct DoneOutcome {
 }
 
 /// One entry returned by `dispatched_reservations`. Replaces `(i64, String)`.
-/// `Serialize` so the Tauri command can return it directly (a JSON object
+/// `Serialize` so a host can return it as JSON (a JSON object
 /// `{task_id, worktree}` — NOT the old positional `[id, "wt"]` array).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Reservation {
@@ -89,8 +89,8 @@ pub enum ReserveOutcome {
 /// A single board read: the task list plus the active dispatch reservations the
 /// board renders as `sent ✓` chips. The two are always fetched together by the UI.
 ///
-/// `Serialize` is required: a Tauri command that returns `BoardSnapshot`
-/// across the IPC boundary. Both `TaskWithDeps` and `Reservation` already derive
+/// `Serialize` is required: a host returns `BoardSnapshot`
+/// as JSON. Both `TaskWithDeps` and `Reservation` already derive
 /// `Serialize`, so adding it here costs nothing and avoids a compilation error there.
 #[derive(Debug, serde::Serialize)]
 pub struct BoardSnapshot {
@@ -213,7 +213,7 @@ pub type BackendResult<T> = Result<T, BackendError>;
 /// The `Conflict` a `delete` returns when other tasks still depend on `id`.
 /// Shared by both backends so the wording can't drift between them.
 pub(crate) fn dependents_conflict(id: i64, dependents: &[i64]) -> BackendError {
-    BackendError::Conflict(format!("task {id} is depended on by {dependents:?}"))
+    BackendError::Conflict(crate::rules::delete_refusal(id, dependents).unwrap_or_default())
 }
 
 // ---- Trait ---------------------------------------------------------------

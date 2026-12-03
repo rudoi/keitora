@@ -95,16 +95,68 @@ pub fn discover_worktrees(
 /// project we write there and the committed `keitora.toml` is left untouched. For an
 /// unregistered project (fresh clone, not yet onboarded) we fall back to the
 /// surgical committed-file rewrite so existing behavior is preserved.
-pub fn set_project_worktrees(project_root: &Path, entries: &[WorktreeEntry]) -> Result<()> {
+///
+/// Works on the user registry at `registry`, returning the project's worktree names
+/// from just before the write. The read and the write happen under one
+/// [`UserConfig::write_lock`], so another writer in this process can't slip between
+/// them. "Before" is read best-effort (the effective list of the registered entry, or
+/// the committed list of an unregistered project; empty when unreadable): a broken
+/// `keitora.toml` never blocks the write.
+pub fn set_project_worktrees_at(
+    registry: &Path,
+    project_root: &Path,
+    entries: &[WorktreeEntry],
+) -> Result<Vec<String>> {
+    set_worktrees_in(registry, project_root, entries, false)
+}
+
+/// [`set_project_worktrees_at`] for a registered project only: an unregistered one is
+/// refused, and its committed `keitora.toml` is never rewritten (a writer that may touch
+/// the registry alone, such as the app on the user's real projects).
+pub fn set_registered_worktrees_at(
+    registry: &Path,
+    project_root: &Path,
+    entries: &[WorktreeEntry],
+) -> Result<Vec<String>> {
+    set_worktrees_in(registry, project_root, entries, true)
+}
+
+fn set_worktrees_in(
+    registry: &Path,
+    project_root: &Path,
+    entries: &[WorktreeEntry],
+    registered_only: bool,
+) -> Result<Vec<String>> {
     let _registry = UserConfig::write_lock();
-    let mut registry = UserConfig::load().map_err(|e| Error::Config(e.to_string()))?;
-    if registry
-        .set_project_worktrees_by_root(project_root, entries)
-        .map_err(|e| Error::Config(e.to_string()))?
-    {
-        return Ok(());
+    let mut reg = UserConfig::load_from(registry).map_err(|e| Error::Config(e.to_string()))?;
+    let names = |list: Vec<WorktreeEntry>| list.into_iter().map(|e| e.name).collect();
+    // The registry entry's own list when it has one, else its effective list.
+    let registered = reg
+        .project_ref_by_root(project_root)
+        .map(|pref| match &pref.worktrees {
+            Some(list) => Ok(list.clone()),
+            None => crate::config::effective_config(pref).map(|pc| pc.worktree_entries()),
+        });
+    match registered {
+        Some(before) => {
+            reg.set_project_worktrees_by_root(project_root, entries);
+            reg.save_to(registry)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            Ok(before.map(names).unwrap_or_default())
+        }
+        None if registered_only => Err(Error::Config(format!(
+            "{} is not a registered project",
+            project_root.display()
+        ))),
+        None => {
+            let before = ProjectConfig::load(project_root)
+                .map(|pc| pc.worktree_entries())
+                .map(names)
+                .unwrap_or_default();
+            set_committed_worktrees(project_root, entries)?;
+            Ok(before)
+        }
     }
-    set_committed_worktrees(project_root, entries)
 }
 
 /// Surgically set `[tasks].worktrees` in `<project_root>/keitora.toml` to `entries`,
@@ -155,21 +207,41 @@ fn set_committed_worktrees(project_root: &Path, entries: &[WorktreeEntry]) -> Re
 /// Either way `name` is appended to the effective worktree list (registry for a
 /// registered project, else the committed `[tasks].worktrees`). Fails without
 /// partial config writes on any validation error.
-pub fn create_worktree(pc: &ProjectConfig, name: &str) -> Result<ResolvedWorktree> {
+pub fn create_worktree(
+    registry: &Path,
+    pc: &ProjectConfig,
+    name: &str,
+) -> Result<ResolvedWorktree> {
+    create_worktree_in(registry, pc, name, false)
+}
+
+/// [`create_worktree`] for a registered project only: an unregistered one is refused
+/// before any git call, and its committed `keitora.toml` is never rewritten.
+pub fn create_registered_worktree(
+    registry: &Path,
+    pc: &ProjectConfig,
+    name: &str,
+) -> Result<ResolvedWorktree> {
+    create_worktree_in(registry, pc, name, true)
+}
+
+fn create_worktree_in(
+    registry: &Path,
+    pc: &ProjectConfig,
+    name: &str,
+    registered_only: bool,
+) -> Result<ResolvedWorktree> {
+    if registered_only {
+        let reg = UserConfig::load_from(registry).map_err(|e| Error::Config(e.to_string()))?;
+        if reg.project_ref_by_root(&pc.root).is_none() {
+            return Err(Error::Config(format!(
+                "{} is not a registered project",
+                pc.root.display()
+            )));
+        }
+    }
     // 1. Validate the name.
-    if name.is_empty() {
-        return Err(Error::Config("worktree name must not be empty".to_string()));
-    }
-    if name.contains('/') || name.contains('\\') || name.contains("..") || name.starts_with('.') {
-        return Err(Error::Config(format!(
-            "invalid worktree name {name:?}: must not contain '/', '\\', '..', or start with '.'"
-        )));
-    }
-    if pc.worktrees().iter().any(|w| w == name) {
-        return Err(Error::Config(format!(
-            "worktree {name:?} is already configured"
-        )));
-    }
+    crate::rules::validate_worktree_name(name, &pc.worktrees()).map_err(Error::Config)?;
 
     // 2. Decide CREATE vs ADOPT. If the target path already exists, it's only
     //    acceptable when it is itself a git worktree of THIS project — then we
@@ -229,7 +301,7 @@ pub fn create_worktree(pc: &ProjectConfig, name: &str) -> Result<ResolvedWorktre
     // 7. Register the worktree ADDITIVELY. Re-read the CURRENT effective list
     //    fresh (the registry may have changed since `pc` was resolved — and the
     //    adopt path is reachable precisely when on-disk state and `pc` diverge),
-    //    so persisting never clobbers worktrees added since. `set_project_worktrees`
+    //    so persisting never clobbers worktrees added since. `set_project_worktrees_at`
     //    overwrites the stored list, so the merge has to happen here. The new entry
     //    carries the created/adopted PATH so it never needs reconstruction.
     //    Read via `effective_entries_for` (registry-aware, file-less safe): a
@@ -237,15 +309,15 @@ pub fn create_worktree(pc: &ProjectConfig, name: &str) -> Result<ResolvedWorktre
     //    registry's scaffold defaults instead of hard-failing on a missing file;
     //    the git worktree is already on disk by now, so a load error here
     //    would strand it untracked.
-    let mut entries = effective_entries_for(&pc.root)?;
+    let mut entries = effective_entries_for(registry, &pc.root)?;
     if !entries.iter().any(|e| e.name == name) {
         entries.push(WorktreeEntry::new(name, path.clone()));
     }
-    set_project_worktrees(&pc.root, &entries)?;
+    set_worktrees_in(registry, &pc.root, &entries, registered_only)?;
 
     // 8. Return the resolved + classified worktree. The freshly-created entry
     //    carries no explicit `cli`, so its resolved CLI is the user default.
-    let user = UserConfig::load().unwrap_or_default();
+    let user = UserConfig::load_from(registry).unwrap_or_default();
     Ok(ResolvedWorktree {
         name: name.to_string(),
         path: path.clone(),
@@ -267,13 +339,13 @@ pub fn create_worktree(pc: &ProjectConfig, name: &str) -> Result<ResolvedWorktre
 /// - Runs `discover_worktrees` and builds a name → path map.
 /// - Fills each `path: None` entry from the map; entries git no longer reports are
 ///   left `None` (we never INVENT a path from `worktrees_dir`).
-/// - Persists via [`set_project_worktrees`] and returns `Ok(true)` when anything
+/// - Persists via [`set_project_worktrees_at`] and returns `Ok(true)` when anything
 ///   changed.
-pub fn repair_project_worktree_paths(project_root: &Path) -> Result<bool> {
+pub fn repair_project_worktree_paths(registry: &Path, project_root: &Path) -> Result<bool> {
     // Load the effective entries: registry-stamped when the project is registered,
     // else straight from the committed file (or scaffold defaults for a file-less
     // project). Mirrors how resolution would see the list.
-    let mut entries = effective_entries_for(project_root)?;
+    let mut entries = effective_entries_for(registry, project_root)?;
 
     // Idempotent fast path: nothing to backfill once every entry has a path.
     if entries.iter().all(|e| e.path.is_some()) {
@@ -300,32 +372,36 @@ pub fn repair_project_worktree_paths(project_root: &Path) -> Result<bool> {
     }
 
     if changed {
-        persist_repaired_worktrees(project_root, &entries)?;
+        persist_repaired_worktrees(registry, project_root, &entries)?;
     }
     Ok(changed)
 }
 
 /// Persist the backfilled `entries` for a repair, PRESERVING the project's current
-/// storage tier (Fix 4). Unlike [`set_project_worktrees`] — which routes
+/// storage tier (Fix 4). Unlike [`set_project_worktrees_at`] — which routes
 /// registry-first and would write `Some(list)`, silently promoting a committed-
 /// authoritative project (`ProjectRef.worktrees == None`) into a per-machine
 /// registry override — repair must not change *which* store is authoritative; it
 /// only fills in missing paths.
 ///
-/// - Registry entry already `Some(_)` → write the registry (as `set_project_worktrees`
+/// - Registry entry already `Some(_)` → write the registry (as `set_project_worktrees_at`
 ///   would). The registry is already the authority; keep it there.
 /// - Registry entry `None` (committed-authoritative) → write the COMMITTED file,
 ///   leaving `ProjectRef.worktrees` as `None`. The committed `keitora.toml` exists in
 ///   this case (the project is registered AND relying on its committed list).
 /// - Unregistered project → write the committed file (same as today).
-fn persist_repaired_worktrees(project_root: &Path, entries: &[WorktreeEntry]) -> Result<()> {
-    let registry = UserConfig::load().map_err(|e| Error::Config(e.to_string()))?;
-    let registry_authoritative = registry
+fn persist_repaired_worktrees(
+    registry: &Path,
+    project_root: &Path,
+    entries: &[WorktreeEntry],
+) -> Result<()> {
+    let user = UserConfig::load_from(registry).map_err(|e| Error::Config(e.to_string()))?;
+    let registry_authoritative = user
         .project_ref_by_root(project_root)
         .is_some_and(|pref| pref.worktrees.is_some());
     if registry_authoritative {
         // Registry already owns the list — write it back there.
-        set_project_worktrees(project_root, entries)
+        set_project_worktrees_at(registry, project_root, entries).map(|_| ())
     } else {
         // Committed-authoritative (registered with `worktrees == None`) or
         // unregistered: backfill the committed file and leave the registry alone.
@@ -337,9 +413,9 @@ fn persist_repaired_worktrees(project_root: &Path, entries: &[WorktreeEntry]) ->
 /// project is registered (so a per-machine override wins), else read straight from
 /// the committed file / scaffold defaults. The read seam for
 /// [`repair_project_worktree_paths`].
-fn effective_entries_for(project_root: &Path) -> Result<Vec<WorktreeEntry>> {
-    let registry = UserConfig::load().map_err(|e| Error::Config(e.to_string()))?;
-    if let Some(pref) = registry.project_ref_by_root(project_root) {
+fn effective_entries_for(registry: &Path, project_root: &Path) -> Result<Vec<WorktreeEntry>> {
+    let user = UserConfig::load_from(registry).map_err(|e| Error::Config(e.to_string()))?;
+    if let Some(pref) = user.project_ref_by_root(project_root) {
         let pc = effective_config(pref).map_err(|e| Error::Config(e.to_string()))?;
         return Ok(pc.worktree_entries());
     }
@@ -516,11 +592,13 @@ detached
     #[test]
     fn set_worktrees_preserves_relative_db_path_and_other_fields() {
         // Exercises the UNREGISTERED fallback: an empty hermetic registry means
-        // set_project_worktrees writes the committed keitora.toml surgically.
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // set_project_worktrees_at writes the committed keitora.toml surgically.
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        std::env::set_var("KEITORA_CONFIG_HOME", root.join("user_config"));
+        let reg_path = root
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
         std::fs::write(
             root.join("keitora.toml"),
             "[project]\nname = \"keitora\"\nworktrees_dir = \"../keitora-worktrees\"\n\n\
@@ -529,7 +607,8 @@ detached
         )
         .unwrap();
 
-        set_project_worktrees(
+        set_project_worktrees_at(
+            &reg_path,
             root,
             &[
                 WorktreeEntry::name_only("keitora"),
@@ -556,15 +635,12 @@ detached
         );
         assert_eq!(doc["project"]["name"].as_str(), Some("keitora"));
         assert_eq!(doc["tasks"]["archive_days"].as_integer(), Some(30));
-
-        std::env::remove_var("KEITORA_CONFIG_HOME");
     }
 
     // --- create_worktree -----------------------------------------------------
 
     use crate::config::{ProjectConfig, UserConfig};
     use crate::model::WorktreeStatus;
-    use crate::TEST_ENV_LOCK;
 
     /// Run a git command in `dir`, panicking with stderr on failure.
     fn git(dir: &Path, args: &[&str]) {
@@ -623,6 +699,12 @@ detached
         (tmp, base, root)
     }
 
+    /// A registry path beside `pc`'s repo that no test registers anything in: the
+    /// project resolves as unregistered, and the file is never written.
+    fn no_registry(pc: &ProjectConfig) -> PathBuf {
+        pc.root.with_file_name("no-registry").join("keitora.toml")
+    }
+
     /// Build a temp git repo with an initial commit on `main`, plus a scaffolded
     /// `keitora.toml` whose `worktrees_dir` is an ABSOLUTE temp path (so no `~`
     /// expansion is involved). Returns the TempDir (kept alive by the caller),
@@ -657,7 +739,8 @@ detached
     /// add` had already run, stranding an untracked worktree on disk.
     #[test]
     fn create_worktree_succeeds_without_committed_keitora_toml() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = crate::test_env::EnvOverride::lock();
+        env.temp_dir_for(crate::KEITORA_HOME_ENV);
         let (_tmp, base, root) = init_repo(true);
         assert!(
             !root.join("keitora.toml").exists(),
@@ -669,19 +752,22 @@ detached
         // tester's REAL home; override it with an absolute temp path so the
         // worktree lands inside the sandbox. `register()` takes no such arg, so
         // set it on the `ProjectRef` directly before saving.
-        std::env::set_var("KEITORA_CONFIG_HOME", base.join("user_config"));
+        let reg_path = base
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
         let wt_dir = base.join("worktrees");
         let mut reg = UserConfig::default();
         reg.register("repo", root.clone());
         reg.projects.get_mut("repo").unwrap().worktrees_dir =
             Some(wt_dir.to_string_lossy().into_owned());
-        reg.save().unwrap();
+        reg.save_to(&reg_path).unwrap();
 
         // Resolve `pc` exactly as `resolve_active()` would for the active project:
         // a file-less registered project → `effective_config` (scaffold + overrides).
         let pc = effective_config(reg.projects.get("repo").unwrap()).unwrap();
 
-        let rw = create_worktree(&pc, "feature-x").unwrap();
+        let rw = create_worktree(&reg_path, &pc, "feature-x").unwrap();
 
         // The worktree was created on disk, under the override dir (not real home).
         assert_eq!(rw.name, "feature-x");
@@ -699,7 +785,7 @@ detached
             !root.join("keitora.toml").exists(),
             "create_worktree must not scaffold a committed file"
         );
-        let reloaded = UserConfig::load().unwrap();
+        let reloaded = UserConfig::load_from(&reg_path).unwrap();
         let entries = reloaded.projects["repo"]
             .worktrees
             .clone()
@@ -713,15 +799,13 @@ detached
             Some(rw.path.as_path()),
             "the registered entry carries the created path"
         );
-
-        std::env::remove_var("KEITORA_CONFIG_HOME");
     }
 
     #[test]
     fn create_worktree_happy_path() {
         let (_tmp, root, pc) = temp_repo(true);
 
-        let rw = create_worktree(&pc, "feature-x").unwrap();
+        let rw = create_worktree(&no_registry(&pc), &pc, "feature-x").unwrap();
 
         // Returned path matches worktree_path and is an Available git worktree.
         assert_eq!(rw.name, "feature-x");
@@ -763,12 +847,13 @@ detached
     fn create_worktree_adopts_existing_project_worktree() {
         let (_tmp, root, pc) = temp_repo(true);
         // First call creates "dup" as a real linked worktree + branch.
-        create_worktree(&pc, "dup").unwrap();
+        create_worktree(&no_registry(&pc), &pc, "dup").unwrap();
         // `pc` is stale (in-memory list is still ["repo"], not "dup"), so the
         // step-1 "already configured" guard does not short-circuit — this
         // simulates a worktree that exists on disk but isn't tracked yet. The
         // second call must ADOPT it (not error, not create a second worktree).
-        let rw = create_worktree(&pc, "dup").expect("adopt existing project worktree");
+        let rw = create_worktree(&no_registry(&pc), &pc, "dup")
+            .expect("adopt existing project worktree");
         assert_eq!(rw.name, "dup");
         assert_eq!(rw.status, WorktreeStatus::Available);
         // Adoption skips `git worktree add`, so there is still exactly one "dup".
@@ -784,15 +869,15 @@ detached
     fn create_worktree_rejects_name_already_configured() {
         let (_tmp, _root, pc) = temp_repo(true);
         // "repo" is already in [tasks].worktrees → rejected before any git work.
-        assert!(create_worktree(&pc, "repo").is_err());
+        assert!(create_worktree(&no_registry(&pc), &pc, "repo").is_err());
     }
 
     #[test]
     fn create_worktree_rejects_invalid_names() {
         let (_tmp, root, pc) = temp_repo(true);
-        for bad in ["a/b", "..", ".hidden", ""] {
+        for bad in ["a/b", "..", ".hidden", "", "   "] {
             assert!(
-                create_worktree(&pc, bad).is_err(),
+                create_worktree(&no_registry(&pc), &pc, bad).is_err(),
                 "expected {bad:?} to be rejected"
             );
         }
@@ -816,7 +901,7 @@ detached
         // git worktrees must be rejected — we never touch a foreign directory.
         let path = pc.worktree_path("taken");
         std::fs::create_dir_all(&path).unwrap();
-        let err = create_worktree(&pc, "taken").unwrap_err();
+        let err = create_worktree(&no_registry(&pc), &pc, "taken").unwrap_err();
         assert!(
             format!("{err}").contains("not a worktree of this project"),
             "expected a foreign-path error, got: {err}"
@@ -843,7 +928,7 @@ detached
         // through to `master`, so creation succeeds rather than erroring.
         let (_tmp, root, pc) = temp_repo(false);
 
-        let rw = create_worktree(&pc, "feature-x").unwrap();
+        let rw = create_worktree(&no_registry(&pc), &pc, "feature-x").unwrap();
         assert!(rw.path.exists());
 
         // The new branch was cut from master's tip.
@@ -976,7 +1061,6 @@ detached
 
     #[test]
     fn set_project_worktrees_writes_registry_and_leaves_committed_file_untouched() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -988,12 +1072,17 @@ detached
         .unwrap();
 
         // Hermetic registry with the project registered (empty worktrees).
-        std::env::set_var("KEITORA_CONFIG_HOME", tmp.path().join("user_config"));
+        let reg_path = tmp
+            .path()
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
         let mut reg = UserConfig::default();
         reg.register("repo", root.clone());
-        reg.save().unwrap();
+        reg.save_to(&reg_path).unwrap();
 
-        set_project_worktrees(
+        set_project_worktrees_at(
+            &reg_path,
             &root,
             &[
                 WorktreeEntry::name_only("repo"),
@@ -1003,7 +1092,7 @@ detached
         .unwrap();
 
         // Registry got the list…
-        let reloaded = UserConfig::load().unwrap();
+        let reloaded = UserConfig::load_from(&reg_path).unwrap();
         assert_eq!(
             reloaded.projects["repo"].worktrees,
             Some(vec![
@@ -1013,13 +1102,10 @@ detached
         );
         // …and the committed file is untouched (still just "repo").
         assert_eq!(committed_worktrees(&root), vec!["repo".to_string()]);
-
-        std::env::remove_var("KEITORA_CONFIG_HOME");
     }
 
     #[test]
     fn set_project_worktrees_falls_back_to_committed_for_unregistered() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -1031,9 +1117,14 @@ detached
         .unwrap();
 
         // Empty hermetic registry → no match → committed-file fallback.
-        std::env::set_var("KEITORA_CONFIG_HOME", tmp.path().join("user_config"));
+        let reg_path = tmp
+            .path()
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
 
-        set_project_worktrees(
+        set_project_worktrees_at(
+            &reg_path,
             &root,
             &[WorktreeEntry::name_only("a"), WorktreeEntry::name_only("b")],
         )
@@ -1043,43 +1134,165 @@ detached
             committed_worktrees(&root),
             vec!["a".to_string(), "b".to_string()]
         );
+    }
 
-        std::env::remove_var("KEITORA_CONFIG_HOME");
+    /// A registered repo `repo` under a temp dir, with a temp registry file listing it
+    /// with worktrees `initial`. No environment is touched.
+    fn registered_repo(tmp: &Path, initial: &[&str]) -> (PathBuf, PathBuf) {
+        let root = tmp.canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("keitora.toml"),
+            "[project]\nname = \"repo\"\nworktrees_dir = \"../wt\"\n\n\
+             [tasks]\ndb_path = \"shared/tasks.db\"\nworktrees = [\"repo\"]\n",
+        )
+        .unwrap();
+        let registry = tmp.join("config").join("keitora.toml");
+        let mut reg = UserConfig::default();
+        reg.register("repo", root.clone());
+        reg.projects.get_mut("repo").unwrap().worktrees = Some(
+            initial
+                .iter()
+                .map(|n| WorktreeEntry::name_only(*n))
+                .collect(),
+        );
+        reg.save_to(&registry).unwrap();
+        (root, registry)
+    }
+
+    fn names(entries: &[&str]) -> Vec<WorktreeEntry> {
+        entries
+            .iter()
+            .map(|n| WorktreeEntry::name_only(*n))
+            .collect()
+    }
+
+    fn registered_names(registry: &Path) -> Vec<String> {
+        UserConfig::load_from(registry).unwrap().projects["repo"]
+            .worktrees
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
+    }
+
+    #[test]
+    fn the_before_list_is_read_under_the_registry_lock() {
+        let tmp = TempDir::new().unwrap();
+        let (root, registry) = registered_repo(tmp.path(), &["repo", "a"]);
+        // Hold the lock, start the writer, change the registry, then let it go: the
+        // writer must see the change as its "before", not the list from before it.
+        let held = UserConfig::write_lock();
+        let writer = {
+            let (root, registry) = (root.clone(), registry.clone());
+            std::thread::spawn(move || {
+                set_project_worktrees_at(&registry, &root, &names(&["repo", "c"])).unwrap()
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut reg = UserConfig::load_from(&registry).unwrap();
+        reg.projects.get_mut("repo").unwrap().worktrees = Some(names(&["repo", "b"]));
+        reg.save_to(&registry).unwrap();
+        drop(held);
+        let before = writer.join().unwrap();
+        assert_eq!(before, ["repo", "b"]);
+        assert_eq!(registered_names(&registry), ["repo", "c"]);
+    }
+
+    #[test]
+    fn concurrent_writers_each_see_the_others_write_or_the_original() {
+        for _ in 0..10 {
+            let tmp = TempDir::new().unwrap();
+            let (root, registry) = registered_repo(tmp.path(), &["repo"]);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let spawn = |list: &'static [&'static str]| {
+                let (root, registry, barrier) = (
+                    root.clone(),
+                    registry.clone(),
+                    std::sync::Arc::clone(&barrier),
+                );
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let before = set_project_worktrees_at(&registry, &root, &names(list)).unwrap();
+                    (before, list)
+                })
+            };
+            let one = spawn(&["repo", "x"]);
+            let two = spawn(&["repo", "y"]);
+            let (one, two) = (one.join().unwrap(), two.join().unwrap());
+            let as_strings = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let original = as_strings(&["repo"]);
+            // One writer went first and saw the original; the other saw its write.
+            let chained = (one.0 == original && two.0 == as_strings(one.1))
+                || (two.0 == original && one.0 == as_strings(two.1));
+            assert!(chained, "{one:?} {two:?}");
+        }
+    }
+
+    #[test]
+    fn an_unregistered_project_reports_and_replaces_its_committed_list() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("keitora.toml"),
+            "[project]\nname = \"repo\"\nworktrees_dir = \"../wt\"\n\n\
+             [tasks]\ndb_path = \"shared/tasks.db\"\nworktrees = [\"old\"]\n",
+        )
+        .unwrap();
+        let registry = tmp.path().join("config").join("keitora.toml");
+        let before = set_project_worktrees_at(&registry, &root, &names(&["a", "b"])).unwrap();
+        assert_eq!(before, ["old"]);
+        assert_eq!(committed_worktrees(&root), ["a", "b"]);
+        assert!(
+            !registry.exists(),
+            "the registry is not created for an unregistered project"
+        );
+    }
+
+    #[test]
+    fn a_broken_committed_file_never_blocks_a_registry_write() {
+        let tmp = TempDir::new().unwrap();
+        let (root, registry) = registered_repo(tmp.path(), &["repo"]);
+        std::fs::write(root.join("keitora.toml"), "not = [valid toml").unwrap();
+        let before = set_project_worktrees_at(&registry, &root, &names(&["repo", "z"])).unwrap();
+        assert_eq!(before, ["repo"]);
+        assert_eq!(registered_names(&registry), ["repo", "z"]);
     }
 
     #[test]
     fn set_project_worktrees_by_root_returns_false_for_unknown_root() {
         let mut reg = UserConfig::default();
         reg.register("repo", PathBuf::from("/some/registered/path"));
-        let updated = reg
-            .set_project_worktrees_by_root(
-                Path::new("/a/different/path"),
-                &[WorktreeEntry::name_only("x")],
-            )
-            .unwrap();
+        let updated = reg.set_project_worktrees_by_root(
+            Path::new("/a/different/path"),
+            &[WorktreeEntry::name_only("x")],
+        );
         assert!(!updated);
     }
 
     #[test]
     fn create_worktree_registered_writes_registry_not_committed_file() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_tmp, root, pc) = temp_repo(true); // committed worktrees = ["repo"]
 
         // Register the project so the write goes to the hermetic registry.
-        std::env::set_var(
-            "KEITORA_CONFIG_HOME",
-            root.parent().unwrap().join("user_config"),
-        );
+        let reg_path = root
+            .parent()
+            .unwrap()
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
         let mut reg = UserConfig::default();
         reg.register("repo", root.clone());
-        reg.save().unwrap();
+        reg.save_to(&reg_path).unwrap();
 
-        create_worktree(&pc, "feat").unwrap();
+        create_worktree(&reg_path, &pc, "feat").unwrap();
 
         // Registry got [repo (name-only), feat (with its created PATH)] — the
         // pre-existing committed "repo" stays name-only; the new entry carries the
         // path git reports for it.
-        let reloaded = UserConfig::load().unwrap();
+        let reloaded = UserConfig::load_from(&reg_path).unwrap();
         assert_eq!(
             reloaded.projects["repo"].worktrees,
             Some(vec![
@@ -1089,8 +1302,48 @@ detached
         );
         // …committed file still only "repo".
         assert_eq!(committed_worktrees(&root), vec!["repo".to_string()]);
+    }
 
-        std::env::remove_var("KEITORA_CONFIG_HOME");
+    /// The registry-only forms refuse an unregistered project instead of falling back to
+    /// the committed `keitora.toml`: neither the file nor the repo changes.
+    #[test]
+    fn registered_only_writes_refuse_an_unregistered_project_and_touch_nothing() {
+        let (_tmp, root, pc) = temp_repo(true);
+        let reg_path = no_registry(&pc);
+        let before = std::fs::read(root.join("keitora.toml")).unwrap();
+        let entries = vec![
+            WorktreeEntry::name_only("repo"),
+            WorktreeEntry::name_only("x"),
+        ];
+        assert!(set_registered_worktrees_at(&reg_path, &root, &entries).is_err());
+        assert!(create_registered_worktree(&reg_path, &pc, "feat").is_err());
+        assert_eq!(std::fs::read(root.join("keitora.toml")).unwrap(), before);
+        assert!(!reg_path.exists(), "no registry written");
+        assert!(!pc.worktree_path("feat").exists(), "no git worktree added");
+    }
+
+    /// Registered, they write the registry as the usual forms do.
+    #[test]
+    fn registered_only_writes_go_to_the_registry() {
+        let (_tmp, root, pc) = temp_repo(true);
+        let reg_path = root.parent().unwrap().join("reg").join("keitora.toml");
+        let mut reg = UserConfig::default();
+        reg.register("repo", root.clone());
+        reg.save_to(&reg_path).unwrap();
+        create_registered_worktree(&reg_path, &pc, "feat").unwrap();
+        let names = |p: &Path| -> Vec<String> {
+            UserConfig::load_from(p).unwrap().projects["repo"]
+                .worktrees
+                .clone()
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect()
+        };
+        assert_eq!(names(&reg_path), ["repo", "feat"]);
+        set_registered_worktrees_at(&reg_path, &root, &[WorktreeEntry::name_only("repo")]).unwrap();
+        assert_eq!(names(&reg_path), ["repo"]);
+        assert_eq!(committed_worktrees(&root), vec!["repo".to_string()]);
     }
 
     #[test]
@@ -1098,15 +1351,16 @@ detached
         // A created worktree is still PLACED under `worktrees_dir` (the
         // placement policy is unchanged), and the persisted entry now carries that
         // path so resolution never has to reconstruct it.
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_tmp, root, pc) = temp_repo(true);
         // Unregistered → write goes to the committed file (hermetic registry).
-        std::env::set_var(
-            "KEITORA_CONFIG_HOME",
-            root.parent().unwrap().join("user_config"),
-        );
+        let reg_path = root
+            .parent()
+            .unwrap()
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
 
-        let rw = create_worktree(&pc, "feature-y").unwrap();
+        let rw = create_worktree(&reg_path, &pc, "feature-y").unwrap();
 
         // Placement: under the configured worktrees_dir (the absolute temp path),
         // i.e. worktrees_root()/feature-y, exactly as before path-carrying entries.
@@ -1121,8 +1375,6 @@ detached
             Some(expected.to_string_lossy().into_owned()),
             "persisted entry carries the created path"
         );
-
-        std::env::remove_var("KEITORA_CONFIG_HOME");
     }
 
     #[test]
@@ -1131,19 +1383,21 @@ detached
         // + a real git-worktree-populated repo: the first repair call backfills the
         // paths from `git worktree list`, persists them, and returns true; the
         // second call is a no-op (returns false, rewrites nothing).
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_tmp, root, pc) = temp_repo(true);
         // Unregistered → committed-file write path (hermetic registry).
-        std::env::set_var(
-            "KEITORA_CONFIG_HOME",
-            root.parent().unwrap().join("user_config"),
-        );
+        let reg_path = root
+            .parent()
+            .unwrap()
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
 
         // Create two real linked worktrees, then REWRITE the committed list as bare
         // names (path: None) to simulate a legacy / legacy config.
-        create_worktree(&pc, "alpha").unwrap();
-        create_worktree(&pc, "bravo").unwrap();
-        set_project_worktrees(
+        create_worktree(&reg_path, &pc, "alpha").unwrap();
+        create_worktree(&reg_path, &pc, "bravo").unwrap();
+        set_project_worktrees_at(
+            &reg_path,
             &root,
             &[
                 WorktreeEntry::name_only("repo"),
@@ -1157,7 +1411,7 @@ detached
 
         // First repair: backfills alpha/bravo from `git worktree list`, persists.
         assert!(
-            repair_project_worktree_paths(&root).unwrap(),
+            repair_project_worktree_paths(&reg_path, &root).unwrap(),
             "first repair must report a change"
         );
         // alpha/bravo now carry their on-disk worktree paths. Compare canonically
@@ -1177,7 +1431,7 @@ detached
         // Capture the file, run repair again: must be a NO-OP (false, no rewrite).
         let after_first = std::fs::read_to_string(root.join("keitora.toml")).unwrap();
         assert!(
-            !repair_project_worktree_paths(&root).unwrap(),
+            !repair_project_worktree_paths(&reg_path, &root).unwrap(),
             "second repair must be idempotent (no change)"
         );
         let after_second = std::fs::read_to_string(root.join("keitora.toml")).unwrap();
@@ -1185,8 +1439,6 @@ detached
             after_first, after_second,
             "idempotent repair must not rewrite the file"
         );
-
-        std::env::remove_var("KEITORA_CONFIG_HOME");
     }
 
     #[test]
@@ -1196,19 +1448,20 @@ detached
         // Repair must backfill the paths into the COMMITTED file and must NOT
         // promote the registry entry to `Some(_)` (which would silently flip the
         // project from committed-shared to machine-local-pinned).
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_tmp, root, pc) = temp_repo(true);
 
         // Register the project but leave its worktree override unset (None).
-        std::env::set_var(
-            "KEITORA_CONFIG_HOME",
-            root.parent().unwrap().join("user_config"),
-        );
+        let reg_path = root
+            .parent()
+            .unwrap()
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
         let mut reg = UserConfig::default();
         reg.register("repo", root.clone());
-        reg.save().unwrap();
+        reg.save_to(&reg_path).unwrap();
         assert_eq!(
-            UserConfig::load().unwrap().projects["repo"].worktrees,
+            UserConfig::load_from(&reg_path).unwrap().projects["repo"].worktrees,
             None,
             "precondition: registry entry is committed-authoritative (None)"
         );
@@ -1217,12 +1470,12 @@ detached
         // additive writes inside create_worktree route to the registry — so reset
         // the registry override back to None afterwards to restore the
         // committed-authoritative state we want to exercise.
-        create_worktree(&pc, "alpha").unwrap();
-        create_worktree(&pc, "bravo").unwrap();
+        create_worktree(&reg_path, &pc, "alpha").unwrap();
+        create_worktree(&reg_path, &pc, "bravo").unwrap();
         {
-            let mut reg = UserConfig::load().unwrap();
+            let mut reg = UserConfig::load_from(&reg_path).unwrap();
             reg.projects.get_mut("repo").unwrap().worktrees = None;
-            reg.save().unwrap();
+            reg.save_to(&reg_path).unwrap();
         }
         // Rewrite the COMMITTED list as bare names (path: None) to simulate a
         // legacy committed config that repair must backfill.
@@ -1237,14 +1490,14 @@ detached
         .unwrap();
         assert_eq!(committed_worktree_path(&root, "alpha"), None);
         assert_eq!(
-            UserConfig::load().unwrap().projects["repo"].worktrees,
+            UserConfig::load_from(&reg_path).unwrap().projects["repo"].worktrees,
             None,
             "registry reset to committed-authoritative (None)"
         );
 
         // Repair backfills.
         assert!(
-            repair_project_worktree_paths(&root).unwrap(),
+            repair_project_worktree_paths(&reg_path, &root).unwrap(),
             "repair must report a change"
         );
 
@@ -1257,12 +1510,10 @@ detached
         );
         // …and the registry entry stays None (NOT promoted to Some).
         assert_eq!(
-            UserConfig::load().unwrap().projects["repo"].worktrees,
+            UserConfig::load_from(&reg_path).unwrap().projects["repo"].worktrees,
             None,
             "registry must stay committed-authoritative (None) after repair"
         );
-
-        std::env::remove_var("KEITORA_CONFIG_HOME");
     }
 
     #[test]
@@ -1270,22 +1521,24 @@ detached
         // Fix 4, companion case: a registered project whose
         // `ProjectRef.worktrees == Some(_)` is registry-authoritative. Repair must
         // continue to write the REGISTRY (the committed file is left untouched).
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_tmp, root, pc) = temp_repo(true);
 
-        std::env::set_var(
-            "KEITORA_CONFIG_HOME",
-            root.parent().unwrap().join("user_config"),
-        );
+        let reg_path = root
+            .parent()
+            .unwrap()
+            .join("user_config")
+            .join("keitora")
+            .join("keitora.toml");
         let mut reg = UserConfig::default();
         reg.register("repo", root.clone());
-        reg.save().unwrap();
+        reg.save_to(&reg_path).unwrap();
 
         // Two real linked worktrees; pin a path-less list into the REGISTRY (Some)
         // so the entry is registry-authoritative with paths to backfill.
-        create_worktree(&pc, "alpha").unwrap();
-        create_worktree(&pc, "bravo").unwrap();
-        set_project_worktrees(
+        create_worktree(&reg_path, &pc, "alpha").unwrap();
+        create_worktree(&reg_path, &pc, "bravo").unwrap();
+        set_project_worktrees_at(
+            &reg_path,
             &root,
             &[
                 WorktreeEntry::name_only("repo"),
@@ -1295,7 +1548,7 @@ detached
         )
         .unwrap();
         assert!(
-            UserConfig::load().unwrap().projects["repo"]
+            UserConfig::load_from(&reg_path).unwrap().projects["repo"]
                 .worktrees
                 .is_some(),
             "precondition: registry entry is authoritative (Some)"
@@ -1305,13 +1558,13 @@ detached
 
         // Repair backfills.
         assert!(
-            repair_project_worktree_paths(&root).unwrap(),
+            repair_project_worktree_paths(&reg_path, &root).unwrap(),
             "repair must report a change"
         );
 
         // The paths landed in the REGISTRY…
         let want_alpha = pc.worktree_path("alpha");
-        let reg_alpha = UserConfig::load().unwrap().projects["repo"]
+        let reg_alpha = UserConfig::load_from(&reg_path).unwrap().projects["repo"]
             .worktrees
             .clone()
             .unwrap()
@@ -1329,7 +1582,5 @@ detached
             committed_before,
             "registry-authoritative repair must not touch the committed file"
         );
-
-        std::env::remove_var("KEITORA_CONFIG_HOME");
     }
 }

@@ -17,7 +17,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt"] }
 
 [dev-dependencies]
-keitora-tasks = { path = "../keitora-tasks", features = ["test-support"] }
+keitora-tasks = { path = "../keitora-tasks", features = ["test-support", "live-path-guard"] }
 tempfile = "3"
 
 [lints]

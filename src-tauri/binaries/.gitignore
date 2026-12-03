@@ -1,3 +1,0 @@
-# Tauri sidecars are build artifacts, staged by scripts/bundle-cli.sh at
-# `tauri build` time. Don't commit the binaries themselves.
-keitora-cli-*

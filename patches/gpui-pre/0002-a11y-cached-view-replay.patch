@@ -1,0 +1,926 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 56e24da..e864cc7 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -293,6 +293,12 @@ name = "keitora_glyph_animation"
+ path = "tests/keitora_glyph_animation.rs"
+ required-features = ["test-support"]
+ 
++# Keitora patch: the cached-view accessibility replay's tests (see PATCHED.md).
++[[test]]
++name = "keitora_a11y_replay"
++path = "tests/keitora_a11y_replay.rs"
++required-features = ["test-support"]
++
+ [dependencies.accesskit]
+ version = "0.24.0"
+ features = ["enumn"]
+diff --git a/PATCHED.md b/PATCHED.md
+index 0676feb..636fda1 100644
+--- a/PATCHED.md
++++ b/PATCHED.md
+@@ -8,11 +8,13 @@ here.
+ 
+ **Notice (Apache-2.0, section 4(b)):** Keitora modified this crate. The modified files carry a
+ notice at their top and mark each changed region with `Keitora patch`.
+-`tests/keitora_glyph_animation.rs` is new. The unmodified files are as published.
++`tests/keitora_glyph_animation.rs` and `tests/keitora_a11y_replay.rs` are new. The unmodified
++files are as published.
+ 
+ | Patch | Files |
+ |---|---|
+ | `gpui-pre/0001-timed-glyph-animation` | `src/elements/svg.rs`, `src/scene.rs`, `src/window.rs`, `src/app.rs`, `src/gpui.rs`, `Cargo.toml` (its test target), `tests/keitora_glyph_animation.rs` (new), this file |
++| `gpui-pre/0002-a11y-cached-view-replay` | `src/window.rs`, `src/window/a11y.rs`, `src/gpui.rs`, `Cargo.toml` (its test target), `tests/keitora_a11y_replay.rs` (new), this file |
+ 
+ The patches themselves, what they do and how to rebuild or check this copy are in
+ `patches/` (`README.md`, `apply.ps1`). Don't edit this folder by hand without
+diff --git a/src/gpui.rs b/src/gpui.rs
+index aedd6bd..46cf8b0 100644
+--- a/src/gpui.rs
++++ b/src/gpui.rs
+@@ -1,4 +1,5 @@
+-// Modified by Keitora (timed glyph animation): see PATCHED.md and patches.
++// Modified by Keitora (timed glyph animation; a cached view's accessibility nodes replayed on
++// reuse): see PATCHED.md and patches.
+ // Changed lines are marked "Keitora patch".
+ #![doc = include_str!("../README.md")]
+ #![warn(missing_docs)]
+@@ -27,7 +28,25 @@ pub mod prelude;
+ 
+ /// Keitora patch: the patches this copy of GPUI's core carries (patches/gpui-pre),
+ /// so a report can name them.
+-pub const KEITORA_PATCHES: &[&str] = &["gpui-pre/0001-timed-glyph-animation"];
++pub const KEITORA_PATCHES: &[&str] = &[
++    "gpui-pre/0001-timed-glyph-animation",
++    "gpui-pre/0002-a11y-cached-view-replay",
++];
++
++/// Keitora patch: whether a reused (cached) view replays its accessibility nodes. Off with
++/// `KEITORA_GPUI_A11Y=stock` (any case, spaces ignored), read once: upstream's tree, where a
++/// cached view's nodes drop out on every frame that reuses it.
++pub fn keitora_a11y_replay() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| keitora_a11y_replay_from(std::env::var("KEITORA_GPUI_A11Y").ok().as_deref()))
++}
++
++/// Keitora patch: [`keitora_a11y_replay`] for a value of `KEITORA_GPUI_A11Y`, read as
++/// gpui-base's switch reads it (`stock`, trimmed, any case, is off).
++#[doc(hidden)]
++pub fn keitora_a11y_replay_from(value: Option<&str>) -> bool {
++    !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("stock"))
++}
+ pub mod profiler;
+ 
+ #[macro_use]
+diff --git a/src/window/a11y.rs b/src/window/a11y.rs
+index 5b63821..51c7bc2 100644
+--- a/src/window/a11y.rs
++++ b/src/window/a11y.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (a cached view's accessibility nodes replayed on reuse): see PATCHED.md
++// and patches. Changed lines are marked "Keitora patch".
+ //! Accessibility support, provided by [AccessKit][accesskit].
+ //!
+ //! There are user-facing guide-level docs [here](crate::_accessibility).
+@@ -107,6 +109,7 @@ use accesskit::{Action, NodeId, TreeUpdate};
+ use collections::{FxHashMap, FxHashSet};
+ use smallvec::SmallVec;
+ use std::hash::{Hash, Hasher};
++use std::ops::Range; // Keitora patch
+ use std::sync::{
+     Arc,
+     atomic::{AtomicBool, Ordering},
+@@ -149,6 +152,11 @@ pub(crate) struct A11y {
+     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
+     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
+     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
++    /// Keitora patch: the previous frame's bounds, focus ids and action listeners, kept
++    /// while a11y stays active so a cached view's replayed nodes keep theirs.
++    prev_node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
++    prev_focus_ids: FxHashMap<NodeId, FocusId>,
++    prev_action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+     /// The window's title, used to label the root node so assistive
+     /// technology can tell windows apart.
+     window_title: Option<SharedString>,
+@@ -177,6 +185,9 @@ impl A11y {
+             focus_ids: FxHashMap::default(),
+             node_bounds: FxHashMap::default(),
+             action_listeners: FxHashMap::default(),
++            prev_node_bounds: FxHashMap::default(),
++            prev_focus_ids: FxHashMap::default(),
++            prev_action_listeners: FxHashMap::default(),
+             window_title,
+             last_focus_without_node: None,
+             debug: debug::A11yDebug::default(),
+@@ -272,15 +283,108 @@ impl A11y {
+     }
+ 
+     /// Clear per-frame state and push the root node to start a new frame.
+-    pub(crate) fn begin_frame(&mut self) {
++    /// Keitora patch: start an active frame; whether the previous one was active too
++    /// (else there is nothing to replay, and the frame must render every view).
++    pub(crate) fn begin_frame(&mut self) -> bool {
++        // Keitora patch: a kept tree means the previous frame was active.
++        let continued = !self.nodes.prev_nodes.is_empty();
++        // Keitora patch: last frame's maps are kept for a cached view's replay (swapped,
++        // so both keep their capacity).
++        std::mem::swap(&mut self.prev_focus_ids, &mut self.focus_ids);
++        std::mem::swap(&mut self.prev_node_bounds, &mut self.node_bounds);
++        std::mem::swap(&mut self.prev_action_listeners, &mut self.action_listeners);
+         self.focus_ids.clear();
+         self.node_bounds.clear();
+         self.action_listeners.clear();
+         self.nodes.begin_frame(self.window_title.as_ref());
++        continued
++    }
++
++    /// Keitora patch: an inactive frame forgets the previous frame, so a later active frame
++    /// never replays nodes from before the gap.
++    pub(crate) fn forget_previous_frame(&mut self) {
++        self.prev_focus_ids.clear();
++        self.prev_node_bounds.clear();
++        self.prev_action_listeners.clear();
++        self.nodes.forget_previous_frame();
++    }
++
++    /// Keitora patch: force the active flag (tests, whose platform never activates a11y).
++    #[cfg(any(test, feature = "test-support"))]
++    pub(crate) fn force_active(&mut self, active: bool) {
++        self.active_flag.store(active, Ordering::SeqCst);
++    }
++
++    /// Keitora patch: replay a cached view's nodes, `range` of the previous frame's
++    /// finished nodes, under the current node, with their bounds, focus ids and action
++    /// listeners. Focus and the active descendant inside them are resolved at the end of
++    /// the frame ([`Self::end_frame`]).
++    pub(crate) fn replay(&mut self, range: Range<usize>) {
++        let ids = self.nodes.replay(range);
++        if ids.is_empty() {
++            return;
++        }
++        for id in &ids {
++            if let Some(bounds) = self.prev_node_bounds.get(id) {
++                self.node_bounds.insert(*id, *bounds);
++            }
++            if let Some(focus_id) = self.prev_focus_ids.get(id) {
++                self.focus_ids.insert(*id, *focus_id);
++            }
++            if let Some(listeners) = self.prev_action_listeners.remove(id) {
++                self.action_listeners.insert(*id, listeners);
++            }
++        }
++    }
++
++    /// Keitora patch: where the tree stands, for [`Self::rollback`].
++    pub(crate) fn mark(&self) -> A11yMark {
++        self.nodes.mark()
++    }
++
++    /// Keitora patch: undo every node pushed or replayed since `mark` (a failed
++    /// `Window::transact`), with their bounds and focus ids; replayed action listeners go
++    /// back to the previous frame, so a retried replay finds them.
++    pub(crate) fn rollback(&mut self, mark: A11yMark) {
++        for id in self.nodes.rollback(mark) {
++            self.node_bounds.remove(&id);
++            self.focus_ids.remove(&id);
++            if let Some(listeners) = self.action_listeners.remove(&id) {
++                self.prev_action_listeners.insert(id, listeners);
++            }
++        }
+     }
+ 
+     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
+-    pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
++    pub(crate) fn end_frame(
++        &mut self,
++        frame: debug::FrameDebugInfo,
++        window_focus: Option<FocusId>, // Keitora patch
++    ) -> TreeUpdate {
++        // Keitora patch: a focused element inside a replayed view never claimed focus this
++        // frame; it is the node registered with the window's focus id. The previous active
++        // descendant stays only if it was replayed (so it couldn't claim again) and focus is
++        // on the same node as before: a descendant drawn fresh without a claim, or a focus
++        // that moved, drops it.
++        if self.nodes.focus.is_none()
++            && let Some(window_focus) = window_focus
++            && let Some((id, _)) = self
++                .focus_ids
++                .iter()
++                .find(|(id, focus)| **focus == window_focus && self.nodes.has_node(**id))
++        {
++            self.last_focus_without_node = None;
++            self.nodes.focus = Some(*id);
++        }
++        if self.nodes.active_descendant.is_none()
++            && self.nodes.focus.is_some()
++            && self.nodes.focus == self.nodes.prev_focus
++            && let Some(descendant) = self.nodes.prev_active_descendant
++            && self.nodes.replayed_ids.contains(&descendant)
++            && self.nodes.focus != Some(descendant)
++        {
++            self.nodes.active_descendant = Some(descendant);
++        }
+         let update = self.nodes.finalize();
+         self.debug.capture(
+             &update,
+@@ -385,6 +489,25 @@ pub(crate) struct A11yNodeBuilder {
+     active_descendant: Option<NodeId>,
+     #[cfg(debug_assertions)]
+     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
++    /// Keitora patch: the previous frame's finished nodes, focus and active descendant, kept
++    /// while a11y stays active, for a cached view's replay; and the ids this frame replayed
++    /// (only a replay can leave a node no parent lists).
++    prev_nodes: Vec<(NodeId, accesskit::Node)>,
++    prev_focus: Option<NodeId>,
++    prev_active_descendant: Option<NodeId>,
++    replayed_ids: FxHashSet<NodeId>,
++    #[cfg(debug_assertions)]
++    prev_node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
++}
++
++/// Keitora patch: where the tree stood (nodes finished, and the current node's children),
++/// for a rollback.
++#[derive(Clone, Copy)]
++pub(crate) struct A11yMark {
++    nodes: usize,
++    children: usize,
++    focus: Option<NodeId>,
++    active_descendant: Option<NodeId>,
+ }
+ 
+ impl A11yNodeBuilder {
+@@ -398,9 +521,124 @@ impl A11yNodeBuilder {
+             active_descendant: None,
+             #[cfg(debug_assertions)]
+             node_info: FxHashMap::default(),
++            prev_nodes: Vec::new(),
++            prev_active_descendant: None,
++            prev_focus: None,
++            replayed_ids: FxHashSet::default(),
++            #[cfg(debug_assertions)]
++            prev_node_info: FxHashMap::default(),
++        }
++    }
++
++    /// Keitora patch: how many nodes are finished this frame (a view's prepaint range
++    /// records it).
++    pub(crate) fn len(&self) -> usize {
++        self.all_nodes.len()
++    }
++
++    /// Keitora patch: see [`A11y::forget_previous_frame`].
++    fn forget_previous_frame(&mut self) {
++        self.prev_nodes.clear();
++        self.prev_focus = None;
++        self.prev_active_descendant = None;
++        #[cfg(debug_assertions)]
++        self.prev_node_info.clear();
++    }
++
++    /// Keitora patch: replay `range` of the previous frame's finished nodes under the
++    /// current node; the replayed ids.
++    ///
++    /// The range is a view's slice: everything its prepaint finished, in post-order. Its
++    /// top-level nodes are those no node in the slice lists as a child, in sibling order;
++    /// each is added to the current node's children, its subtree copied. A subtree with an
++    /// id already in this frame's tree is skipped whole, so no node is left without its
++    /// parent. Nodes are copied, not moved: a rolled-back transaction may replay the same
++    /// range again.
++    fn replay(&mut self, range: Range<usize>) -> Vec<NodeId> {
++        if range.is_empty() || range.end > self.prev_nodes.len() || self.nodes_stack.is_empty() {
++            return Vec::new();
++        }
++        let prev = std::mem::take(&mut self.prev_nodes);
++        let slice = &prev[range];
++        let at: FxHashMap<NodeId, usize> = slice
++            .iter()
++            .enumerate()
++            .map(|(ix, (id, _))| (*id, ix))
++            .collect();
++        let listed: FxHashSet<NodeId> = slice
++            .iter()
++            .flat_map(|(_, node)| node.children().iter().copied())
++            .collect();
++        let mut replayed = Vec::new();
++        for (top, _) in slice.iter().filter(|(id, _)| !listed.contains(id)) {
++            let mut order = Vec::new();
++            post_order(slice, &at, *top, &mut order);
++            // The previous frame's ids are unique, so only this frame's can clash.
++            let clash = order.iter().any(|&ix| self.seen_ids.contains(&slice[ix].0));
++            if clash {
++                log::warn!(
++                    "a11y: a replayed subtree ({top:?}) clashes with this frame's ids; skipped"
++                );
++                continue;
++            }
++            for ix in order {
++                let (id, node) = &slice[ix];
++                self.seen_ids.insert(*id);
++                self.all_nodes.push((*id, node.clone()));
++                #[cfg(debug_assertions)]
++                if let Some(info) = self.prev_node_info.get(id) {
++                    self.node_info.insert(*id, info.clone());
++                }
++                replayed.push(*id);
++            }
++            if let Some(parent) = self.nodes_stack.last_mut() {
++                parent.push_child(*top);
++            }
++        }
++        self.replayed_ids.extend(replayed.iter().copied());
++        self.prev_nodes = prev;
++        replayed
++    }
++
++    /// Keitora patch: see [`A11y::mark`].
++    fn mark(&self) -> A11yMark {
++        A11yMark {
++            nodes: self.all_nodes.len(),
++            children: self.nodes_stack.last().map_or(0, |n| n.children().len()),
++            focus: self.focus,
++            active_descendant: self.active_descendant,
+         }
+     }
+ 
++    /// Keitora patch: undo the nodes finished since `mark` and the current node's children
++    /// added since; the removed ids.
++    fn rollback(&mut self, mark: A11yMark) -> Vec<NodeId> {
++        let removed: Vec<NodeId> = self
++            .all_nodes
++            .drain(mark.nodes.min(self.all_nodes.len())..)
++            .map(|(id, _)| id)
++            .collect();
++        for id in &removed {
++            self.seen_ids.remove(id);
++            self.replayed_ids.remove(id);
++            #[cfg(debug_assertions)]
++            self.node_info.remove(id);
++        }
++        if let Some(parent) = self.nodes_stack.last_mut() {
++            let kept: Vec<NodeId> = parent
++                .children()
++                .iter()
++                .take(mark.children)
++                .copied()
++                .collect();
++            parent.set_children(kept);
++        }
++        // The claims go back to what they were at the mark.
++        self.focus = mark.focus;
++        self.active_descendant = mark.active_descendant;
++        removed
++    }
++
+     /// Records provenance for a node already pushed this frame. Debug builds only.
+     #[cfg(debug_assertions)]
+     pub(crate) fn record_node_info(&mut self, id: NodeId, info: debug::NodeDebugInfo) {
+@@ -477,7 +715,10 @@ impl A11yNodeBuilder {
+         self.nodes_stack.clear();
+         self.seen_ids.clear();
+         #[cfg(debug_assertions)]
+-        self.node_info.clear();
++        {
++            // Keitora patch: kept for a replay's provenance.
++            self.prev_node_info = std::mem::take(&mut self.node_info);
++        }
+         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
+         if let Some(title) = window_title {
+             root_node.set_label(title.to_string());
+@@ -487,6 +728,7 @@ impl A11yNodeBuilder {
+         self.nodes_stack.push(root_node);
+         self.focus = None;
+         self.active_descendant = None;
++        self.replayed_ids.clear();
+     }
+ 
+     /// Returns whether a node with the given ID has been pushed in this frame.
+@@ -583,12 +825,48 @@ impl A11yNodeBuilder {
+             focus,
+         };
+ 
+-        Self::repair_tree_update(update)
++        // Keitora patch: the repaired nodes are kept for the next frame's replays, so a
++        // node the repair dropped is never replayed.
++        let update = Self::repair_tree_update(update, !self.replayed_ids.is_empty());
++        self.prev_nodes = update.nodes.clone();
++        self.prev_focus = self.focus;
++        self.prev_active_descendant = self.active_descendant;
++        update
+     }
+ 
+     /// Accesskit panics on invalid [`TreeUpdate`]s. This function defensively
+     /// checks invariants that accesskit panics on, and tries to fix them.
+-    fn repair_tree_update(mut update: TreeUpdate) -> TreeUpdate {
++    fn repair_tree_update(mut update: TreeUpdate, replayed: bool) -> TreeUpdate {
++        // Keitora patch: a node no parent lists (and that isn't the root) would make
++        // AccessKit panic; drop it, and so its subtree.
++        if replayed {
++            let listed: FxHashSet<NodeId> = update
++                .nodes
++                .iter()
++                .flat_map(|(_, node)| node.children().iter().copied())
++                .collect();
++            let orphans = update
++                .nodes
++                .iter()
++                .filter(|(id, _)| *id != ROOT_NODE_ID && !listed.contains(id))
++                .count();
++            if orphans > 0 {
++                log::error!("a11y: {orphans} node(s) are listed by no parent; dropping them");
++                let mut keep: FxHashSet<NodeId> = FxHashSet::default();
++                let children: FxHashMap<NodeId, Vec<NodeId>> = update
++                    .nodes
++                    .iter()
++                    .map(|(id, node)| (*id, node.children().to_vec()))
++                    .collect();
++                let mut stack = vec![ROOT_NODE_ID];
++                while let Some(id) = stack.pop() {
++                    if keep.insert(id) {
++                        stack.extend(children.get(&id).into_iter().flatten().copied());
++                    }
++                }
++                update.nodes.retain(|(id, _)| keep.contains(id));
++            }
++        }
+         let node_ids: FxHashSet<NodeId> = update.nodes.iter().map(|(id, _)| *id).collect();
+ 
+         // Focus must point to a node in the tree.
+@@ -633,6 +911,22 @@ impl A11yNodeBuilder {
+     }
+ }
+ 
++/// Keitora patch: the slice indices of `id`'s subtree, in post-order (children first).
++fn post_order(
++    slice: &[(NodeId, accesskit::Node)],
++    at: &FxHashMap<NodeId, usize>,
++    id: NodeId,
++    order: &mut Vec<usize>,
++) {
++    let Some(&ix) = at.get(&id) else {
++        return;
++    };
++    for child in slice[ix].1.children() {
++        post_order(slice, at, *child, order);
++    }
++    order.push(ix);
++}
++
+ #[cfg(test)]
+ mod tests {
+     // Import specific items rather than glob-importing `super`, which would pull
+diff --git a/src/window.rs b/src/window.rs
+index e788601..e761ed8 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -1,4 +1,5 @@
+-// Modified by Keitora (timed glyph animation): see PATCHED.md and patches.
++// Modified by Keitora (timed glyph animation; a cached view's accessibility nodes replayed on
++// reuse): see PATCHED.md and patches.
+ // Changed lines are marked "Keitora patch".
+ #[cfg(feature = "profiler")]
+ use crate::DebugFrameOverlayMode;
+@@ -1085,6 +1086,9 @@ pub(crate) struct PrepaintStateIndex {
+     dispatch_tree_index: usize,
+     accessed_element_states_index: usize,
+     line_layout_index: LineLayoutIndex,
++    /// Keitora patch: finished accessibility nodes, so a cached view's range spans its
++    /// nodes and a reuse can replay them.
++    a11y_nodes_index: usize,
+ }
+ 
+ #[derive(Clone, Default)]
+@@ -4132,7 +4136,14 @@ impl Window {
+ 
+         self.a11y.sync_active_flag();
+         if self.a11y.is_active() {
+-            self.a11y.begin_frame();
++            // Keitora patch: the first active frame (a screen reader just attached) reuses
++            // no view: there is no previous tree to replay their nodes from.
++            if !self.a11y.begin_frame() {
++                self.refreshing = true;
++            }
++        } else {
++            // Keitora patch: no replay across an inactive frame.
++            self.a11y.forget_previous_frame();
+         }
+ 
+         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
+@@ -4245,7 +4256,7 @@ impl Window {
+                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
+             };
+             // clear the builder state regardless
+-            let tree_update = self.a11y.end_frame(frame_info);
++            let tree_update = self.a11y.end_frame(frame_info, self.focus);
+ 
+             if should_send_a11y_update {
+                 log::debug!(
+@@ -4463,10 +4474,17 @@ impl Window {
+             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
+             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
+             line_layout_index: self.text_system.layout_index(),
++            a11y_nodes_index: self.a11y.nodes.len(),
+         }
+     }
+ 
+     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
++        // Keitora patch: a reused view (or deferred draw) keeps its accessibility nodes,
++        // replayed from the previous frame under the current node.
++        if self.a11y.is_active() && crate::keitora_a11y_replay() {
++            self.a11y
++                .replay(range.start.a11y_nodes_index..range.end.a11y_nodes_index);
++        }
+         self.next_frame.hitboxes.extend(
+             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
+                 .iter()
+@@ -4709,8 +4727,11 @@ impl Window {
+     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
+         self.invalidator.debug_assert_prepaint();
+         let index = self.prepaint_index();
++        // Keitora patch: accessibility nodes roll back with the rest.
++        let a11y_mark = self.a11y.mark();
+         let result = f(self);
+         if result.is_err() {
++            self.a11y.rollback(a11y_mark);
+             self.next_frame.hitboxes.truncate(index.hitboxes_index);
+             self.next_frame
+                 .tooltip_requests
+@@ -7670,6 +7691,14 @@ impl Window {
+         self.a11y.is_active()
+     }
+ 
++    /// Keitora patch: turn this window's accessibility on or off, as an assistive
++    /// technology client would (the test platform never does). Activation's redraw is the
++    /// caller's (`refresh`), so a test can draw the frame before it too.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn keitora_force_a11y_active(&mut self, active: bool) {
++        self.a11y.force_active(active);
++    }
++
+     /// Debug representation of the last frame's accessibility information.
+     pub fn debug_a11y_tree_json(&self) -> Option<String> {
+         self.a11y.debug_tree_json()
+diff --git a/tests/keitora_a11y_replay.rs b/tests/keitora_a11y_replay.rs
+new file mode 100644
+index 0000000..b3369b5
+--- /dev/null
++++ b/tests/keitora_a11y_replay.rs
+@@ -0,0 +1,359 @@
++// Added by Keitora (a cached view's accessibility nodes replayed on reuse): see PATCHED.md and
++// patches.
++//! Keitora patch: a cached view that is reused keeps its accessibility nodes. Upstream drops
++//! them on every frame that reuses the view (`reuse_prepaint` replays everything but the
++//! nodes), so under a screen reader a cached view's controls vanished and returned, focus fell
++//! to the window and live regions re-announced.
++//!
++//! A11y is never active on the test platform; `Window::keitora_force_a11y_active` turns it on
++//! as an assistive technology client would.
++
++use std::{cell::Cell, rc::Rc};
++
++use gpui::{
++    Entity, FocusHandle, Role, StyleRefinement, TestAppContext, VisualTestContext, Window,
++    deferred, div, prelude::*, px,
++};
++
++/// A cached child: a list of three named items, a focusable button and (optionally) a
++/// deferred dialog. Counts its renders.
++struct Items {
++    renders: Rc<Cell<usize>>,
++    button: FocusHandle,
++    dialog: bool,
++    /// The list is focusable, and its second item claims the active descendant while
++    /// `claim` is on (honoured only while the list holds focus).
++    list: FocusHandle,
++    claim: bool,
++}
++
++impl Render for Items {
++    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
++        self.renders.set(self.renders.get() + 1);
++        let claim = self.claim;
++        div()
++            .id("list")
++            .role(Role::List)
++            .aria_label("Things")
++            .track_focus(&self.list)
++            .size(px(100.))
++            .children((0..3usize).map(|i| {
++                div()
++                    .id(("item", i))
++                    .role(Role::ListItem)
++                    .aria_label(format!("item {i}"))
++                    .when(claim && i == 1, |d| d.aria_active_descendant())
++                    .h(px(10.))
++            }))
++            .child(
++                div()
++                    .id("go")
++                    .role(Role::Button)
++                    .aria_label("go")
++                    .track_focus(&self.button)
++                    .h(px(10.)),
++            )
++            .when(self.dialog, |d| {
++                d.child(deferred(
++                    div()
++                        .id("pop")
++                        .role(Role::Dialog)
++                        .aria_label("pop")
++                        .size(px(20.)),
++                ))
++            })
++    }
++}
++
++/// The window's root: a counter (re-rendered on demand) beside the cached `Items`.
++struct Root {
++    n: usize,
++    items: Entity<Items>,
++}
++
++impl Render for Root {
++    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
++        div()
++            .id("root")
++            .role(Role::Group)
++            .aria_label("root")
++            .size(px(300.))
++            .child(
++                div()
++                    .id("n")
++                    .role(Role::Label)
++                    .aria_label(format!("n {}", self.n)),
++            )
++            .child(
++                self.items
++                    .clone()
++                    .cached(StyleRefinement::default().size_full()),
++            )
++    }
++}
++
++struct Rig<'a> {
++    cx: &'a mut VisualTestContext,
++    root: Entity<Root>,
++    renders: Rc<Cell<usize>>,
++    button: FocusHandle,
++    list: FocusHandle,
++}
++
++fn rig(cx: &mut TestAppContext, dialog: bool) -> Rig<'_> {
++    let renders = Rc::new(Cell::new(0));
++    let r = renders.clone();
++    let (root, cx) = cx.add_window_view(move |_, cx| {
++        let button = cx.focus_handle();
++        let list = cx.focus_handle();
++        let items = cx.new(|_| Items {
++            renders: r,
++            button,
++            dialog,
++            list,
++            claim: true,
++        });
++        Root { n: 0, items }
++    });
++    let (button, list) = cx.update(|_, cx| {
++        let items = root.read(cx).items.read(cx);
++        (items.button.clone(), items.list.clone())
++    });
++    cx.update(|window, _| {
++        window.keitora_force_a11y_active(true);
++        window.refresh();
++    });
++    cx.run_until_parked();
++    Rig {
++        cx,
++        root,
++        renders,
++        button,
++        list,
++    }
++}
++
++impl Rig<'_> {
++    /// Re-render the root only (its cached child is reused) and draw.
++    fn bump(&mut self) {
++        self.cx.update(|_, cx| {
++            self.root.update(cx, |root, cx| {
++                root.n += 1;
++                cx.notify();
++            })
++        });
++        self.cx.run_until_parked();
++    }
++
++    fn json(&mut self) -> serde_json::Value {
++        let text = self
++            .cx
++            .update(|window, _| window.debug_a11y_tree_json())
++            .expect("a11y is on");
++        serde_json::from_str(&text).unwrap()
++    }
++
++    /// The tree as `role[label](children…)` from the root, in child order.
++    fn tree(&mut self) -> String {
++        let json = self.json();
++        let root = json["root"].as_str().unwrap().to_string();
++        shape(&json["nodes"], &root)
++    }
++
++    /// The label of the node reported as the focused container's active descendant.
++    fn active_descendant(&mut self) -> Option<String> {
++        let json = self.json();
++        let key = json["active_descendant_focus"].as_str()?;
++        json["nodes"][key]["aria"]["label"]
++            .as_str()
++            .map(str::to_string)
++    }
++
++    /// Focus `handle` and draw.
++    fn focus(&mut self, handle: &FocusHandle) {
++        let handle = handle.clone();
++        self.cx.update(|window, cx| window.focus(&handle, cx));
++        self.cx.run_until_parked();
++    }
++
++    /// Turn the item's claim on or off (the child re-renders) and draw.
++    fn set_claim(&mut self, claim: bool) {
++        self.cx.update(|_, cx| {
++            let items = self.root.read(cx).items.clone();
++            items.update(cx, |items, cx| {
++                items.claim = claim;
++                cx.notify();
++            })
++        });
++        self.cx.run_until_parked();
++    }
++
++    /// The label of the node the tree reports focused.
++    fn focused(&mut self) -> Option<String> {
++        let json = self.json();
++        let key = json["gpui_focus"].as_str()?;
++        json["nodes"][key]["aria"]["label"]
++            .as_str()
++            .map(str::to_string)
++    }
++}
++
++fn shape(nodes: &serde_json::Value, key: &str) -> String {
++    let node = &nodes[key];
++    let role = node["aria"]["role"].as_str().unwrap_or("?");
++    let label = node["aria"]["label"].as_str().unwrap_or("");
++    let children: Vec<String> = node["children"]
++        .as_array()
++        .map(|c| {
++            c.iter()
++                .filter_map(|k| k.as_str())
++                .map(|k| shape(nodes, k))
++                .collect()
++        })
++        .unwrap_or_default();
++    format!("{role}[{label}]({})", children.join(","))
++}
++
++const ITEMS: &str =
++    "List[Things](ListItem[item 0](),ListItem[item 1](),ListItem[item 2](),Button[go]())";
++
++#[gpui::test]
++fn a_reused_view_keeps_its_nodes(cx: &mut TestAppContext) {
++    let mut r = rig(cx, false);
++    let first = r.tree();
++    assert!(first.contains(ITEMS), "{first}");
++    let renders = r.renders.get();
++    r.bump();
++    assert_eq!(
++        r.renders.get(),
++        renders,
++        "the child was reused, not re-rendered"
++    );
++    let second = r.tree();
++    assert!(second.contains("Label[n 1]"), "{second}");
++    assert!(
++        second.contains(ITEMS),
++        "the reused view's nodes are still there: {second}"
++    );
++    // And again, reusing a range that was itself replayed.
++    r.bump();
++    let third = r.tree();
++    assert!(
++        third.contains("Label[n 2]") && third.contains(ITEMS),
++        "{third}"
++    );
++    assert_eq!(third.replace("n 2", "n 1"), second);
++}
++
++#[gpui::test]
++fn focus_inside_a_reused_view_stays_on_its_node(cx: &mut TestAppContext) {
++    let mut r = rig(cx, false);
++    let button = r.button.clone();
++    r.focus(&button);
++    assert_eq!(r.focused().as_deref(), Some("go"));
++    let renders = r.renders.get();
++    r.bump();
++    assert_eq!(r.renders.get(), renders, "reused");
++    assert_eq!(r.focused().as_deref(), Some("go"), "not the window");
++}
++
++#[gpui::test]
++fn a_reused_views_deferred_draw_keeps_its_node(cx: &mut TestAppContext) {
++    let mut r = rig(cx, true);
++    assert!(r.tree().contains("Dialog[pop]"), "{}", r.tree());
++    let renders = r.renders.get();
++    r.bump();
++    assert_eq!(r.renders.get(), renders, "reused");
++    let tree = r.tree();
++    assert!(
++        tree.contains("Dialog[pop]") && tree.contains(ITEMS),
++        "{tree}"
++    );
++}
++
++#[test]
++fn the_switch_reads_stock_as_gpui_base_does() {
++    for off in ["stock", "STOCK", " Stock "] {
++        assert!(!gpui::keitora_a11y_replay_from(Some(off)), "{off:?}");
++    }
++    for on in [None, Some(""), Some("on"), Some("stockish")] {
++        assert!(gpui::keitora_a11y_replay_from(on), "{on:?}");
++    }
++}
++
++#[gpui::test]
++fn the_first_active_frame_renders_every_view(cx: &mut TestAppContext) {
++    // Turn a11y on without the refresh activation sends, as a frame drawn between the
++    // flag and that refresh would see: the cached child must still be in the tree.
++    let mut r = rig(cx, false);
++    r.cx.update(|window, _| {
++        window.keitora_force_a11y_active(false);
++        window.refresh();
++    });
++    r.cx.run_until_parked();
++    let renders = r.renders.get();
++    r.cx.update(|window, _| window.keitora_force_a11y_active(true));
++    r.bump();
++    assert!(r.renders.get() > renders, "the child re-rendered");
++    assert!(r.tree().contains(ITEMS), "{}", r.tree());
++}
++
++#[gpui::test]
++fn after_an_inactive_frame_the_tree_is_rebuilt_whole(cx: &mut TestAppContext) {
++    let mut r = rig(cx, false);
++    let first = r.tree();
++    r.cx.update(|window, _| {
++        window.keitora_force_a11y_active(false);
++        window.refresh();
++    });
++    r.cx.run_until_parked();
++    r.bump();
++    r.cx.update(|window, _| {
++        window.keitora_force_a11y_active(true);
++        window.refresh();
++    });
++    r.cx.run_until_parked();
++    let again = r.tree();
++    assert!(again.contains(ITEMS), "{again}");
++    assert_eq!(
++        again.matches("item 0").count(),
++        1,
++        "no stale duplicates: {again}"
++    );
++    assert_eq!(again.replace("n 1", "n 0"), first);
++}
++
++#[gpui::test]
++fn a_replayed_active_descendant_stays_while_its_container_keeps_focus(cx: &mut TestAppContext) {
++    let mut r = rig(cx, false);
++    let list = r.list.clone();
++    r.focus(&list);
++    assert_eq!(r.active_descendant().as_deref(), Some("item 1"));
++    let renders = r.renders.get();
++    r.bump();
++    assert_eq!(r.renders.get(), renders, "reused");
++    assert_eq!(r.active_descendant().as_deref(), Some("item 1"));
++}
++
++#[gpui::test]
++fn an_active_descendant_drawn_fresh_without_its_claim_is_dropped(cx: &mut TestAppContext) {
++    let mut r = rig(cx, false);
++    let list = r.list.clone();
++    r.focus(&list);
++    assert_eq!(r.active_descendant().as_deref(), Some("item 1"));
++    r.set_claim(false);
++    assert_eq!(r.active_descendant(), None, "not carried over a fresh draw");
++}
++
++#[gpui::test]
++fn focus_moving_off_the_container_drops_its_active_descendant(cx: &mut TestAppContext) {
++    let mut r = rig(cx, false);
++    let list = r.list.clone();
++    r.focus(&list);
++    assert_eq!(r.active_descendant().as_deref(), Some("item 1"));
++    // The item still claims, but focus is on the button, not its container.
++    let button = r.button.clone();
++    r.focus(&button);
++    assert_eq!(r.active_descendant(), None);
++    assert_eq!(r.focused().as_deref(), Some("go"));
++}

@@ -1,0 +1,123 @@
+{
+  "run": "session-smoke",
+  "lane": "proj/proj",
+  "steps": [
+    {
+      "step": "server_ready",
+      "ok": true,
+      "ms": 372.61
+    },
+    {
+      "step": "launch",
+      "ok": true,
+      "ms": 249.85,
+      "detail": "gen 1"
+    },
+    {
+      "step": "first_snapshot",
+      "ok": true,
+      "ms": 32.98
+    },
+    {
+      "step": "echo",
+      "ok": true,
+      "ms": 4.64
+    },
+    {
+      "step": "terminate",
+      "ok": true,
+      "ms": 121.56
+    },
+    {
+      "step": "pane_ended",
+      "ok": true,
+      "ms": 45.65
+    },
+    {
+      "step": "terminated_flag_on_disk",
+      "ok": true,
+      "ms": 0.3
+    },
+    {
+      "step": "launch_again",
+      "ok": true,
+      "ms": 272.72,
+      "detail": "gen 2"
+    },
+    {
+      "step": "snapshot_after_launch",
+      "ok": true,
+      "ms": 60.81
+    },
+    {
+      "step": "echo_after_launch",
+      "ok": true,
+      "ms": 9.33
+    },
+    {
+      "step": "restart",
+      "ok": true,
+      "ms": 303.23,
+      "detail": "gen 3"
+    },
+    {
+      "step": "snapshot_after_restart",
+      "ok": true,
+      "ms": 34.55
+    },
+    {
+      "step": "echo_after_restart",
+      "ok": true,
+      "ms": 5.49
+    },
+    {
+      "step": "stop_all",
+      "ok": true,
+      "ms": 107.06
+    },
+    {
+      "step": "all_offline",
+      "ok": true,
+      "ms": 0.33
+    },
+    {
+      "step": "server_stop",
+      "ok": true,
+      "ms": 462.41
+    }
+  ],
+  "failed_step": null,
+  "echo_ms": [
+    4.63,
+    9.32,
+    5.48
+  ],
+  "sandbox_server": {
+    "pid": 84748,
+    "start_time": 134404824587434177
+  },
+  "sandbox_server_stop": {
+    "pid_gone": true,
+    "job_empty": true
+  },
+  "live_server_before": {
+    "pid": 13180,
+    "start_time": 134401870925397413
+  },
+  "live_server_after": {
+    "pid": 13180,
+    "start_time": 134401870925397413
+  },
+  "live_server_unchanged": true,
+  "ok": true,
+  "env": {
+    "gpui_patches": [
+      "0001-demand-driven-vsync",
+      "0002-early-directx-devices"
+    ],
+    "gpui_core_patches": [
+      "gpui-pre/0001-timed-glyph-animation"
+    ],
+    "vsync": "demand"
+  }
+}

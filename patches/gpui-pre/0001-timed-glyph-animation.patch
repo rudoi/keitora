@@ -1,0 +1,794 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b37d3f9..56e24da 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -287,6 +287,12 @@ path = "examples/window_shadow.rs"
+ name = "action_macros"
+ path = "tests/action_macros.rs"
+ 
++# Keitora patch: the timed glyph animation's tests (see PATCHED.md).
++[[test]]
++name = "keitora_glyph_animation"
++path = "tests/keitora_glyph_animation.rs"
++required-features = ["test-support"]
++
+ [dependencies.accesskit]
+ version = "0.24.0"
+ features = ["enumn"]
+diff --git a/PATCHED.md b/PATCHED.md
+new file mode 100644
+index 0000000..0676feb
+--- /dev/null
++++ b/PATCHED.md
+@@ -0,0 +1,19 @@
++# Patched copy of gpui-pre 0.3.14
++
++This is the published source of the crate **`gpui-pre` 0.3.14** (crates.io; Zed's `gpui` crate,
++snapshot of zed@f126950), licensed under the Apache License 2.0 (`LICENSE-APACHE`), with
++Keitora's patches applied. It leaves out the published `examples/` folder, whose `[[example]]`
++targets are only built for the crate itself. The root `Cargo.toml` points `[patch.crates-io]`
++here.
++
++**Notice (Apache-2.0, section 4(b)):** Keitora modified this crate. The modified files carry a
++notice at their top and mark each changed region with `Keitora patch`.
++`tests/keitora_glyph_animation.rs` is new. The unmodified files are as published.
++
++| Patch | Files |
++|---|---|
++| `gpui-pre/0001-timed-glyph-animation` | `src/elements/svg.rs`, `src/scene.rs`, `src/window.rs`, `src/app.rs`, `src/gpui.rs`, `Cargo.toml` (its test target), `tests/keitora_glyph_animation.rs` (new), this file |
++
++The patches themselves, what they do and how to rebuild or check this copy are in
++`patches/` (`README.md`, `apply.ps1`). Don't edit this folder by hand without
++regenerating the patch: `pwsh -File patches/apply.ps1 -Check` must pass.
+diff --git a/src/app.rs b/src/app.rs
+index 9e64eae..d2a37e2 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (timed glyph animation): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ use scheduler::Instant;
+ use std::{
+     any::{TypeId, type_name},
+@@ -2484,6 +2486,13 @@ impl App {
+         }
+     }
+ 
++    /// Keitora patch: how long the app's animation clock has run: the time
++    /// [`TimedTransformation::starting_at`](crate::TimedTransformation::starting_at) counts
++    /// from.
++    pub fn animation_time(&self) -> std::time::Duration {
++        self.background_executor().now() - self.synced_animation_epoch
++    }
++
+     /// Obtains a reference to the executor, which can be used to spawn futures.
+     pub fn background_executor(&self) -> &BackgroundExecutor {
+         &self.background_executor
+diff --git a/src/elements/svg.rs b/src/elements/svg.rs
+index 8183abe..90feea1 100644
+--- a/src/elements/svg.rs
++++ b/src/elements/svg.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (timed glyph animation): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ use std::{
+     f32::consts::TAU,
+     fs,
+@@ -382,6 +384,12 @@ pub struct TimedTransformation {
+     alpha_easing: Easing,
+     alternate: bool,
+     min_frame_interval: Option<Duration>,
++    /// Keitora patch: where this animation's time starts on the app's animation clock.
++    origin: Duration,
++    /// Keitora patch: how long each cycle holds at `from` before it moves.
++    delay: Duration,
++    /// Keitora patch: whether the translation lands on whole device pixels.
++    pixel_snap: bool,
+ }
+ 
+ impl TimedTransformation {
+@@ -398,6 +406,9 @@ impl TimedTransformation {
+             alpha_easing: Easing::Linear,
+             alternate: false,
+             min_frame_interval: None,
++            origin: Duration::ZERO,
++            delay: Duration::ZERO,
++            pixel_snap: false,
+         }
+     }
+ 
+@@ -479,15 +490,65 @@ impl TimedTransformation {
+         self.min_frame_interval
+     }
+ 
++    /// Keitora patch: start this animation `origin` after the app's animation clock started
++    /// ([`crate::App::animation_time`]): before then it holds at `from`, and its cycles count
++    /// from then. By default every animation starts with the clock.
++    pub fn starting_at(mut self, origin: Duration) -> Self {
++        self.origin = origin;
++        self
++    }
++
++    /// Keitora patch: hold at `from` for `delay` at the start of every cycle, then move over
++    /// the period; a cycle lasts `delay + period`.
++    pub fn with_delay(mut self, delay: Duration) -> Self {
++        self.delay = delay;
++        self
++    }
++
++    /// Keitora patch: land the translation on whole device pixels, so a moving glyph keeps
++    /// its rasterized coverage instead of being resampled.
++    pub fn with_pixel_snap(mut self) -> Self {
++        self.pixel_snap = true;
++        self
++    }
++
++    /// Keitora patch: whether the translation lands on whole device pixels.
++    pub(crate) fn snaps_to_pixels(&self) -> bool {
++        self.pixel_snap
++    }
++
++    /// Keitora patch: the two ends of the motion.
++    pub(crate) fn ends(&self) -> (Transformation, Transformation) {
++        (self.from, self.to)
++    }
++
++    /// Keitora patch: the transformation at `clock` on the app's animation clock.
++    pub fn pose_at(&self, clock: Duration) -> Transformation {
++        self.at(clock)
++    }
++
+     /// The transformation `elapsed` time after the animation clock started.
+     pub(crate) fn at(&self, elapsed: Duration) -> Transformation {
+         let period_nanos = self.period.as_nanos();
+         if period_nanos == 0 {
+             return self.from;
+         }
+-        let mut delta = Duration::from_nanos((elapsed.as_nanos() % period_nanos) as u64)
+-            .as_secs_f32()
+-            / self.period.as_secs_f32();
++        // Keitora patch: a later start and a hold at the start of each cycle; with neither,
++        // the delta is computed exactly as before.
++        let mut delta = if self.origin.is_zero() && self.delay.is_zero() {
++            Duration::from_nanos((elapsed.as_nanos() % period_nanos) as u64).as_secs_f32()
++                / self.period.as_secs_f32()
++        } else {
++            let Some(t) = elapsed.checked_sub(self.origin) else {
++                return self.from;
++            };
++            let cycle = (self.delay + self.period).as_nanos();
++            let into = Duration::from_nanos((t.as_nanos() % cycle) as u64);
++            match into.checked_sub(self.delay) {
++                Some(moving) => moving.as_secs_f32() / self.period.as_secs_f32(),
++                None => 0.0,
++            }
++        };
+         if self.alternate {
+             delta = 1.0 - (2.0 * delta - 1.0).abs();
+         }
+diff --git a/src/gpui.rs b/src/gpui.rs
+index abd966d..aedd6bd 100644
+--- a/src/gpui.rs
++++ b/src/gpui.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (timed glyph animation): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ #![doc = include_str!("../README.md")]
+ #![warn(missing_docs)]
+ #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
+@@ -22,6 +24,10 @@ extern crate self as gpui;
+ 
+ pub mod colors;
+ pub mod prelude;
++
++/// Keitora patch: the patches this copy of GPUI's core carries (patches/gpui-pre),
++/// so a report can name them.
++pub const KEITORA_PATCHES: &[&str] = &["gpui-pre/0001-timed-glyph-animation"];
+ pub mod profiler;
+ 
+ #[macro_use]
+diff --git a/src/scene.rs b/src/scene.rs
+index cccc924..9b745d8 100644
+--- a/src/scene.rs
++++ b/src/scene.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (timed glyph animation): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ // todo("windows"): remove
+ #![cfg_attr(windows, allow(dead_code))]
+ 
+@@ -100,6 +102,44 @@ impl Scene {
+         }
+     }
+ 
++    /// Keitora patch: inserts a glyph that moves with `animation`. It is culled and ordered
++    /// by the box it sweeps between the motion's ends, within its content mask, so a glyph
++    /// that starts outside its box but moves into it is kept.
++    pub(crate) fn insert_animated_glyph(
++        &mut self,
++        glyph: AnimatedGlyph,
++        mut animation: SpriteAnimation,
++    ) {
++        let id = SpriteAnimationId(self.animations.len() as u32);
++        let (from, to) = animation.transformation.ends();
++        let swept = |bounds: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
++            let at = |pose: crate::Transformation| {
++                pose.into_matrix(animation.center, animation.scale_factor)
++                    .transform_bounds(bounds)
++            };
++            at(from).union(&at(to)).intersect(&mask.bounds)
++        };
++        animation.glyph = true;
++        let (primitive, clipped_bounds) = match glyph {
++            AnimatedGlyph::Monochrome(mut sprite) => {
++                sprite.animation = id;
++                animation.base_color = sprite.color;
++                let clipped = swept(sprite.bounds, &sprite.content_mask);
++                (Primitive::MonochromeSprite(sprite), clipped)
++            }
++            AnimatedGlyph::Subpixel(mut sprite) => {
++                sprite.animation = id;
++                animation.base_color = sprite.color;
++                animation.subpixel = true;
++                let clipped = swept(sprite.bounds, &sprite.content_mask);
++                (Primitive::SubpixelSprite(sprite), clipped)
++            }
++        };
++        if self.try_insert_primitive_within(primitive, clipped_bounds) {
++            self.animations.push(animation);
++        }
++    }
++
+     /// How long the window may wait between presents of this scene while only
+     /// its animations need a frame: `None` when nothing in it animates, and
+     /// zero when an animation wants every frame.
+@@ -119,12 +159,26 @@ impl Scene {
+     /// synced animation clock, without the scene being rebuilt.
+     pub(crate) fn advance_animations(&mut self, elapsed: Duration) {
+         for animation in &self.animations {
++            let pose = animation.transformation.at(elapsed);
++            let mut transformation = pose.into_matrix(animation.center, animation.scale_factor);
++            // Keitora patch: a snapped motion lands on whole device pixels.
++            if animation.transformation.snaps_to_pixels() {
++                transformation.translation = transformation.translation.map(f32::round);
++            }
++            let color = animation.base_color.opacity(pose.alpha_factor());
++            // Keitora patch: a subpixel glyph moves in its own list.
++            if animation.subpixel {
++                if let Some(sprite) = self.subpixel_sprites.get_mut(animation.sprite_index) {
++                    sprite.transformation = transformation;
++                    sprite.color = color;
++                }
++                continue;
++            }
+             let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
+                 continue;
+             };
+-            let pose = animation.transformation.at(elapsed);
+-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
+-            sprite.color = animation.base_color.opacity(pose.alpha_factor());
++            sprite.transformation = transformation;
++            sprite.color = color;
+         }
+     }
+ 
+@@ -224,6 +278,15 @@ impl Scene {
+     /// Returns whether the primitive was kept, rather than clipped away.
+     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+         let clipped_bounds = primitive.clipped_bounds();
++        self.try_insert_primitive_within(primitive, clipped_bounds)
++    }
++
++    /// Keitora patch: inserts `primitive`, culled and ordered by `clipped_bounds`.
++    fn try_insert_primitive_within(
++        &mut self,
++        primitive: Primitive,
++        clipped_bounds: Bounds<ScaledPixels>,
++    ) -> bool {
+         if clipped_bounds.is_empty() {
+             return false;
+         }
+@@ -292,7 +355,18 @@ impl Scene {
+                         && let Some(animation) =
+                             prev_scene.animations.get(sprite.animation.0 as usize)
+                     {
+-                        self.insert_animated_sprite(*sprite, *animation);
++                        // Keitora patch: a glyph keeps its swept bounds.
++                        if animation.glyph {
++                            self.insert_animated_glyph(AnimatedGlyph::Monochrome(*sprite), *animation);
++                        } else {
++                            self.insert_animated_sprite(*sprite, *animation);
++                        }
++                    } else if let Primitive::SubpixelSprite(sprite) = primitive
++                        && let Some(animation) =
++                            prev_scene.animations.get(sprite.animation.0 as usize)
++                    {
++                        // Keitora patch: a subpixel glyph keeps its animation.
++                        self.insert_animated_glyph(AnimatedGlyph::Subpixel(*sprite), *animation);
+                     } else {
+                         self.insert_primitive(primitive.clone());
+                     }
+@@ -331,6 +405,12 @@ impl Scene {
+                     animation.sprite_index = index;
+                 }
+             }
++            // Keitora patch: and the subpixel glyphs.
++            for (index, sprite) in self.subpixel_sprites.iter().enumerate() {
++                if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
++                    animation.sprite_index = index;
++                }
++            }
+         }
+     }
+ 
+@@ -1101,6 +1181,16 @@ pub(crate) struct SpriteAnimation {
+     scale_factor: f32,
+     base_color: Hsla,
+     sprite_index: usize,
++    /// Keitora patch: a glyph's motion, culled by the box it sweeps.
++    glyph: bool,
++    /// Keitora patch: the sprite is in the subpixel list.
++    subpixel: bool,
++}
++
++/// Keitora patch: a glyph sprite to insert with an animation.
++pub(crate) enum AnimatedGlyph {
++    Monochrome(MonochromeSprite),
++    Subpixel(SubpixelSprite),
+ }
+ 
+ impl SpriteAnimation {
+@@ -1115,6 +1205,8 @@ impl SpriteAnimation {
+             scale_factor,
+             base_color: Hsla::default(),
+             sprite_index: usize::MAX,
++            glyph: false,
++            subpixel: false,
+         }
+     }
+ }
+@@ -1130,7 +1222,8 @@ impl From<MonochromeSprite> for Primitive {
+ #[expect(missing_docs)]
+ pub struct SubpixelSprite {
+     pub order: DrawOrder,
+-    pub pad: u32, // align to 8 bytes
++    /// Keitora patch: the sprite's animation, in what was its padding (renderers ignore it).
++    pub animation: SpriteAnimationId,
+     pub tile: AtlasTile,
+     pub bounds: Bounds<ScaledPixels>,
+     pub content_mask: ContentMask<ScaledPixels>,
+diff --git a/src/window.rs b/src/window.rs
+index 775021f..e788601 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (timed glyph animation): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ #[cfg(feature = "profiler")]
+ use crate::DebugFrameOverlayMode;
+ #[cfg(any(feature = "inspector", debug_assertions))]
+@@ -19,7 +21,7 @@ use crate::{
+     Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
+     RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
++    AnimatedGlyph, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, TimedTransformation, Style, SubpixelSprite, Subscription,
+     SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+     TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+     TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+@@ -1257,6 +1259,12 @@ pub struct Window {
+     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
+     pub(crate) element_opacity: f32,
+     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
++    /// Keitora patch: the motion and real clip of the glyphs being painted, while
++    /// [`Window::paint_animated_text`] runs.
++    glyph_animation: Option<(TimedTransformation, ContentMask<ScaledPixels>)>,
++    /// Keitora patch: tests paint text with subpixel (ClearType) sprites.
++    #[cfg(any(test, feature = "test-support"))]
++    subpixel_text_for_tests: bool,
+     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
+     /// The [`TextInputConfiguration`] most recently forwarded to the platform
+     /// window, so that only actual changes are forwarded (reconfiguring a live
+@@ -2451,6 +2459,9 @@ impl Window {
+             rendered_entity_stack: Vec::new(),
+             element_offset_stack: Vec::new(),
+             content_mask_stack: Vec::new(),
++            glyph_animation: None,
++            #[cfg(any(test, feature = "test-support"))]
++            subpixel_text_for_tests: false,
+             element_opacity: 1.0,
+             requested_autoscroll: None,
+             last_text_input_configuration: None,
+@@ -3280,6 +3291,41 @@ impl Window {
+         self.rendered_frame.scene.underlines.clone()
+     }
+ 
++    /// Keitora patch: the grayscale glyph and SVG sprites in the most recently rendered
++    /// frame's scene.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn painted_monochrome_sprites(&self) -> Vec<MonochromeSprite> {
++        self.rendered_frame.scene.monochrome_sprites.clone()
++    }
++
++    /// Keitora patch: the subpixel (ClearType) glyph sprites in the most recently rendered
++    /// frame's scene.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn painted_subpixel_sprites(&self) -> Vec<SubpixelSprite> {
++        self.rendered_frame.scene.subpixel_sprites.clone()
++    }
++
++    /// Keitora patch: move the rendered scene's animations to `elapsed` on the animation
++    /// clock, as a present does.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn advance_scene_animations_to(&mut self, elapsed: std::time::Duration) {
++        self.rendered_frame.scene.advance_animations(elapsed);
++    }
++
++    /// Keitora patch: paint text with subpixel (ClearType) sprites from the next frame on,
++    /// though the test window can't show them.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn set_subpixel_text_for_tests(&mut self, on: bool) {
++        self.subpixel_text_for_tests = on;
++    }
++
++    /// Keitora patch: how long the rendered scene's animations let the window wait between
++    /// presents; `None` when nothing animates.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn scene_animation_frame_interval(&self) -> Option<std::time::Duration> {
++        self.rendered_frame.scene.animation_frame_interval()
++    }
++
+     /// Set the content size of the window.
+     pub fn resize(&mut self, size: Size<Pixels>) {
+         self.platform_window.resize(size);
+@@ -5341,10 +5387,40 @@ impl Window {
+             };
+             let content_mask = self.snapped_content_mask();
+ 
++            // Keitora patch: inside `paint_animated_text` the glyph moves, clipped to the
++            // real box (the widened mask only let it past the line's cull).
++            if let Some((motion, clip)) = self.glyph_animation {
++                let animation = SpriteAnimation::new(motion, bounds.center().map(|c| Pixels(c.0 / scale_factor)), scale_factor);
++                let color = color.opacity(element_opacity);
++                let glyph = if subpixel_rendering {
++                    AnimatedGlyph::Subpixel(SubpixelSprite {
++                        order: 0,
++                        animation: SpriteAnimationId::NONE,
++                        bounds,
++                        content_mask: clip,
++                        color,
++                        tile,
++                        transformation: TransformationMatrix::unit(),
++                    })
++                } else {
++                    AnimatedGlyph::Monochrome(MonochromeSprite {
++                        order: 0,
++                        animation: SpriteAnimationId::NONE,
++                        bounds,
++                        content_mask: clip,
++                        color,
++                        tile,
++                        transformation: TransformationMatrix::unit(),
++                    })
++                };
++                self.next_frame.scene.insert_animated_glyph(glyph, animation);
++                return Ok(());
++            }
++
+             if subpixel_rendering {
+                 self.next_frame.scene.insert_primitive(SubpixelSprite {
+                     order: 0,
+-                    pad: 0,
++                    animation: SpriteAnimationId::NONE,
+                     bounds,
+                     content_mask,
+                     color: color.opacity(element_opacity),
+@@ -5366,7 +5442,54 @@ impl Window {
+         Ok(())
+     }
+ 
++    /// Keitora patch: paint `f`'s glyphs moving with `motion` inside `clip`, with no
++    /// re-render per frame: each glyph becomes a sprite the window moves before every
++    /// present, clipped to `clip` (within the current content mask). `travel` is how far
++    /// the text reaches past the right of `clip` at rest, so the glyphs that scroll in
++    /// later are painted too.
++    ///
++    /// `motion` must be a translation: a glyph is kept or culled by the box it covers at
++    /// the motion's two ends. `f` should paint plain glyphs only: emoji, underlines and
++    /// anything else it paints stay still, and may show up to `travel` past the right of
++    /// `clip` (never above or below the current content mask).
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
++    pub fn paint_animated_text<R>(
++        &mut self,
++        clip: Bounds<Pixels>,
++        travel: Pixels,
++        motion: TimedTransformation,
++        f: impl FnOnce(&mut Self) -> R,
++    ) -> R {
++        self.invalidator.debug_assert_paint();
++        let real = ContentMask { bounds: clip }.intersect(&self.content_mask());
++        let real = ContentMask {
++            bounds: self.cover_bounds(real.bounds),
++        };
++        // Widened to the right only, and never past the current mask's top or bottom.
++        let parent = self.content_mask().bounds;
++        let top = clip.origin.y.max(parent.origin.y);
++        let bottom = (clip.origin.y + clip.size.height).min(parent.origin.y + parent.size.height);
++        let widened = ContentMask {
++            bounds: Bounds {
++                origin: point(clip.origin.x, top),
++                size: size(clip.size.width + travel, (bottom - top).max(Pixels::ZERO)),
++            },
++        };
++        self.content_mask_stack.push(widened);
++        let previous = self.glyph_animation.replace((motion, real));
++        let result = f(self);
++        self.glyph_animation = previous;
++        self.content_mask_stack.pop();
++        result
++    }
++
+     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
++        // Keitora patch: tests can ask for subpixel text, which the test window can't show.
++        #[cfg(any(test, feature = "test-support"))]
++        if self.subpixel_text_for_tests {
++            return true;
++        }
+         // Checked first because it's cheap, while some platforms lock the window to read its
+         // background appearance, and this runs for every glyph.
+         if !self.platform_window.is_subpixel_rendering_supported() {
+diff --git a/tests/keitora_glyph_animation.rs b/tests/keitora_glyph_animation.rs
+new file mode 100644
+index 0000000..c921131
+--- /dev/null
++++ b/tests/keitora_glyph_animation.rs
+@@ -0,0 +1,248 @@
++// Added by Keitora (timed glyph animation): see PATCHED.md and patches.
++//! Keitora patch: the timed glyph animation, end to end over a text system whose glyphs have
++//! real raster bounds (the default test one rasterizes nothing, so nothing would be
++//! painted). Glyphs painted in `Window::paint_animated_text` become sprites that move before
++//! each present, clipped to their box; glyphs painted outside it are unchanged.
++
++use std::{borrow::Cow, sync::Arc, time::Duration};
++
++use anyhow::Result;
++use gpui::{
++    canvas, div, point, prelude::*, px, size, Bounds, DevicePixels, Font, FontId, FontMetrics,
++    FontRun, GlyphId, LineLayout, NoopTextSystem, Pixels, PlatformTextSystem, RenderGlyphParams,
++    Size, SpriteAnimationId, TestAppContext, TestDispatcher, TextRenderingMode, TextRun,
++    TimedTransformation,
++    Transformation, Window,
++};
++
++/// The no-op text system, but every glyph rasterizes to a 6 × 10 device-pixel tile.
++struct BoxGlyphs(NoopTextSystem);
++
++impl PlatformTextSystem for BoxGlyphs {
++    fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
++        self.0.add_fonts(fonts)
++    }
++    fn all_font_names(&self) -> Vec<String> {
++        self.0.all_font_names()
++    }
++    fn font_id(&self, descriptor: &Font) -> Result<FontId> {
++        self.0.font_id(descriptor)
++    }
++    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
++        self.0.font_metrics(font_id)
++    }
++    fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
++        self.0.typographic_bounds(font_id, glyph_id)
++    }
++    fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
++        self.0.advance(font_id, glyph_id)
++    }
++    fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
++        self.0.glyph_for_char(font_id, ch)
++    }
++    fn glyph_raster_bounds(&self, _params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
++        Ok(Bounds {
++            origin: point(DevicePixels(0), DevicePixels(-10)),
++            size: size(DevicePixels(6), DevicePixels(10)),
++        })
++    }
++    fn rasterize_glyph(
++        &self,
++        _params: &RenderGlyphParams,
++        raster_bounds: Bounds<DevicePixels>,
++    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
++        let n = (raster_bounds.size.width.0 * raster_bounds.size.height.0 * 4) as usize;
++        Ok((raster_bounds.size, vec![0; n]))
++    }
++    fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
++        self.0.layout_line(text, font_size, runs)
++    }
++    fn recommended_rendering_mode(&self, font_id: FontId, font_size: Pixels) -> TextRenderingMode {
++        self.0.recommended_rendering_mode(font_id, font_size)
++    }
++}
++
++/// A 40 px box holding a 12-glyph line far wider than it, painted either moving with
++/// `motion` (reaching `travel` past the box) or still.
++struct Ticker {
++    motion: Option<(TimedTransformation, Pixels)>,
++}
++
++const TEXT: &str = "aaaaaaaaaaaa";
++
++impl Render for Ticker {
++    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
++        let motion = self.motion;
++        div().size(px(200.)).child(
++            canvas(
++                |_, _, _| (),
++                move |bounds, _, window, cx| {
++                    let style = window.text_style();
++                    let run = TextRun {
++                        len: TEXT.len(),
++                        font: style.font(),
++                        color: style.color,
++                        background_color: None,
++                        underline: None,
++                        strikethrough: None,
++                    };
++                    let line =
++                        window
++                            .text_system()
++                            .shape_line(TEXT.into(), px(14.), &[run], None);
++                    let clip = Bounds {
++                        origin: bounds.origin,
++                        size: size(px(40.), px(20.)),
++                    };
++                    window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
++                        let origin = point(clip.origin.x, clip.origin.y);
++                        match motion {
++                            Some((motion, travel)) => {
++                                window.paint_animated_text(clip, travel, motion, |window| {
++                                    line.paint(origin, px(20.), gpui::TextAlign::Left, None, window, cx)
++                                        .unwrap()
++                                })
++                            }
++                            None => line
++                                .paint(origin, px(20.), gpui::TextAlign::Left, None, window, cx)
++                                .unwrap(),
++                        }
++                    });
++                },
++            )
++            .size(px(200.)),
++        )
++    }
++}
++
++fn context() -> TestAppContext {
++    TestAppContext::build_with_text_system(
++        TestDispatcher::new(7),
++        None,
++        Arc::new(BoxGlyphs(NoopTextSystem::new())),
++    )
++}
++
++/// The ticker painted with `motion`, then `read` over its window.
++fn with_ticker<R>(
++    motion: Option<(TimedTransformation, Pixels)>,
++    read: impl FnOnce(&mut Window) -> R,
++) -> R {
++    let mut cx = context();
++    let (_, cx) = cx.add_window_view(move |_, _| Ticker { motion });
++    cx.run_until_parked();
++    cx.update(|window, _| read(window))
++}
++
++fn travel_left(shift: f32) -> TimedTransformation {
++    TimedTransformation::new(Duration::from_secs(1))
++        .to(Transformation::translate(point(px(-shift), px(0.))))
++        .with_pixel_snap()
++        .with_max_fps(15.0)
++}
++
++#[test]
++fn still_text_is_painted_as_before() {
++    let sprites = with_ticker(None, |w| w.painted_monochrome_sprites());
++    assert!(!sprites.is_empty());
++    assert!(sprites.iter().all(|s| s.animation == SpriteAnimationId::NONE));
++    let clipped = sprites.len();
++    // The line runs far past its 40 px box: the culled tail isn't painted.
++    assert!(clipped < TEXT.len(), "{clipped}");
++    assert_eq!(with_ticker(None, |w| w.scene_animation_frame_interval()), None);
++}
++
++#[test]
++fn animated_glyphs_keep_the_tail_and_the_real_clip() {
++    let motion = travel_left(400.0);
++    let (sprites, scale) = with_ticker(Some((motion, px(400.))), |w| {
++        (w.painted_monochrome_sprites(), w.scale_factor())
++    });
++    assert_eq!(sprites.len(), TEXT.len(), "every glyph, the tail too");
++    assert!(sprites.iter().all(|s| s.animation != SpriteAnimationId::NONE));
++    let clip = sprites[0].content_mask.bounds;
++    assert!(sprites.iter().all(|s| s.content_mask.bounds == clip), "one real clip");
++    assert!(clip.size.width.0 <= 40.0 * scale + 1.0, "{clip:?}");
++}
++
++#[test]
++fn animated_glyphs_move_before_a_present_without_a_render() {
++    let motion = travel_left(400.0).with_delay(Duration::from_millis(500));
++    with_ticker(Some((motion, px(400.))), |w| {
++        // In device pixels.
++        let scale = w.scale_factor();
++        let x = |w: &Window| w.painted_monochrome_sprites()[0].transformation.translation[0];
++        w.advance_scene_animations_to(Duration::from_millis(250));
++        assert_eq!(x(w), 0.0, "held at the start");
++        w.advance_scene_animations_to(Duration::from_millis(1000));
++        assert_eq!(x(w), -200.0 * scale, "half way");
++        w.advance_scene_animations_to(Duration::from_millis(1333));
++        assert_eq!(x(w), x(w).round(), "on a whole device pixel");
++        w.advance_scene_animations_to(Duration::from_millis(1499));
++        assert!(x(w) <= -399.0 * scale);
++        w.advance_scene_animations_to(Duration::from_millis(1600));
++        assert_eq!(x(w), 0.0, "the next cycle holds again");
++        assert_eq!(
++            w.scene_animation_frame_interval(),
++            Some(Duration::from_secs_f64(1.0 / 15.0))
++        );
++    });
++}
++
++fn left(x: f32) -> Transformation {
++    Transformation::translate(point(px(x), px(0.)))
++}
++
++/// ClearType glyphs move in their own list, leaving the grayscale one empty.
++#[test]
++fn subpixel_glyphs_move_too() {
++    let mut cx = context();
++    let motion = travel_left(400.0);
++    let (view, cx) = cx.add_window_view(move |_, _| Ticker {
++        motion: Some((motion, px(400.))),
++    });
++    cx.update(|window, _| window.set_subpixel_text_for_tests(true));
++    view.update(cx, |_, cx| cx.notify());
++    cx.run_until_parked();
++    cx.update(|w, _| {
++        let sprites = w.painted_subpixel_sprites();
++        assert_eq!(sprites.len(), TEXT.len());
++        assert!(sprites.iter().all(|s| s.animation != SpriteAnimationId::NONE));
++        assert!(w.painted_monochrome_sprites().is_empty());
++        w.advance_scene_animations_to(Duration::from_millis(500));
++        let x = w.painted_subpixel_sprites()[0].transformation.translation[0];
++        assert_eq!(x, -200.0 * w.scale_factor());
++    });
++}
++
++/// Still subpixel glyphs carry no animation (their old padding is not animation 0).
++#[test]
++fn still_subpixel_glyphs_have_no_animation() {
++    let mut cx = context();
++    let (view, cx) = cx.add_window_view(|_, _| Ticker { motion: None });
++    cx.update(|window, _| window.set_subpixel_text_for_tests(true));
++    view.update(cx, |_, cx| cx.notify());
++    cx.run_until_parked();
++    cx.update(|w, _| {
++        let sprites = w.painted_subpixel_sprites();
++        assert!(!sprites.is_empty());
++        assert!(sprites.iter().all(|s| s.animation == SpriteAnimationId::NONE));
++    });
++}
++
++#[test]
++fn a_start_time_holds_until_it_and_counts_from_it() {
++    let t = TimedTransformation::new(Duration::from_secs(1))
++        .to(Transformation::translate(point(px(-100.), px(0.))))
++        .starting_at(Duration::from_secs(10));
++    assert_eq!(t.pose_at(Duration::from_secs(3)), left(0.));
++    assert_eq!(t.pose_at(Duration::from_millis(10_500)), left(-50.));
++}
++
++#[test]
++fn without_a_start_or_hold_the_pose_is_as_before() {
++    let t = TimedTransformation::new(Duration::from_secs(2))
++        .to(Transformation::translate(point(px(-100.), px(0.))));
++    assert_eq!(t.pose_at(Duration::from_millis(500)), left(-25.));
++    assert_eq!(t.pose_at(Duration::from_millis(4500)), left(-25.));
++}

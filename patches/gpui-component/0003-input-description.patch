@@ -1,0 +1,88 @@
+diff --git a/PATCHED.md b/PATCHED.md
+index a169c53..197f105 100644
+--- a/PATCHED.md
++++ b/PATCHED.md
+@@ -12,11 +12,13 @@ as published.
+ |---|---|
+ | `0001-dialog-a11y` | `src/dialog/dialog.rs`, `src/lib.rs`, this file |
+ | `0002-menu-item-names` | `src/menu/popup_menu.rs`, `src/lib.rs` (the patch list), this file |
++| `0003-input-description` | `src/input/input.rs`, `src/lib.rs` (the patch list), this file |
+ 
+ What they do: the component `Dialog` passes an accessible name and description
+ (`accessibility_label`, `accessibility_description`) through to its base host (0001); a custom
+-element menu item takes an accessible name (`PopupMenuItem::accessibility_label`, 0002);
+-`KEITORA_PATCHES` in `src/lib.rs` lists them. `KEITORA_GPUI_A11Y=stock` switches them off.
++element menu item takes an accessible name (`PopupMenuItem::accessibility_label`, 0002); an
++`Input` passes an accessible description (`aria_description`) through to gpui-base's input
++projection (0003, needs gpui-base's 0002); `KEITORA_PATCHES` in `src/lib.rs` lists them. `KEITORA_GPUI_A11Y=stock` switches them off.
+ 
+ The patches themselves, what they do and how to rebuild or check this copy are in
+ `patches/` (`README.md`, `apply.ps1`). Don't edit this folder by hand without
+diff --git a/src/input/input.rs b/src/input/input.rs
+index 7fe8e8b..88f6ab7 100644
+--- a/src/input/input.rs
++++ b/src/input/input.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (input description): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ use std::rc::Rc;
+ 
+ use gpui::prelude::FluentBuilder as _;
+@@ -157,6 +159,8 @@ pub struct Input {
+     role: RoleOverride,
+     accessibility_id: Option<SharedString>,
+     aria_label: Option<SharedString>,
++    // Keitora patch: an accessible description.
++    aria_description: Option<SharedString>,
+ 
+     /// An optional context menu builder to allow a custom context menu on the input.
+     ///
+@@ -273,6 +277,8 @@ impl Input {
+             role: RoleOverride::default(),
+             accessibility_id: None,
+             aria_label: None,
++            // Keitora patch: no description unless one is given.
++            aria_description: None,
+             context_menu_builder: None,
+             paste_handler: None,
+             token_renderer: None,
+@@ -331,6 +337,15 @@ impl Input {
+         self
+     }
+ 
++    // Keitora patch: the description's setter.
++    /// Set the description a screen reader reads after the input's name
++    /// (`aria-describedby`): a hint, or why its value is invalid (there is no
++    /// `aria-invalid`).
++    pub fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
++        self.aria_description = Some(description.into());
++        self
++    }
++
+     pub fn prefix(mut self, prefix: impl IntoElement) -> Self {
+         self.prefix = Some(prefix.into_any_element());
+         self
+@@ -813,7 +828,12 @@ impl RenderOnce for Input {
+                 .with_label(aria_label)
+                 .with_placeholder(placeholder)
+                 .with_accessibility_id(self.accessibility_id)
+-                .with_value_exposed(exposes_accessibility_value(content_type)),
++                .with_value_exposed(exposes_accessibility_value(content_type))
++                // Keitora patch: the description, unless `KEITORA_GPUI_A11Y=stock`.
++                .with_description(
++                    self.aria_description
++                        .filter(|_| gpui_base::keitora_a11y_patches()),
++                ),
+             cx,
+         );
+         let id = self
+diff --git a/src/lib.rs b/src/lib.rs
+index bc299a4..311573a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -187,4 +187,5 @@ pub(crate) fn test_redraw(window: &mut gpui::Window, cx: &mut gpui::App) {
+ pub const KEITORA_PATCHES: &[&str] = &[
+     "gpui-component/0001-dialog-a11y",
+     "gpui-component/0002-menu-item-names",
++    "gpui-component/0003-input-description",
+ ];

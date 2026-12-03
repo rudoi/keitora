@@ -1843,6 +1843,20 @@ fn stall(i: &WaitInput, stall_after: u64, elapsed_s: u64) -> Option<WaitEvent> {
                 _ => None,
             }
         }
+        // The link is up but this lane's view is stale (a worktree the app has no lane in,
+        // or a turn it doesn't judge): the snapshot refreshes every pass, so only the hooks
+        // can tell a stall.
+        EngineRead::NotReady { writer, view }
+            if writer.herdr_link == "up" && view.as_ref().is_some_and(|v| v.stale) =>
+        {
+            hook_stall(
+                i,
+                stall_after,
+                elapsed_s,
+                "no hook activity since delivery",
+                &event,
+            )
+        }
         EngineRead::NotReady { writer, .. } => {
             let up = writer.herdr_link == "up";
             let since = if up {
@@ -1865,31 +1879,43 @@ fn stall(i: &WaitInput, stall_after: u64, elapsed_s: u64) -> Option<WaitEvent> {
                 )
             })?
         }
-        EngineRead::Stale { .. } => {
-            let row_state = i.state.as_deref().unwrap_or("-");
-            if row_state == "busy" {
-                if let Some(idle) = i.idle_secs {
-                    let idle = idle.max(0).min(elapsed_s as i64);
-                    if idle >= stall_after as i64 {
-                        return event(
-                            format!("no hook activity for {idle}s"),
-                            row_state,
-                            idle,
-                            None,
-                        );
-                    }
-                }
-            }
-            (elapsed_s >= stall_after).then(|| {
-                event(
-                    "no Keitora app is updating status".to_string(),
+        EngineRead::Stale { .. } => hook_stall(
+            i,
+            stall_after,
+            elapsed_s,
+            "no Keitora app is updating status",
+            &event,
+        ),
+    }
+}
+
+/// How [`stall`] builds its event: the reason, the state shown, the idle seconds and a turn.
+type StallEvent<'a> = dyn Fn(String, &str, i64, Option<i64>) -> Option<WaitEvent> + 'a;
+
+/// [`stall`] from the hook rows alone: a busy row idle too long, else the time since the send.
+fn hook_stall(
+    i: &WaitInput,
+    stall_after: u64,
+    elapsed_s: u64,
+    reason: &str,
+    event: &StallEvent<'_>,
+) -> Option<WaitEvent> {
+    let row_state = i.state.as_deref().unwrap_or("-");
+    if row_state == "busy" {
+        if let Some(idle) = i.idle_secs {
+            let idle = idle.max(0).min(elapsed_s as i64);
+            if idle >= stall_after as i64 {
+                return event(
+                    format!("no hook activity for {idle}s"),
                     row_state,
-                    elapsed_s as i64,
+                    idle,
                     None,
-                )
-            })?
+                );
+            }
         }
     }
+    (elapsed_s >= stall_after)
+        .then(|| event(reason.to_string(), row_state, elapsed_s as i64, None))?
 }
 
 /// The poll loop behind `wait`: evaluate once, then every [`WAIT_POLL`] check

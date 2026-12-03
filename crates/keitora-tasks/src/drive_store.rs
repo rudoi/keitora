@@ -305,10 +305,7 @@ impl LocalStore {
             }
             Some(d) => {
                 if !force {
-                    return conflict(format!(
-                        "@{driven} is already driven by @{} (use --force to take over)",
-                        d.driver
-                    ));
+                    return conflict(crate::rules::already_driven_refusal(driven, &d.driver));
                 }
                 escalated_prompts = self.escalate_pending(
                     driven,
@@ -1435,6 +1432,39 @@ impl LocalStore {
         Ok(self
             .conn
             .query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
+    /// A string that changes whenever anything a drive view or the request server reads
+    /// changes: every binding's fields (in `driven` order), the prompt count, pending count
+    /// and highest id, and the request highest id and pending count. "0" when the DB has
+    /// no drive tables. One read transaction.
+    pub fn drives_revision(&self) -> Result<String> {
+        if !self.drive_tables_exist()? {
+            return Ok("0".into());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let d: String = tx.query_row(
+            "SELECT COALESCE(group_concat(driven || '|' || driver || '|' || paused || '|' || \
+               COALESCE(forced_from, '') || '|' || COALESCE(awaiting_turn, '') || '|' || \
+               escalate_after_s, ';'), '') \
+             FROM (SELECT * FROM drives ORDER BY driven)",
+            [],
+            |r| r.get(0),
+        )?;
+        let (pc, pp, pm): (i64, i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(status = 'pending'), 0), COALESCE(MAX(id), 0) \
+             FROM drive_prompts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let (rm, rp): (i64, i64) = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0), COALESCE(SUM(status = 'pending'), 0) \
+             FROM drive_requests",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.finish()?;
+        Ok(format!("{d}#{pc}:{pp}:{pm}#{rm}:{rp}"))
     }
 
     /// Delete resolved requests and decided prompts older than `max_age_secs`.

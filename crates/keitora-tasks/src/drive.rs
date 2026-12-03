@@ -366,6 +366,12 @@ pub struct Baseline {
     pub status: String,
     /// Unix ms of the delivery.
     pub delivered_at_ms: i64,
+    /// The session server the baseline was read from, when the app that delivered names
+    /// it (rows written by older builds don't). A turn engine judges only the
+    /// deliveries whose baseline names its own server: another server's pane ids mean
+    /// nothing to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 /// A drive's outstanding delivery, as stored on its `drives` row.
@@ -548,6 +554,7 @@ mod tests {
             completion_seq: Some(4),
             status: "idle".into(),
             delivered_at_ms: 1_700_000_000_000,
+            server: None,
         };
         let json = serde_json::to_string(&b).unwrap();
         assert_eq!(serde_json::from_str::<Baseline>(&json).unwrap(), b);

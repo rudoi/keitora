@@ -5,7 +5,7 @@ model: opus
 Keitora creation workflow: take one build-plan phase (or feature) from concept to a merge-ready commit
 through staged, human-gated steps. Detects the current stage and executes the next, or starts fresh.
 
-This is Keitora's full delivery pipeline (Rust + Tauri). It is intentionally rigorous: the staged gates are
+This is Keitora's full delivery pipeline (Rust + GPUI). It is intentionally rigorous: the staged gates are
 the guardrails that keep multi-session, dogfooded development coherent.
 
 ## Model routing for sub-agents
@@ -33,7 +33,7 @@ When unsure whether a sub-agent task is "complex" or "scaffold," default to `son
   state; when the plan and code disagree, ask the user which should change.
 - `./keitora task` — the task CLI (`crates/keitora-cli` over `crates/keitora-tasks`). `./keitora task list/show/claim/done/...`,
   `--json` everywhere.
-- Crates: task store `crates/keitora-tasks`; app `src-tauri`; frontend `src`.
+- Crates: task store `crates/keitora-tasks`; app `crates/keitora-app`; Surfaces `crates/keitora-surfaces`; the real adapter `crates/keitora-live`; the Demo world `crates/keitora-demo` (`docs/architecture.md`).
 
 ## Work numbers, plans, branches
 - **Work number = the task id**, 4-digit zero-padded (task `#1` → `0001`).
@@ -64,7 +64,7 @@ tasks); update `docs/build-plan.md` phase status; update any design notes the im
 4.  Loss check    — verify nothing was dropped between proposal and docs   (skippable: small)
 5.  Sequencing    — turn the plan into ordered implementation stages
 6.  Implementing  — execute the stages as commits (tests alongside code)
-7.  Testing       — cargo build + cargo test + yarn build; run the app; debug
+7.  Testing       — cargo build + cargo test + yarn test; run the app on a Test home; debug
 8.  Staging       — /simplify + /code-review high, then push for review + open PR
 9.  Review gate    — human reviews/approves
 10. Finalization  — archive plan docs, squash, merge to main
@@ -163,9 +163,9 @@ done; state → `testing`.
 
 ## Stage 7 — Testing
 Rebase on latest `main`. Then: `cargo build` (workspace) clean; **`cargo test` (workspace) passes and new
-logic added tests this phase**; `yarn build`/`tsc --noEmit` for frontend; **run the app** (`yarn tauri dev`)
-and smoke-test (screenshot UI work via `screencapture -x -o /tmp/keitora-verify.png` after focusing the
-window, then review). Debug failures (sub-agents for hard ones); commit fixes. **Exit:** green on rebased
+logic added tests this phase**; `yarn test` for the release scripts; **run the app on a Test home**
+(`scripts/test-home.ps1` prints the launch line) and smoke-test; screenshot UI work through the harness
+(`keitora-harness screenshot`), never against the live home, then review. Debug failures (sub-agents for hard ones); commit fixes. **Exit:** green on rebased
 branch; state → `staging`.
 
 ## Stage 8 — Staging

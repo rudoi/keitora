@@ -1,0 +1,25 @@
+[package]
+name = "keitora-test-home"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Test support, never bundled: a throwaway Keitora home (a Test home) seeded from a World, the rails that keep it clear of the user's real homes, and the Run settings and environment a run on it gets."
+
+# Never the live backend crate, keitora-terminal, keitora-app or keitora-stream: their tests use this
+# crate, so depending on them would give those tests two copies of their own types.
+[dependencies]
+dirs = "6"
+futures = "0.3"
+keitora-core = { path = "../../crates/keitora-core" }
+keitora-tasks = { path = "../../crates/keitora-tasks" }
+keitora-surfaces = { path = "../../crates/keitora-surfaces" }
+serde_json = "1"
+tempfile = "3"
+toml = "0.8"
+
+[dev-dependencies]
+keitora-tasks = { path = "../../crates/keitora-tasks", features = ["live-path-guard"] }
+
+[lints]
+workspace = true

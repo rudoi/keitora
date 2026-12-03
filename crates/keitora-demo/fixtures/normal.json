@@ -1,0 +1,215 @@
+{
+  "now_ms": 1792152000000,
+  "home_dir": "C:/Users/x",
+  "active": "my-game",
+  "cold_ticks": 0,
+  "providers": { "claude": true, "codex": true, "antigravity": false },
+  "daemon": {
+    "state": "Connected", "pid": 4242, "started_at": 1792144800, "session_count": 8,
+    "log_path": "C:/Users/x/AppData/Local/keitora/herdr.log", "daemon_version": 22,
+    "restartable": false
+  },
+  "stats": {
+    "running": true, "pid": 4242, "uptime_secs": 7200, "cpu_percent": 3.5,
+    "mem_bytes": 402653184, "version": "0.9.5"
+  },
+  "deps": {
+    "herdr_installed": true, "floor": { "type": "ok" }, "platform": "windows-x86_64",
+    "run": { "type": "idle" }
+  },
+  "projects": [
+    {
+      "key": "my-game",
+      "root": "D:/repos/my-game",
+      "worktrees": [
+        { "name": "main", "path": "D:/repos/my-game", "status": "available", "cli": "claude" },
+        { "name": "alpha", "path": "D:/repos/my-game-wt/alpha", "status": "available", "cli": "codex" },
+        { "name": "bravo", "path": "D:/repos/my-game-wt/bravo", "status": "available", "cli": "claude" },
+        { "name": "charlie", "path": "D:/repos/my-game-wt/charlie", "status": "available", "cli": "antigravity", "terminated": true }
+      ],
+      "sessions": [
+        { "worktree": "main", "state": "busy", "current_task_id": 12, "pid": 5101,
+          "last_heartbeat": "2026-10-16 11:59:40", "agent": "present" },
+        { "worktree": "alpha", "state": "waiting", "current_task_id": 14, "pid": 5102,
+          "last_heartbeat": "2026-10-16 11:57:10", "driven_by": "bravo", "brokered": true,
+          "agent": "present" },
+        { "worktree": "bravo", "state": "idle", "pid": 5103,
+          "last_heartbeat": "2026-10-16 11:59:55", "agent": "present" },
+        { "worktree": "charlie", "state": "offline", "last_heartbeat": "2026-10-16 09:12:00" }
+      ],
+      "activity": [
+        { "project": "my-game", "worktree": "main", "cli": "claude", "branch": "main",
+          "working": true,
+          "build": { "adapter": "ubt", "label": "MyGameEditor", "done": 120, "total": 480,
+                     "phase": "Compile", "state": "running", "startedAt": 1792151940000,
+                     "etaSecs": 95, "percent": 25 } },
+        { "project": "my-game", "worktree": "alpha", "cli": "codex",
+          "branch": "feature/inventory", "working": false, "drivenBy": "bravo",
+          "pendingPrompts": 2,
+          "workflow": { "stage": "implement", "stageOrdinal": 4, "stageTotal": 9,
+                        "workNumber": "0012", "branchMismatch": false, "done": 2, "total": 5,
+                        "fileMtime": 1792151800, "stale": false, "unreadable": false } },
+        { "project": "my-game", "worktree": "bravo", "cli": "claude",
+          "branch": "feature/save-format", "working": false, "drives": ["alpha"],
+          "workflow": { "stage": "review_gate", "stageOrdinal": 7, "stageTotal": 9,
+                        "workNumber": "0011", "branchMismatch": false,
+                        "prUrl": "https://example.com/my-game/pull/7",
+                        "fileMtime": 1792151700, "stale": false, "unreadable": false } },
+        { "project": "my-game", "worktree": "charlie", "cli": "antigravity",
+          "branch": "spike/shaders", "working": false }
+      ],
+      "drives": [
+        { "driven": "alpha", "driver": "bravo", "since": "2026-10-16 11:40:00",
+          "paused": false, "escalate_after_s": 300,
+          "pending": [
+            { "id": 31, "kind": "permission", "tool_name": "Bash",
+              "summary": "cargo build -p my-game", "created_at": "2026-10-16 11:57:05" },
+            { "id": 32, "kind": "question", "tool_name": "AskUserQuestion",
+              "summary": "Keep the old save format?", "created_at": "2026-10-16 11:57:10" }
+          ] }
+      ],
+      "busy_for": { "main": 5 },
+      "tasks": [
+        { "id": 9, "title": "Add the MyGameEditor target", "status": "done", "priority": "normal",
+          "assigned_to": "main", "tags": ["build"],
+          "created_at": "2026-10-12 09:00:00", "updated_at": "2026-10-14 16:20:00" },
+        { "id": 10, "title": "Try the old physics plugin", "status": "cancelled",
+          "priority": "low", "tags": ["spike"],
+          "created_at": "2026-10-12 09:05:00", "updated_at": "2026-10-13 10:00:00" },
+        { "id": 12, "title": "Speed up the asset cooker", "status": "active", "priority": "high",
+          "assigned_to": "main", "tags": ["build", "perf"], "branch": "perf/asset-cooker",
+          "created_at": "2026-10-14 10:00:00", "updated_at": "2026-10-16 11:20:00" },
+        { "id": 14, "title": "Port the inventory widget", "status": "active", "priority": "normal",
+          "assigned_to": "alpha", "tags": ["ui"],
+          "created_at": "2026-10-14 10:10:00", "updated_at": "2026-10-16 10:45:00" },
+        { "id": 15, "title": "Profile the shader cache", "status": "open", "priority": "normal",
+          "assigned_to": "main", "tags": ["perf"],
+          "created_at": "2026-10-15 09:00:00", "updated_at": "2026-10-16 11:30:00" },
+        { "id": 16, "title": "Fix the save-slot migration", "status": "open", "priority": "high",
+          "assigned_to": "bravo", "tags": ["save", "bug"],
+          "description": "Old slots fail to load after the format bump.",
+          "created_at": "2026-10-15 09:10:00", "updated_at": "2026-10-16 11:40:00" },
+        { "id": 24, "title": "Drop the save debug output", "status": "open", "priority": "low",
+          "assigned_to": "bravo", "tags": ["save"],
+          "created_at": "2026-10-16 08:00:00", "updated_at": "2026-10-16 11:41:00" },
+        { "id": 17, "title": "Write the controller remap notes", "status": "open",
+          "priority": "low", "assigned_to": "alpha", "tags": ["docs"],
+          "created_at": "2026-10-15 09:20:00", "updated_at": "2026-10-16 11:50:00" },
+        { "id": 18, "title": "Crash on level load", "status": "open", "priority": "urgent",
+          "tags": ["bug", "crash"],
+          "created_at": "2026-10-15 14:00:00", "updated_at": "2026-10-16 09:00:00" },
+        { "id": 19, "title": "Rebind controller inputs", "status": "open", "priority": "normal",
+          "tags": ["ui", "input", "controller", "accessibility", "polish"],
+          "created_at": "2026-10-15 14:10:00", "updated_at": "2026-10-15 14:10:00" },
+        { "id": 20, "title": "Tidy the build logs", "status": "open", "priority": "low",
+          "tags": ["build"],
+          "created_at": "2026-10-15 14:20:00", "updated_at": "2026-10-15 14:20:00" },
+        { "id": 21, "title": "Ship the level-load hotfix", "status": "open", "priority": "high",
+          "tags": ["bug"],
+          "description": "Land the fix behind the crash on level load.\nCheck the save slots after.",
+          "created_at": "2026-10-15 14:30:00", "updated_at": "2026-10-15 14:30:00" },
+        { "id": 22, "title": "Sketch the photo mode", "status": "open", "priority": "normal",
+          "created_at": "2026-10-15 14:40:00", "updated_at": "2026-10-15 14:40:00" },
+        { "id": 23, "title": "Multiplayer lobby", "status": "backlog", "priority": "normal",
+          "tags": ["net"],
+          "created_at": "2026-10-10 12:00:00", "updated_at": "2026-10-10 12:00:00" }
+      ],
+      "reservations": [
+        { "task_id": 17, "worktree": "alpha" }
+      ],
+      "deps": [[21, 18], [18, 9]],
+      "logs": {
+        "12": [
+          { "created_at": "2026-10-16 11:20:00", "worktree": "main", "action": "updated", "detail": "priority" },
+          { "created_at": "2026-10-15 09:00:00", "worktree": "main", "action": "claimed", "detail": "" },
+          { "created_at": "2026-10-14 10:00:00", "worktree": "keitora", "action": "created", "detail": "Speed up the asset cooker" }
+        ],
+        "21": [
+          { "created_at": "2026-10-15 14:30:00", "worktree": "keitora", "action": "created", "detail": "Ship the level-load hotfix" }
+        ]
+      }
+    },
+    {
+      "key": "shared-tools",
+      "root": "D:/repos/shared-tools",
+      "worktrees": [
+        { "name": "main", "path": "D:/repos/shared-tools", "status": "available", "cli": "claude" },
+        { "name": "alpha", "path": "D:/repos/shared-tools-wt/alpha", "status": "available", "cli": "codex" }
+      ],
+      "sessions": [
+        { "worktree": "main", "state": "idle", "pid": 5201,
+          "last_heartbeat": "2026-10-16 11:31:00", "agent": "present" },
+        { "worktree": "alpha", "state": "idle", "pid": 5202,
+          "last_heartbeat": "2026-10-16 10:05:00", "agent": "present" }
+      ],
+      "activity": [
+        { "project": "shared-tools", "worktree": "main", "cli": "claude", "branch": "main",
+          "working": false },
+        { "project": "shared-tools", "worktree": "alpha", "cli": "codex",
+          "branch": "fix/lint-rules", "working": false,
+          "workflow": { "stage": "done", "stageOrdinal": 9, "stageTotal": 9,
+                        "branchMismatch": false, "fileMtime": 1792140000, "stale": false,
+                        "unreadable": false } }
+      ]
+    },
+    {
+      "key": "proj",
+      "resolved_name": "proj-core",
+      "root": "D:/repos/proj",
+      "worktrees": [
+        { "name": "main", "path": "D:/repos/proj", "status": "available", "cli": "claude" },
+        { "name": "alpha", "path": "D:/repos/proj-wt/alpha", "status": "available", "cli": "claude" },
+        { "name": "bravo", "path": "D:/repos/proj-wt/bravo", "status": "available", "cli": "codex" },
+        { "name": "charlie", "path": "D:/repos/proj-wt/charlie", "status": "missing", "cli": "claude" }
+      ],
+      "sessions": [
+        { "worktree": "main", "state": "idle", "pid": 5301,
+          "last_heartbeat": "2026-10-16 08:00:00", "agent": "present" },
+        { "worktree": "alpha", "state": "waiting", "pid": 5302,
+          "last_heartbeat": "2026-10-16 11:50:00", "agent": "present",
+          "escalated_reason": "needs a decision on the API shape" },
+        { "worktree": "bravo", "state": "busy", "pid": 5303,
+          "last_heartbeat": "2026-10-16 11:59:30", "agent": "present", "stale": true }
+      ],
+      "active_tasks": [
+        { "worktree": "bravo", "id": 3, "title": "Add retries to the api client" }
+      ],
+      "activity": [
+        { "project": "proj-core", "worktree": "main", "cli": "claude", "branch": "main",
+          "working": false },
+        { "project": "proj-core", "worktree": "alpha", "cli": "claude",
+          "branch": "feature/api-v2", "working": false,
+          "workflow": { "stage": "plan", "stageOrdinal": 1, "stageTotal": 9,
+                        "branchMismatch": true, "branch": "feature/api-v1",
+                        "fileMtime": 1792150000, "stale": false, "unreadable": false } },
+        { "project": "proj-core", "worktree": "bravo", "cli": "codex",
+          "branch": "feature/retries", "working": true,
+          "build": { "adapter": "cargo", "label": "cargo test", "done": 40, "total": 40,
+                     "state": "failed", "startedAt": 1792151000000, "percent": 100,
+                     "message": "2 tests failed" } }
+      ]
+    },
+    {
+      "key": "other-proj",
+      "root": "C:/Users/x/src/other-proj",
+      "backend": "markdown",
+      "worktrees": [
+        { "name": "main", "path": "C:/Users/x/src/other-proj", "status": "available", "cli": "claude" }
+      ]
+    }
+  ],
+  "health": [
+    { "project": "my-game", "worktree": "alpha", "checkId": "transcript_lag", "severity": "warn",
+      "message": "Transcript is 40 s behind", "detail": { "lag_s": 40 },
+      "firstSeen": 1792151500000, "lastSeen": 1792151990000, "occurrences": 3,
+      "remedy": "", "remedyAt": null, "clearedAt": null },
+    { "project": "proj-core", "worktree": "bravo", "checkId": "herdr_link", "severity": "error",
+      "message": "Pane link lost", "detail": {},
+      "firstSeen": 1792151000000, "lastSeen": 1792151980000, "occurrences": 7,
+      "remedy": "Restart the session", "remedyAt": null, "clearedAt": null },
+    { "project": "", "worktree": "", "checkId": "update_available", "severity": "info",
+      "message": "An update is available", "detail": null,
+      "firstSeen": 1792140000000, "lastSeen": 1792151000000, "occurrences": 1,
+      "remedy": "", "remedyAt": null, "clearedAt": null }
+  ]
+}

@@ -1,0 +1,20 @@
+# Environment reads: only `main` (and the Run-settings resolver in keitora-core's `run`)
+# reads the process environment or the OS folders; everything below takes them from
+# `keitora_core::run::RunSettings`. A crate that is its own process allows the ban at its
+# root; a temporary site allows it with the event that removes it. A crate with its own
+# clippy.toml (keitora-live) repeats these entries, since that file shadows this one.
+disallowed-methods = [
+    { path = "std::env::var", reason = "read the environment in main: take it from RunSettings" },
+    { path = "std::env::var_os", reason = "read the environment in main: take it from RunSettings" },
+    { path = "std::env::vars", reason = "read the environment in main: take it from RunSettings" },
+    { path = "std::env::vars_os", reason = "read the environment in main: take it from RunSettings" },
+    { path = "std::env::set_var", reason = "the environment is main's: pass values, never set them" },
+    { path = "std::env::remove_var", reason = "the environment is main's: pass values, never remove them" },
+    { path = "std::env::home_dir", reason = "the user's home is a Run setting" },
+    { path = "dirs::home_dir", reason = "the user's home is a Run setting" },
+    { path = "dirs::config_dir", reason = "an OS folder: the Run settings resolve it" },
+    { path = "dirs::data_dir", reason = "an OS folder: the Run settings resolve it" },
+    { path = "dirs::data_local_dir", reason = "an OS folder: the Run settings resolve it" },
+    { path = "dirs::state_dir", reason = "an OS folder: the Run settings resolve it" },
+    { path = "dirs::cache_dir", reason = "an OS folder: the Run settings resolve it" },
+]

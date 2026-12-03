@@ -31,9 +31,10 @@ waiting on you, and which are free for the next task.
 
 ## Setup
 
-Keitora runs on macOS and Windows. Prebuilt installers (a macOS Apple Silicon `.dmg` and a Windows
-installer) are on the [Releases page](https://github.com/rudoi/keitora/releases). You can also build
-from source; that means installing a couple of tools and building the app once.
+Keitora is released for Windows. The prebuilt installer is on the
+[Releases page](https://github.com/rudoi/keitora/releases). macOS releases are paused until the app
+has a macOS release of its own. You can also build from source; that means installing a couple of
+tools and building the app once.
 
 ### 1. Install Claude Code
 
@@ -76,32 +77,28 @@ instead.
 You need:
 
 - **Rust**, stable, installed with [rustup](https://rustup.rs).
-- **Node.js** (current LTS) and **Yarn** 1.x: `npm install -g yarn`.
+- **Node.js** (current LTS) and **Yarn** 1.x (`npm install -g yarn`), only for the release scripts
+  and the commit hook.
 - **git**.
-- On **macOS**, the Xcode Command Line Tools: `xcode-select --install`.
-- On **Windows**, the Microsoft C++ Build Tools ("Desktop development with C++") and Git for
-  Windows. Tauri's [prerequisites page](https://v2.tauri.app/start/prerequisites/) walks through
-  both.
+- On **macOS**, the Xcode Command Line Tools (`xcode-select --install`) to compile it.
+- On **Windows**, the Microsoft C++ Build Tools ("Desktop development with C++"), PowerShell 7
+  (`pwsh`) and Git for Windows.
 
 ### 4. Build and install Keitora
 
 ```sh
 git clone https://github.com/rudoi/keitora.git
 cd keitora
-yarn install
-yarn tauri:bundle
+pwsh scripts/bundle.ps1
 ```
 
 The first build compiles a lot of Rust and can take several minutes. When it finishes:
 
-- **macOS:** open the `.dmg` in `target/release/bundle/dmg/` and drag Keitora to
-  Applications. The prebuilt release is signed with a Developer ID certificate and notarized, so it
-  opens normally. A build of your own isn't notarized, so macOS blocks its first open; allow it once
-  in System Settings → Privacy & Security → **Open Anyway**. If you want agents to take screenshots, build with a signing identity so
-  macOS remembers the Screen Recording permission between builds. See
-  [macOS permissions](CONTRIBUTING.md#macos-permissions-screen-recording).
-- **Windows:** run the installer in `target/release/bundle/nsis/` (or the one you downloaded).
-  It isn't code-signed, so SmartScreen may warn you; choose **More info**, then **Run anyway**.
+- **Windows:** run the installer in `target/keitora-bundle/<version>/` (or the one you
+  downloaded). It isn't code-signed, so SmartScreen may warn you; choose **More info**, then
+  **Run anyway**. [packaging/README.md](packaging/README.md) covers signing and bundling the
+  keitora-herdr build.
+- **macOS:** macOS builds are paused; the macOS release is tracked as a follow-up.
 
 ### 5. Add your first project
 

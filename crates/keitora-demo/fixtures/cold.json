@@ -1,0 +1,48 @@
+{
+  "now_ms": 1792152000000,
+  "home_dir": "C:/Users/x",
+  "active": "other-proj",
+  "cold_ticks": 3,
+  "providers": { "claude": true, "codex": true, "antigravity": true },
+  "daemon": {
+    "state": "Connected", "pid": 4242, "started_at": 1792151990, "session_count": 2,
+    "log_path": "C:/Users/x/AppData/Local/keitora/herdr.log", "daemon_version": 22,
+    "restartable": false
+  },
+  "stats": { "running": true, "pid": 4242, "uptime_secs": 10, "cpu_percent": 18.0,
+             "mem_bytes": 134217728, "version": "0.9.5" },
+  "deps": {
+    "herdr_installed": true, "floor": { "type": "ok" }, "platform": "windows-x86_64",
+    "run": { "type": "idle" }
+  },
+  "projects": [
+    {
+      "key": "my-game",
+      "root": "D:/repos/my-game",
+      "worktrees": [
+        { "name": "main", "path": "D:/repos/my-game", "status": "available", "cli": "claude" },
+        { "name": "alpha", "path": "D:/repos/my-game-wt/alpha", "status": "available", "cli": "codex" }
+      ],
+      "sessions": [
+        { "worktree": "main", "state": "idle", "pid": 6101,
+          "last_heartbeat": "2026-10-16 11:58:00", "agent": "present" }
+      ]
+    },
+    {
+      "key": "other-proj",
+      "root": "C:/Users/x/src/other-proj",
+      "worktrees": [
+        { "name": "main", "path": "C:/Users/x/src/other-proj", "status": "available", "cli": "claude" },
+        { "name": "bravo", "path": "C:/Users/x/src/other-proj-wt/bravo", "status": "available", "cli": "claude" }
+      ],
+      "sessions": [
+        { "worktree": "main", "state": "busy", "pid": 6201,
+          "last_heartbeat": "2026-10-16 11:59:50", "agent": "starting" }
+      ],
+      "activity": [
+        { "project": "other-proj", "worktree": "main", "cli": "claude", "branch": "main",
+          "working": true }
+      ]
+    }
+  ]
+}
