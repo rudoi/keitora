@@ -96,6 +96,8 @@ struct Hits {
     /// Gaps, overflows and restarts.
     faults: u32,
     restarts: u32,
+    /// How many Snapshot requests had reached the server at the last fault.
+    requests_at_last: usize,
 }
 
 fn run_seed(seed: u64, writer: Writer) -> (keitora_stream::StreamDiagnostics, Hits) {
@@ -114,6 +116,7 @@ fn run_seed(seed: u64, writer: Writer) -> (keitora_stream::StreamDiagnostics, Hi
         if server.connected() {
             hits.faults += 1;
             hits.restarts += u32::from(restart);
+            hits.requests_at_last = server.snapshot_requests();
         }
     };
 
@@ -201,8 +204,12 @@ fn run_seed(seed: u64, writer: Writer) -> (keitora_stream::StreamDiagnostics, Hi
     );
     let d = stream.diagnostics();
     // Every fault that hit an open link was recovered from: resubscribed
-    // (resync) or reopened, and a restart always by reopening.
-    if hits.faults > 0 {
+    // (resync) or reopened, and a restart always by reopening. A Snapshot the
+    // client asked for that reached the server after the last fault (after a
+    // Resize, say) drops what was undelivered and covers the faults itself, so
+    // the client never saw them and had nothing to recover from.
+    let covered = server.snapshot_requests() > hits.requests_at_last;
+    if hits.faults > 0 && !covered {
         assert!(
             d.resyncs + d.reconnects > 0,
             "seed {seed}: {} faults and no recovery: {d:?}",
