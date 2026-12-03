@@ -31,12 +31,14 @@ impl Conn {
     /// [`Conn::close`]), `TimedOut` after `timeout`.
     pub(super) fn read(&self, buf: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
         if let Some(t) = timeout {
-            self.stream
-                .set_read_timeout(Some(t.max(Duration::from_millis(1))))?;
+            tolerate_peer_gone(
+                self.stream
+                    .set_read_timeout(Some(t.max(Duration::from_millis(1)))),
+            )?;
         }
         let r = (&self.stream).read(buf);
         if timeout.is_some() {
-            self.stream.set_read_timeout(None)?;
+            tolerate_peer_gone(self.stream.set_read_timeout(None))?;
         }
         match r {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
@@ -55,5 +57,31 @@ impl Conn {
 
     pub(super) fn close(&self) {
         let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// macOS refuses a socket option (`EINVAL`) once the peer has shut the connection. A read
+/// can't block then, so it goes ahead without the timeout and still gets what the peer
+/// sent before it went.
+fn tolerate_peer_gone(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(e) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+        r => r,
+    }
+}
+
+/// `EINVAL`, which is 22 on every Unix this builds for.
+const EINVAL: i32 = 22;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_option_after_the_peer_went_is_tolerated_and_others_are_not() {
+        assert!(tolerate_peer_gone(Err(io::Error::from_raw_os_error(EINVAL))).is_ok());
+        assert!(tolerate_peer_gone(Ok(())).is_ok());
+        let other = tolerate_peer_gone(Err(io::Error::from_raw_os_error(9))).unwrap_err();
+        assert_eq!(other.raw_os_error(), Some(9));
     }
 }
