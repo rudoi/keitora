@@ -248,13 +248,20 @@ fn ctrl_c_in_the_field_copies_the_hit_and_a_link_click_is_held_off(cx: &mut Test
     r.down(cx, at);
     r.up(cx, at);
     assert!(r.recorded(cx).is_empty());
-    // Back in the field, Ctrl+C copies the hit; nothing reaches the shell.
+    // Back in the field, Ctrl+C (Cmd+C on macOS) copies the hit; nothing reaches the shell.
     r.open_search(cx);
     r.press(cx, "enter");
     r.pump(cx);
     assert_eq!(r.selected(cx).as_deref(), Some("now"));
     let from = r.n_calls(MAIN);
-    r.press(cx, "ctrl-c");
+    r.press(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        },
+    );
     assert_eq!(r.clipboard(cx).as_deref(), Some("now"));
     assert!(r.calls_since(MAIN, from).is_empty(), "no SIGINT");
 }

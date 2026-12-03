@@ -224,11 +224,19 @@ fn a_background_worktree_named_like_the_one_on_screen_still_posts(cx: &mut TestA
     r.activate(cx);
     assert_eq!(r.visible_lane(cx).as_deref(), Some("my-game/main"));
     r.background_steps(cx, "shared-tools", "main", &[Busy, Prompt]);
-    assert_eq!(
-        r.os_shown(cx).len(),
-        1,
-        "another project's main isn't on screen"
-    );
+    // A focused window on macOS shows it in-app; everywhere else it goes to the OS.
+    if cfg!(target_os = "macos") {
+        assert!(
+            r.attention_toast(cx).is_some(),
+            "another project's main isn't on screen"
+        );
+    } else {
+        assert_eq!(
+            r.os_shown(cx).len(),
+            1,
+            "another project's main isn't on screen"
+        );
+    }
 }
 
 #[gpui::test]
@@ -703,36 +711,47 @@ mod update_quit {
         pending
     }
 
-    fn set_quit(cx: &mut TestAppContext, pending: &Pending, ok: bool) -> Rc<RefCell<u32>> {
+    fn set_quit(
+        cx: &mut TestAppContext,
+        pending: &Pending,
+        ok: bool,
+    ) -> (Rc<RefCell<u32>>, Arc<RecordingRunner>) {
         let stops = Rc::new(RefCell::new(0));
         let server = Server {
             ok,
             stops: stops.clone(),
         };
         let pending = pending.clone();
+        let runner = Arc::new(RecordingRunner::default());
+        let quit_runner = runner.clone();
         cx.update(|cx| {
             cx.set_global(UpdateQuit {
                 pending,
                 server: Box::new(server),
-                runner: Arc::new(RecordingRunner::default()),
+                runner: quit_runner,
             })
         });
-        stops
+        (stops, runner)
     }
 
     /// The managed server stops first; then the install is committed and the window goes.
+    /// (macOS runs the committed install as it quits, since its loop never returns to `main`.)
     #[gpui::test]
     fn the_server_stops_then_the_install_is_committed(cx: &mut TestAppContext) {
         let r = open(cx, "normal");
         r.guard(cx);
         let pending = staged();
-        let stops = set_quit(cx, &pending, true);
+        let (stops, runner) = set_quit(cx, &pending, true);
         let windows = r.open_windows(cx);
         let quit = cx.update(crate::shell::close::quit_for_update);
         cx.run_until_parked();
         assert_eq!(quit, Ok(()));
         assert_eq!(*stops.borrow(), 1);
-        assert!(pending.take_committed().is_some(), "committed for main");
+        if cfg!(target_os = "macos") {
+            assert_eq!(runner.runs().len(), 1, "run as the app quits");
+        } else {
+            assert!(pending.take_committed().is_some(), "committed for main");
+        }
         assert_eq!(r.open_windows(cx), windows - 1);
     }
 

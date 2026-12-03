@@ -497,12 +497,12 @@ fn tab_and_copy_resolve_as_the_root_and_the_pane_say(cx: &mut TestAppContext) {
 }
 
 /// In a text field Ctrl+Left/Right move by word (the Input's deeper binding wins); outside
-/// one they switch project.
+/// one they switch project. (On macOS the project chord is Cmd+Left.)
 #[gpui::test]
 fn word_movement_wins_in_a_text_field(cx: &mut TestAppContext) {
     setup(cx);
     let prev = Some(name(Box::new(PrevProject)));
-    let left = typed("ctrl-left", None);
+    let left = main_mod("left");
     assert_eq!(resolve(cx, RAIL, &left), prev);
     assert_eq!(resolve(cx, PANE, &left), prev);
     if !cfg!(target_os = "macos") {

@@ -364,12 +364,19 @@ fn install_from_the_release_channel_commits_the_verified_installer(cx: &mut Test
         .join("updates")
         .join("Keitora_0.2.0_x64-setup.exe");
     assert_eq!(std::fs::read(&installer).unwrap(), b"the 0.2.0 installer");
-    assert_eq!(
-        pending.take_committed(),
-        Some(InstallCommand::nsis(&installer)),
-        "committed for main to start after the quit"
-    );
-    assert!(runner.runs().is_empty() || cfg!(target_os = "macos"));
+    // macOS runs it as the app quits (its loop never returns to `main`); elsewhere it is
+    // committed for `main` to start after the quit.
+    if cfg!(target_os = "macos") {
+        assert_eq!(pending.take_committed(), None);
+        assert_eq!(runner.runs(), vec![InstallCommand::nsis(&installer)]);
+    } else {
+        assert_eq!(
+            pending.take_committed(),
+            Some(InstallCommand::nsis(&installer)),
+            "committed for main to start after the quit"
+        );
+        assert!(runner.runs().is_empty());
+    }
     assert!(
         cx.update(|cx| crate::shell::close::QuitLatch::of(cx).get()),
         "the app quits for the update"
