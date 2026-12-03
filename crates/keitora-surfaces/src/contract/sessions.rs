@@ -981,8 +981,8 @@ pub fn a_drive_change_tells_the_rail(make: Make) {
 /// One `#[test]` per sessions contract, over the subjects `$make` (`fn(&World) -> Subject`)
 /// builds.
 ///
-/// `launches:` marks the cases that launch a session (`#[cfg(windows)]` for a world that can
-/// launch only there).
+/// `launches:` marks the cases that launch a session or run the live switch and inject flows
+/// (`#[cfg(windows)]` for a world that runs them only there).
 ///
 /// `fakes:` marks the cases that drive the world's fakes (an import, the update pane, the
 /// drives a CLI binds, an installer): `#[cfg(any())]` leaves them out for a world built
@@ -1130,6 +1130,7 @@ macro_rules! sessions_contract {
                 c::sessions::codex_to_claude_is_done_and_inject_types_once(&make);
             }
             #[test]
+            $(#[$launch])?
             $(#[$fakes])?
             fn inject_with_no_handoff_is_false() {
                 c::sessions::inject_with_no_handoff_is_false(&make);
@@ -1147,6 +1148,7 @@ macro_rules! sessions_contract {
                 c::sessions::a_handoff_that_is_never_injected_stays_injectable(&make);
             }
             #[test]
+            $(#[$launch])?
             $(#[$fakes])?
             fn a_switch_ends_switched() {
                 c::sessions::a_switch_ends_switched(&make);

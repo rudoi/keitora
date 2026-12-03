@@ -86,6 +86,12 @@ impl World {
         let app_bin = tmp.path().join("app").join("keitora-cli.exe");
         std::fs::create_dir_all(app_bin.parent().unwrap()).unwrap();
         std::fs::write(&app_bin, b"stand-in").unwrap();
+        // A hook names only a runnable binary: on Unix, one with its execute bit.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&app_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let env = vec![
             ("KEITORA_HOME", sb.home().into_os_string()),
             ("KEITORA_CONFIG_HOME", sb.config_home().into_os_string()),
@@ -253,7 +259,7 @@ fn a_first_run_carries_everything_over_and_a_second_is_a_no_op() {
     assert!(step(&started, "prefs").contains("invalid, skipped: keitora:inspectorCollapsed"));
 
     // A plain launch of the installed build opens the projects by itself.
-    assert_eq!(crate::shell::home::applies(true, true), cfg!(windows));
+    assert!(crate::shell::home::applies(true, true));
 
     // The pane map is not bindings; the herdr server is left alone.
     assert!(step(&started, "keymap").contains("pane map"));
@@ -459,6 +465,9 @@ fn a_plain_launch_of_the_installed_build_migrates_at_start() {
     let started = at_start(&w.data_dir(), true, true, &w.env()).expect("it runs");
     assert!(started.hooks_pending);
     assert!(w.data().join(MARKER).is_file());
-    let state = json_at(&w.data().join(state_file::FILE_NAME));
-    assert_eq!(state["theme"], "nord");
+    // The desktop app's prefs live in WebView2, which only a Windows launch reads.
+    if cfg!(windows) {
+        let state = json_at(&w.data().join(state_file::FILE_NAME));
+        assert_eq!(state["theme"], "nord");
+    }
 }

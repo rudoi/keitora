@@ -391,6 +391,8 @@ mod tests {
         }
     }
 
+    // Windows paths: the private server and its ConPTY folder are Windows-only.
+    #[cfg(windows)]
     #[test]
     fn the_default_binary_is_under_local_app_data() {
         let vars = os(&[("LOCALAPPDATA", r"C:\Users\x\AppData\Local")]);
@@ -511,6 +513,8 @@ mod tests {
         assert_eq!(check_patched_bin(&ok, Some(&live), &vars, &all), Ok(()));
     }
 
+    // Windows paths: the private server and its ConPTY folder are Windows-only.
+    #[cfg(windows)]
     #[test]
     fn a_missing_binary_or_conpty_is_refused() {
         let bin = PathBuf::from(r"D:\scratch\patched\herdr.exe");

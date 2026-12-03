@@ -68,11 +68,19 @@ mod tests {
 
     #[test]
     fn lexical_path_folds_dots() {
+        // A `\` separates only on Windows.
+        if cfg!(windows) {
+            assert_eq!(
+                lexical_path(Path::new(r"C:\a\b\..\.\c")),
+                PathBuf::from(r"C:\a\c")
+            );
+            assert_eq!(lexical_path(Path::new(r"C:\..\a")), PathBuf::from(r"C:\a"));
+        }
         assert_eq!(
-            lexical_path(Path::new(r"C:\a\b\..\.\c")),
-            PathBuf::from(r"C:\a\c")
+            lexical_path(Path::new("/a/b/.././c")),
+            PathBuf::from("/a/c")
         );
-        assert_eq!(lexical_path(Path::new(r"C:\..\a")), PathBuf::from(r"C:\a"));
+        assert_eq!(lexical_path(Path::new("/../a")), PathBuf::from("/a"));
         assert_eq!(lexical_path(Path::new("a/./b/../c")), PathBuf::from("a/c"));
     }
 

@@ -123,11 +123,17 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Whether a stamp taken now is recorded: only where the process's age can be read
+    /// (Windows); elsewhere a stamp is skipped, as in [`stamp_at`].
+    fn clock_reads() -> bool {
+        crate::proc_stats::since_start().is_some()
+    }
+
     #[test]
     fn the_first_root_render_is_stamped_once() {
         stamp_first_root_render();
         let first = json()["first_root_render"].clone();
-        assert!(first.is_number());
+        assert_eq!(first.is_number(), clock_reads(), "{first}");
         stamp_first_root_render();
         assert_eq!(json()["first_root_render"], first);
     }
@@ -170,7 +176,7 @@ mod tests {
     #[test]
     fn a_chained_stamp_passes_its_value_through() {
         assert_eq!(41.stamped("test-only-chained"), 41);
-        assert!(json().get("test-only-chained").is_some());
+        assert_eq!(json().get("test-only-chained").is_some(), clock_reads());
     }
 
     #[test]

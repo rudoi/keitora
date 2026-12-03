@@ -1169,13 +1169,23 @@ mod tests {
 
     #[test]
     fn only_a_path_strictly_inside_the_root_is_inside() {
-        let root = Path::new(r"C:\sb");
-        assert!(inside_root(root, Path::new(r"C:\sb\user\.claude")));
-        assert!(inside_root(root, Path::new(r"c:/SB/user")));
-        assert!(!inside_root(root, Path::new(r"C:\sb")));
-        assert!(!inside_root(root, Path::new(r"C:\sb2\user")));
-        assert!(!inside_root(root, Path::new(r"C:\sb\..\x")));
-        assert!(!inside_root(root, Path::new(r"C:\Users\me\.claude")));
+        if cfg!(windows) {
+            let root = Path::new(r"C:\sb");
+            assert!(inside_root(root, Path::new(r"C:\sb\user\.claude")));
+            // Windows paths compare case-folded, with either separator.
+            assert!(inside_root(root, Path::new(r"c:/SB/user")));
+            assert!(!inside_root(root, Path::new(r"C:\sb")));
+            assert!(!inside_root(root, Path::new(r"C:\sb2\user")));
+            assert!(!inside_root(root, Path::new(r"C:\sb\..\x")));
+            assert!(!inside_root(root, Path::new(r"C:\Users\me\.claude")));
+        } else {
+            let root = Path::new("/sb");
+            assert!(inside_root(root, Path::new("/sb/user/.claude")));
+            assert!(!inside_root(root, Path::new("/sb")));
+            assert!(!inside_root(root, Path::new("/sb2/user")));
+            assert!(!inside_root(root, Path::new("/sb/../x")));
+            assert!(!inside_root(root, Path::new("/home/me/.claude")));
+        }
     }
 
     #[test]

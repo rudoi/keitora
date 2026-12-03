@@ -18,9 +18,11 @@ fn ok(out: &Output) -> String {
 fn create_env_check_and_reset_a_test_home() {
     let tmp = tempfile::TempDir::new().unwrap();
     let root = tmp.path().join("th");
-    // Any file stands in for the fake agents: the command only copies it.
+    // Any file stands in for the fake agents and the keitora CLI: the command only copies them.
     let fake = tmp.path().join("fake.exe");
     std::fs::write(&fake, b"fake").unwrap();
+    let cli = tmp.path().join(keitora_test_home::KEITORA_CLI_EXE);
+    std::fs::write(&cli, b"cli").unwrap();
     let dir = root.as_os_str();
 
     let out = ok(&run(&[
@@ -29,6 +31,8 @@ fn create_env_check_and_reset_a_test_home() {
         "bare".as_ref(),
         "--fake".as_ref(),
         fake.as_os_str(),
+        "--cli".as_ref(),
+        cli.as_os_str(),
         dir,
     ]));
     assert!(out.contains("Test home"), "{out}");
@@ -54,6 +58,8 @@ fn create_env_check_and_reset_a_test_home() {
         "create".as_ref(),
         "--fake".as_ref(),
         fake.as_os_str(),
+        "--cli".as_ref(),
+        cli.as_os_str(),
         dir,
     ]));
     ok(&run(&["reset".as_ref(), dir]));

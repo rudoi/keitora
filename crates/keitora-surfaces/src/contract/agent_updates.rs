@@ -132,8 +132,8 @@ pub fn check_hours_are_saved_as_given(make: Make) {
 /// One `#[test]` per agent_updates contract, over the subjects `$make` (`fn(&World) -> Subject`)
 /// builds.
 ///
-/// `launches:` marks the cases that launch a session (`#[cfg(windows)]` for a world that can
-/// launch only there).
+/// `launches:` marks the cases that run, stop or restart through the update flows, which launch
+/// sessions (`#[cfg(windows)]` for a world that runs them only there).
 #[macro_export]
 macro_rules! agent_updates_contract {
     ($make:expr $(, launches: #[$launch:meta])?) => {
@@ -147,6 +147,7 @@ macro_rules! agent_updates_contract {
             }
 
             #[test]
+            $(#[$launch])?
             fn a_run_needs_a_command() {
                 c::agent_updates::a_run_needs_a_command(&make);
             }
@@ -166,6 +167,7 @@ macro_rules! agent_updates_contract {
                 c::agent_updates::close_ends_the_run_and_is_idempotent(&make);
             }
             #[test]
+            $(#[$launch])?
             fn stop_emits_first_and_restart_hands_back_the_stopped() {
                 c::agent_updates::stop_emits_first_and_restart_hands_back_the_stopped(&make);
             }

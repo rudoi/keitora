@@ -266,6 +266,32 @@ impl Rig {
         self.act(cx, |w, cx| w.press(key, cx));
     }
 
+    /// Paste into the shown pane as a user does: Ctrl+V on Windows; elsewhere Ctrl+V is
+    /// a key for the shell, so the pane's own paste (its context menu's).
+    fn paste(&self, cx: &mut TestAppContext) {
+        if cfg!(windows) {
+            self.press(cx, "ctrl-v");
+        } else {
+            let pane = self.visible(cx).expect("a shown pane");
+            self.act(cx, |_, cx| pane.update(cx, |p, cx| p.paste_clipboard(cx)));
+        }
+    }
+
+    /// Copy the shown pane's selection as a user does: Ctrl+C on Windows, the pane's
+    /// own copy (its context menu's) elsewhere.
+    fn copy(&self, cx: &mut TestAppContext) {
+        if cfg!(windows) {
+            self.press(cx, "ctrl-c");
+        } else {
+            let pane = self.visible(cx).expect("a shown pane");
+            self.act(cx, |_, cx| {
+                pane.update(cx, |p, cx| {
+                    p.copy_selection(cx);
+                })
+            });
+        }
+    }
+
     fn exists(&self, cx: &mut TestAppContext, id: impl Into<gpui::ElementId>) -> bool {
         let id = id.into();
         self.win(cx, |w, cx| {
@@ -1428,16 +1454,42 @@ fn ctrl_c_without_a_selection_is_sigint(cx: &mut TestAppContext) {
     assert!(r.pastes_since(MAIN, from).is_empty());
 }
 
+// Off Windows the terminal chords are keys for the shell: Ctrl+V is verbatim insert,
+// and Ctrl+C is SIGINT even over a selection.
+#[cfg(not(windows))]
+#[gpui::test]
+fn off_windows_the_clipboard_chords_reach_the_shell(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    cx.write_to_clipboard(ClipboardItem::new_string("nope".into()));
+    for key in ["ctrl-v", "ctrl-shift-v"] {
+        let from = r.n_calls(MAIN);
+        r.press(cx, key);
+        assert!(r.pastes_since(MAIN, from).is_empty(), "{key} never pastes");
+        assert!(
+            !r.calls_since(MAIN, from).is_empty(),
+            "{key} reaches the shell"
+        );
+    }
+    let (from, to) = (r.edge(cx, 0, 0), r.edge(cx, 9, 3));
+    r.drag_select(cx, from, to);
+    let from = r.n_calls(MAIN);
+    r.press(cx, "ctrl-c");
+    assert_eq!(r.calls_since(MAIN, from), vec![MockCall::Bytes(vec![3])]);
+    assert_eq!(r.clipboard(cx).as_deref(), Some("nope"), "nothing copied");
+}
+
 #[gpui::test]
 fn ctrl_v_pastes_normalised_text(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     cx.write_to_clipboard(ClipboardItem::new_string("echo a\nb\r\nc".into()));
     let from = r.n_calls(MAIN);
-    r.press(cx, "ctrl-v");
+    r.paste(cx);
     assert_eq!(r.pastes_since(MAIN, from), vec![block("echo a\rb\rc")]);
-    let from = r.n_calls(MAIN);
-    r.press(cx, "ctrl-shift-v");
-    assert_eq!(r.pastes_since(MAIN, from), vec![block("echo a\rb\rc")]);
+    if cfg!(windows) {
+        let from = r.n_calls(MAIN);
+        r.press(cx, "ctrl-shift-v");
+        assert_eq!(r.pastes_since(MAIN, from), vec![block("echo a\rb\rc")]);
+    }
     // Nothing is pasted into a pane that isn't running.
     r.term.exit(MAIN);
     r.settle(cx);
@@ -1564,7 +1616,7 @@ fn a_paste_over_the_cap_is_refused_with_a_toast(cx: &mut TestAppContext) {
     let big = "x".repeat(keitora_terminal::paste::PASTE_LIMIT);
     cx.write_to_clipboard(ClipboardItem::new_string(big));
     let from = r.n_calls(MAIN);
-    r.press(cx, "ctrl-v");
+    r.paste(cx);
     assert!(r.pastes_since(MAIN, from).is_empty(), "never sent");
     let toast = r.notice(cx).expect("a toast");
     assert_eq!(toast.kind, ToastKind::Error);
@@ -1576,7 +1628,7 @@ fn a_paste_over_the_cap_is_refused_with_a_toast(cx: &mut TestAppContext) {
         .advance_clock(Duration::from_millis(crate::toast::queue::NOTICE_MS));
     r.settle(cx);
     assert!(!r.exists(cx, ids::TOAST_NOTICE));
-    r.press(cx, "ctrl-v");
+    r.paste(cx);
     assert!(r.exists(cx, ids::TOAST_NOTICE));
     r.click(cx, ids::TOAST_NOTICE_CLOSE);
     assert!(!r.exists(cx, ids::TOAST_NOTICE));
@@ -1616,7 +1668,7 @@ fn an_image_paste_saves_the_image_and_pastes_its_path(cx: &mut TestAppContext) {
     let image = Image::from_bytes(ImageFormat::Png, bytes.clone());
     cx.write_to_clipboard(ClipboardItem::new_image(&image));
     let from = r.n_calls(MAIN);
-    r.press(cx, "ctrl-v");
+    r.paste(cx);
     r.catch_up(cx);
     let dir = r.clip.0.join("clip");
     let files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
@@ -1645,7 +1697,7 @@ fn an_image_paste_saves_the_image_and_pastes_its_path(cx: &mut TestAppContext) {
     };
     cx.write_to_clipboard(both);
     let from = r.n_calls(MAIN);
-    r.press(cx, "ctrl-v");
+    r.paste(cx);
     r.catch_up(cx);
     assert_eq!(r.pastes_since(MAIN, from), vec![block("words")]);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -1662,7 +1714,7 @@ fn an_image_paste_saves_the_image_and_pastes_its_path(cx: &mut TestAppContext) {
     };
     cx.write_to_clipboard(files);
     let from = r.n_calls(MAIN);
-    r.press(cx, "ctrl-v");
+    r.paste(cx);
     assert_eq!(
         r.pastes_since(MAIN, from),
         vec![block(r#""C:\Users\x\my file.txt" D:\repos\proj\a.txt "#)]
@@ -2509,7 +2561,7 @@ fn a_drag_selects_paints_and_ctrl_c_copies_it_instead_of_sigint(cx: &mut TestApp
 
     // Ctrl+C copies (nothing reaches the shell) and clears the selection.
     let from = r.n_calls(MAIN);
-    r.press(cx, "ctrl-c");
+    r.copy(cx);
     assert_eq!(r.clipboard(cx).as_deref(), Some(want.as_str()));
     assert!(r.calls_since(MAIN, from).is_empty(), "no SIGINT");
     assert!(!r.has_selection(cx));
@@ -2568,7 +2620,7 @@ fn an_alt_drag_copies_a_raw_rectangle(cx: &mut TestAppContext) {
         r.read_pane(cx, |p| p.selection_cells()),
         vec![(3, 0, 6), (4, 0, 6)]
     );
-    r.press(cx, "ctrl-c");
+    r.copy(cx);
     assert_eq!(r.clipboard(cx), Some(format!("On bra{EOL}Change")));
 }
 

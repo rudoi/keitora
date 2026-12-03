@@ -287,12 +287,19 @@ fn the_prompt_hint_shows_and_its_buttons_work(cx: &mut TestAppContext) {
     ));
     r.click(cx, ids::pane_hint_button(MAIN, "update"));
     r.settle(cx);
-    // The update dialog for that CLI opens, as the banner's Update opens it.
-    assert!(r.exists(cx, ids::AGENT_UPDATE_CANCEL), "{:?}", r.texts(cx));
+    // The update dialog for that CLI opens, as the banner's Update opens it: on Windows
+    // asking to stop its live sessions first, elsewhere straight to the run (which the
+    // mock, with no update command, refuses).
+    let leave = if cfg!(windows) {
+        ids::AGENT_UPDATE_CANCEL
+    } else {
+        ids::AGENT_UPDATE_CLOSE
+    };
+    assert!(r.exists(cx, leave), "{:?}", r.texts(cx));
     assert!(r
         .texts(cx)
         .contains(&crate::dialog::agent_update::title(CliKind::Claude)));
-    r.click(cx, ids::AGENT_UPDATE_CANCEL);
+    r.click(cx, leave);
     r.settle(cx);
     r.click(cx, ids::pane_hint_button(MAIN, "dismiss"));
     r.settle(cx);

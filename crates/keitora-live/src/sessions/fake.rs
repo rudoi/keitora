@@ -821,7 +821,7 @@ mod tests {
     fn a_fresh_claude_writes_a_numbered_transcript_newer_than_the_last() {
         let (_tmp, host, projects, cwd) = rig();
         let dir = projects.join(encoded_cwd_dir_name(&cwd).unwrap());
-        let claude = Path::new(r"C:\sb\bin\claude.exe");
+        let claude = Path::new("/sb/bin/claude.exe");
         for _ in 0..2 {
             let pane = host.create(&cwd, &[], None).unwrap();
             host.run_agent(&pane, claude, args(&[])).unwrap();
@@ -841,7 +841,7 @@ mod tests {
     #[test]
     fn a_resume_or_continue_with_nothing_to_come_back_to_ends_its_pane() {
         let (_tmp, host, _projects, cwd) = rig();
-        let claude = Path::new(r"C:\sb\bin\claude.exe");
+        let claude = Path::new("/sb/bin/claude.exe");
         for words in [&["--resume", "gone-1"][..], &["--continue"][..]] {
             let pane = host.create(&cwd, &[], None).unwrap();
             host.run_agent(&pane, claude, args(words)).unwrap();
@@ -867,7 +867,7 @@ mod tests {
         let host = FakeHost::default();
         host.start().unwrap();
         let pane = host.create(&cwd, &[], None).unwrap();
-        let claude = Path::new(r"C:\sb\bin\claude.exe");
+        let claude = Path::new("/sb/bin/claude.exe");
         host.run_agent(&pane, claude, args(&["--resume", "gone-1"]))
             .unwrap();
         assert!(host.panes().contains(&pane));

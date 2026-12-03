@@ -12,6 +12,7 @@ use keitora_surfaces::drive::SwapReport;
 #[cfg(windows)]
 use keitora_surfaces::AgentPresence;
 use keitora_surfaces::BackendError;
+#[cfg(windows)]
 use keitora_surfaces::SessionState;
 use keitora_surfaces::{DaemonState, RecoveryPhase};
 use keitora_tasks::UserConfig;
@@ -376,6 +377,7 @@ fn restart_is_refused_when_terminated_and_launch_clears_the_flag() {
 }
 
 /// `W`'s hook row in `sb`'s `proj` store (`None`: none).
+#[cfg(windows)]
 fn hook_state(sb: &TestHome) -> Option<String> {
     keitora_tasks::LocalStore::open_read_only(&sb.task_db("proj").to_string_lossy())
         .unwrap()
@@ -388,7 +390,9 @@ fn hook_state(sb: &TestHome) -> Option<String> {
 
 /// A relaunch creates the new pane first, then closes the old pane and resets the lane's
 /// hook row, then runs the agent: while the new pane is made the old one and its row are
-/// as they were, and a create the server refuses leaves both.
+/// as they were, and a create the server refuses leaves both. Windows-only: a live agent's
+/// path must be a drive path, so a launch elsewhere is refused before any pane is made.
+#[cfg(windows)]
 #[test]
 fn a_relaunch_creates_the_new_pane_before_closing_the_old_one() {
     let (_tmp, sb) = test_home();

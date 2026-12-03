@@ -219,10 +219,11 @@ mod tests {
 
     #[test]
     fn the_test_launcher_answers_a_fake_exe_per_cli_and_records_the_lane() {
-        let l = FakeLauncher::new(PathBuf::from(r"D:\scratch\live-bin"));
+        let bin = PathBuf::from(r"D:\scratch\live-bin");
+        let l = FakeLauncher::new(bin.clone());
         assert!(l.can_launch());
         let exe = l.exe_for(CliKind::Codex, &lane(), None).unwrap();
-        assert_eq!(exe, PathBuf::from(r"D:\scratch\live-bin\codex.exe"));
+        assert_eq!(exe, bin.join("codex.exe"));
         assert_eq!(l.asked(), [(CliKind::Codex, lane())]);
     }
 

@@ -485,10 +485,16 @@ mod tests {
             .file_name()
             .to_string_lossy()
             .ends_with(".sock")));
-        assert!(matches!(
-            unix::acquire(dir, "inst").unwrap(),
-            Instance::Primary(_)
-        ));
+        // A child another test is spawning holds a copy of the lock's descriptor until it
+        // execs, so the lock can stay taken for a moment after the release.
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(unix::acquire(dir, "inst").unwrap(), Instance::Primary(_)) {
+            assert!(
+                std::time::Instant::now() < until,
+                "the name never came free"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(first);
         unix::release();
     }

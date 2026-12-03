@@ -1,5 +1,5 @@
 use keitora_surfaces::{Events as _, Projects as _, Settings as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use futures::executor::block_on;
 use keitora_surfaces::diff::DiffBase;
@@ -246,17 +246,28 @@ fn a_provider_path_that_can_t_be_written_still_tells_the_rail_of_the_saved_regis
     let (th, b) = test_backend(&World::standard(), None);
     let root = block_on(b.get_settings()).unwrap().project.root;
     let file = Path::new(&root).join("keitora.toml");
-    let mut perms = std::fs::metadata(&file).unwrap().permissions();
-    perms.set_readonly(true);
-    std::fs::set_permissions(&file, perms.clone()).unwrap();
+    // The file is written atomically (a temp file renamed over it), falling back to an
+    // in-place write: Windows refuses to replace a read-only file, while Unix needs its
+    // folder read-only too, or the temp file and the rename go through.
+    let mut locked = vec![file.clone()];
+    if cfg!(unix) {
+        locked.push(PathBuf::from(&root));
+    }
+    let set_readonly = |readonly: bool| {
+        for p in &locked {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)] // the test's own temp files
+            perms.set_readonly(readonly);
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+    };
+    set_readonly(true);
     let mut rx = b.subscribe();
     let mut f = form(&b);
     f.diff_base = Some(DiffBase::Upstream);
     f.providers.codex.path = Some(th.bin().join("codex.exe").to_string_lossy().into());
     let r = block_on(b.save_project_settings(f));
-    #[allow(clippy::permissions_set_readonly_false)] // the test's own temp file
-    perms.set_readonly(false);
-    std::fs::set_permissions(&file, perms).unwrap();
+    set_readonly(false);
     assert!(r.is_err(), "the file write's failure is the answer");
     let told = events(&mut rx);
     assert!(
