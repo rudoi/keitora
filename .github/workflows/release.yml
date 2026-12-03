@@ -86,7 +86,9 @@ jobs:
   # that file's `repo`; while it is empty (the fork isn't hosted) a release tag fails here with a message saying so,
   # and every other run bundles without it.
   sidecar:
-    runs-on: windows-latest
+    # Not windows-latest: its Visual Studio 2026 headers require Clang 22, newer than the
+    # Clang in the pinned Zig that builds the fork's libghostty-vt (STL1000).
+    runs-on: windows-2025
     timeout-minutes: 90
     outputs:
       hosted: ${{ steps.pin.outputs.hosted }}
