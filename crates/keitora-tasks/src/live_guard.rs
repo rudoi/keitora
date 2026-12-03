@@ -81,7 +81,11 @@ pub(crate) fn enforce(var: &str, overridden: Option<&Path>, resolved: &Path) {
 
 fn refuse_on(verdict: Result<(), String>) {
     if let Err(why) = verdict {
-        eprintln!(
+        // Straight to the stderr handle, not `eprintln!`: the test harness captures that
+        // (worker threads inherit the capture), and the abort would drop it unprinted.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
             "keitora live-path guard: {why}\n{}",
             std::backtrace::Backtrace::force_capture()
         );
