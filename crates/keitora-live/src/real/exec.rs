@@ -341,8 +341,8 @@ impl Exec {
         }
     }
 
-    /// Stop the session poll and wait for the workers (the backend's, the settings' and
-    /// the sessions') to finish what is queued: no tick reads anything after this (one the timer queues late, its handle taken by a test,
+    /// Stop the session poll and wait for the workers (the backend's, the drive serve's, the
+    /// settings' and the sessions') to finish what is queued: no tick reads anything after this (one the timer queues late, its handle taken by a test,
     /// finds the poller quiet). A test's home is deleted only once its backend is quiet (and
     /// the backend's drop quiets it too), or a late tick could read a project whose files
     /// are half gone; a project missing its `keitora.toml` defaults its task DB into the
@@ -358,6 +358,8 @@ impl Exec {
             }
         }
         let _ = futures::executor::block_on(self.job(|_| Ok(())));
+        // A drive request serve a tick queued reads project configs too.
+        self.state.wait_for_serves();
         let _ = futures::executor::block_on(self.wait_for_sessions());
         self.settings.quiesce();
     }

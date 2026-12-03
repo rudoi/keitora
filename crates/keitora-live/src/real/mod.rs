@@ -1221,6 +1221,12 @@ impl State {
     /// request serve in flight to end (one still queued then serves nothing).
     fn stop(&self) {
         self.live.store(false, Ordering::SeqCst);
+        self.wait_for_serves();
+    }
+
+    /// Wait for the serves queued on the serve worker so far (none on the worker's own
+    /// thread, where waiting would deadlock).
+    pub(crate) fn wait_for_serves(&self) {
         let Some((worker, thread)) = self.serve_worker.get() else {
             return;
         };
