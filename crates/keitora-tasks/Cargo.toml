@@ -20,6 +20,8 @@ pathdiff = "0.2"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "process", "time", "io-util", "sync"] }
 tempfile = { version = "3", optional = true }
 serde_ignored = "0.1"
+# Perf counters and stamps (no features here: only the app's perf build turns them on).
+keitora-probe-counters = { path = "../keitora-probe-counters" }
 
 # Windows: 8.3 short-path conversion (GetShortPathNameW) so a claude path with
 # spaces survives the bare cmd.exe launch line.

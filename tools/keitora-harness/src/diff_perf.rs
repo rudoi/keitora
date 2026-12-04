@@ -30,8 +30,9 @@ use keitora_demo::Demo;
 use keitora_surfaces::diff::FileDiffQuery;
 use serde_json::{json, Value};
 
-use crate::live_perf::{memory_json, ms_f64, stats_json};
+use crate::live_perf::{memory_json, stats_json};
 use crate::perf::frame_stats;
+use crate::stats::ms_f64;
 use keitora_app::boot::{Scenario, ScenarioCtx};
 use keitora_app::harness::diff::DiffView;
 use keitora_app::harness::focus::FocusShell;
@@ -374,10 +375,11 @@ fn finish(run: &DiffPerfRun, report: &Report, cx: &mut App) {
     body.insert("scenario".into(), json!(run.scenario));
     body.insert("reduced_motion".into(), json!(run.reduced_motion));
     let report = Value::Object(body);
-    let text = serde_json::to_string_pretty(&report).unwrap_or_default();
-    println!("keitora-harness: diff perf\n{text}");
-    if let Some(path) = &run.out {
-        crate::perf::emit_report(path, &report);
-    }
+    crate::perf::print_and_emit(
+        "diff perf",
+        &report,
+        run.out.as_deref(),
+        crate::perf::Since::ProcessStart,
+    );
     cx.quit();
 }

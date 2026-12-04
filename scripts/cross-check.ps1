@@ -3,6 +3,7 @@
 #
 #   pwsh scripts/cross-check.ps1 -Target macos            # cargo check, aarch64-apple-darwin
 #   pwsh scripts/cross-check.ps1 -Target linux -Clippy    # clippy -D warnings, x86_64 Linux
+#   pwsh scripts/cross-check.ps1 -Target macos -Clippy -Features 'keitora-harness/perf,keitora-harness/screenshot'
 #
 # Three check-only shims make the C side pass (see scripts/cross-check/fakecc.py):
 # - C dependencies built by cc-rs (ring, libsqlite3-sys) get a stand-in compiler and archiver
@@ -18,6 +19,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('macos', 'linux')][string]$Target,
     [switch]$Clippy,
+    [string]$Features = '',
     [ValidateRange(1, 64)][int]$Jobs = 4
 )
 
@@ -49,6 +51,7 @@ foreach ($k in $set.Keys) {
 
 $cmd = if ($Clippy) { 'clippy' } else { 'check' }
 $cargoArgs = @($cmd, '-j', $Jobs, '--target', $triple, '--workspace', '--all-targets')
+if ($Features) { $cargoArgs += @('--features', $Features) }
 if ($Clippy) { $cargoArgs += @('--', '-D', 'warnings') }
 
 Push-Location $root

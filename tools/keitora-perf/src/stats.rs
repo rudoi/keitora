@@ -22,6 +22,20 @@ pub fn median(values: &[f64]) -> Option<f64> {
     })
 }
 
+/// How far apart the runs are: `(max - min) / median * 100`, or `None` without runs. A
+/// zero median gives 0 (nothing to be a share of). NaNs are ignored.
+pub fn spread_pct(values: &[f64]) -> Option<f64> {
+    let med = median(values)?;
+    let v = values.iter().copied().filter(|x| !x.is_nan());
+    let (lo, hi) = v.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+        (lo.min(x), hi.max(x))
+    });
+    if med == 0.0 {
+        return Some(0.0);
+    }
+    Some((hi - lo) / med.abs() * 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

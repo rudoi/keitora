@@ -69,6 +69,27 @@ impl Baselines {
         entry.insert("source".into(), json!(source));
     }
 
+    /// The memory definition (a report's `memory_source`) `suite`'s `metric` was measured
+    /// with, when its entry records one.
+    pub fn memory_source(&self, suite: &str, metric: &str) -> Option<&str> {
+        self.doc["suites"]
+            .get(suite)?
+            .get(metric)?
+            .get("memory_source")?
+            .as_str()
+    }
+
+    /// Record the memory definition of `suite`'s `metric` (an entry [`Self::set`] made).
+    pub fn set_memory_source(&mut self, suite: &str, metric: &str, source: &str) {
+        if let Some(entry) = self.doc["suites"]
+            .get_mut(suite)
+            .and_then(|s| s.get_mut(metric))
+            .and_then(Value::as_object_mut)
+        {
+            entry.insert("memory_source".into(), json!(source));
+        }
+    }
+
     /// The machine the values were measured on.
     pub fn machine(&self) -> Option<Machine> {
         let m = self.doc.get("machine")?;

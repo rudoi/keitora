@@ -11,10 +11,11 @@ pub mod board {
     }
 }
 
-/// The render and notification counters.
+/// The render and notification counters, and the registry's report object and reset.
 #[cfg(feature = "perf")]
 pub mod counters {
-    pub use crate::counters::{group_renders, notifications_posted, rail_renders};
+    pub use crate::counters::{group_renders, notifications_posted, probe_json, rail_renders};
+    pub use keitora_probe_counters::{reset, snapshot};
 }
 
 /// The `--demo surface:variant` poses.
@@ -65,8 +66,9 @@ pub mod focus {
     #[cfg(feature = "perf")]
     pub mod probe {
         pub use crate::focus::probe::{
-            at_prompt, has_row, open_load_panes, ready_pane, show_lane, shown, shows, typing_start,
-            wait_for, TypingProbe, Wake, START_TIMEOUT,
+            at_prompt, eligible_lanes, has_row, open_load_panes, ready_pane, show_lane, shown,
+            shows, typing_start, wait_for, SwitchProbe, SwitchSample, TypingProbe, Wake,
+            START_TIMEOUT, SWITCH_TIMEOUT,
         };
     }
 }
@@ -96,6 +98,12 @@ pub mod proc_stats {
     pub use crate::proc_stats::*;
 }
 
+/// Cross-platform process metrics.
+#[cfg(feature = "perf")]
+pub mod process_metrics {
+    pub use crate::process_metrics::*;
+}
+
 /// The rail view, its drop geometry, menus and attention.
 pub mod rail {
     pub use crate::rail::{remove_confirm, RailView};
@@ -118,7 +126,19 @@ pub mod settings {
 /// The startup phases.
 #[cfg(feature = "perf")]
 pub mod startup_phases {
-    pub use crate::startup_phases::{json, stamp_at};
+    pub use crate::startup_phases::{json, stamp_at, status_publisher_open_ms};
+}
+
+/// The named-moment sink the lower crates stamp through (the harness installs its own for a
+/// run that times them).
+#[cfg(feature = "perf")]
+pub mod stamps {
+    pub use keitora_probe_counters::stamps::{set_sink, stamp, Sink};
+}
+
+/// Which updater a run gets (a perf run's test pins that it never checks for one).
+pub mod updates {
+    pub use crate::updates::{pick, Pick};
 }
 
 /// The rail's store.

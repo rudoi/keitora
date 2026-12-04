@@ -752,6 +752,41 @@ fn lost_pane_falls_back_to_new_generation() {
     assert_ne!(resumed.pane_id, after.pane_id);
 }
 
+/// A perf run seeds sessions, then its process ends with no stop and no server stop (its
+/// kill-on-close Job takes the server with it): every launched lane's live flag is still
+/// on disk, and the next start on a new server resumes each of them.
+#[cfg(windows)]
+#[test]
+fn live_flags_survive_the_end_of_the_seed_process_over_the_fake_host() {
+    let (_tmp, sb) = test_home();
+    let host = Arc::new(FakeHost::default());
+    let b = backend(&sb, &host);
+    block_on(b.session_launch(P, W, false)).unwrap();
+    block_on(b.session_launch(P, "proj", false)).unwrap();
+    // The process ends: no stop_all, no shutdown.
+    drop(b);
+    let mut live = flags(&sb).to_resume();
+    live.sort();
+    assert_eq!(
+        live,
+        vec![
+            ("proj".to_string(), "alpha".to_string()),
+            ("proj".into(), "proj".into())
+        ]
+    );
+    assert_eq!(flags(&sb).get("proj", W), LIVE);
+    // The Job ended the server: the next start is on a new one, with none of the old panes.
+    let fresh = Arc::new(FakeHost::default());
+    let b = backend(&sb, &fresh);
+    let calls = fresh.calls();
+    assert_eq!(calls[0], "start");
+    assert!(!calls.iter().any(|c| c.starts_with("adopt")), "{calls:?}");
+    let creates = calls.iter().filter(|c| c.starts_with("create ")).count();
+    assert_eq!(creates, 2, "{calls:?}");
+    let map = b.session_map().unwrap();
+    assert!(map.get("proj", W).is_some() && map.get("proj", "proj").is_some());
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn the_overlay_reads_launched_lanes_and_leaves_the_rest_as_hooks_wrote_them() {
@@ -2413,6 +2448,58 @@ fn a_resume_comes_back_in_its_conversation_and_a_fresh_one_clears_it() {
         (ResumeOutcomeKind::StartedFresh, false)
     );
     assert_eq!(stored(&b), (None, Some(fake_conversation(1))));
+}
+
+/// The resume stamps bracket every resume that passed the generation check, whichever way
+/// it returns; a skipped one stamps nothing.
+#[cfg(windows)]
+#[test]
+fn resume_one_stamps_start_and_done_on_every_return() {
+    use keitora_probe_counters::stamps::observe;
+    use std::{cell::RefCell, rc::Rc};
+    // Only the resume's own stamps: the launch path it runs stamps others too.
+    let seen_log = Rc::new(RefCell::new(Vec::new()));
+    let seen = || seen_log.borrow().clone();
+    let (_tmp, sb) = test_home();
+    let (b, _host) = on_transcripts(&sb);
+    block_on(b.session_launch(P, W, false)).unwrap();
+    let se = b.sessions_for_test().unwrap();
+    let resume = |k: &SessionKey, g: Generation| {
+        let log = Rc::clone(&seen_log);
+        observe(
+            move |n| {
+                if n.starts_with("resume_one") {
+                    log.borrow_mut().push(n);
+                }
+            },
+            || se.resume_one(b.state(), k, g, ResumeMode::Stored),
+        )
+    };
+    // An older generation: skipped before anything, so nothing is stamped.
+    assert_eq!(resume(&key(W), Generation(se.generation().0 - 1)), None);
+    assert!(seen().is_empty(), "{:?}", seen());
+    // Already running: an early return.
+    assert_eq!(
+        outcome(resume(&key(W), se.generation())),
+        (ResumeOutcomeKind::AlreadyRunning, false)
+    );
+    // A worktree that no longer resolves: the first early return.
+    let gone = SessionKey {
+        project: "gone-proj".into(),
+        worktree: W.into(),
+    };
+    assert!(matches!(
+        outcome(resume(&gone, se.generation())).0,
+        ResumeOutcomeKind::Failed(_)
+    ));
+    // A full resume through the launch path.
+    b.session_map().unwrap().unbind("proj", W);
+    assert_eq!(
+        outcome(resume(&key(W), se.generation())),
+        (ResumeOutcomeKind::Resumed, false)
+    );
+    let pair = ["resume_one_start", "resume_one_done"];
+    assert_eq!(seen(), pair.repeat(3));
 }
 
 /// A resume whose agent fell back to a weaker decision reads as load-related.

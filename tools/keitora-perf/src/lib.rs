@@ -6,7 +6,9 @@
 pub mod baselines;
 pub mod cli;
 pub mod gate;
+pub mod load;
 pub mod path;
 pub mod report;
+pub mod scale_home;
 pub mod stats;
 pub mod suites;

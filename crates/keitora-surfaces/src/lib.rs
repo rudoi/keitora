@@ -67,5 +67,5 @@ pub use types::*;
 pub use updates::{Subscribers, UpdateEvent, UpdateEventReceiver, Updates, UpdatesOff};
 pub use world::{
     World, WorldDrive, WorldProject, WorldSession, WorldTask, WorldWorkflow, WorldWorktree,
-    APP_ACTOR, MAIN_TRANSCRIPT_FILE, MAIN_TRANSCRIPT_FIRST_LINE,
+    APP_ACTOR, MAIN_TRANSCRIPT_FILE, MAIN_TRANSCRIPT_FIRST_LINE, SCALE_WORKTREE_COUNTS,
 };

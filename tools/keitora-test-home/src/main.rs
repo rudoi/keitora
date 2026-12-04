@@ -1,4 +1,4 @@
-//! `keitora-test-home [create|env|check|reset] [options] [DIR]`: build, describe, check or
+//! `keitora-test-home [create|env|check|reset|churn] [options] [DIR]`: build, describe, check or
 //! delete a Test home (default DIR: `<temp dir>/keitora-test-home`).
 //!
 //! - `create` (the default) `[--reset] [--fake <exe>] [--cli <exe>] [--world standard|tasks|bare]`:
@@ -8,6 +8,12 @@
 //!   beside this binary (copied into its `bin`, and named by its registry's `[cli] path`).
 //!   Without either nothing is built, reset or reported. An existing Test home is not rebuilt
 //!   (unless `--reset`): its fake agents and CLI are refreshed and it is re-checked.
+//!   `--world scale` builds the live-shaped scale world (11 projects, 62 worktrees, wide
+//!   trees): its root is `DIR`, else `KEITORA_SCALE_HOME_DIR`, never a default under the
+//!   temp dir, and the volume holding it needs 2 GiB free before anything is created.
+//! - `churn [--per-sec N] [--seconds S] [DIR]`: write hook and task changes into a scale
+//!   Test home's task stores at N (1..=50, default 4) a second for S seconds (default 60,
+//!   0 = until killed), then print `{"writes": n, "renames": m}`.
 //! - `env [--json|--lines]`: the command line and environment a run on it gets, as
 //!   `{"root", "args", "env"}` JSON (the default) or `NAME=value` lines.
 //! - `check` (or `open`): exit 0 when its rails pass, else 1 with the reasons.
@@ -18,15 +24,19 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use keitora_surfaces::World;
 use keitora_test_home::{
-    built_fake_agents, built_keitora_cli, default_root, CliSource, FakeSource, LiveHomes, TestHome,
-    MARKER,
+    built_fake_agents, built_keitora_cli, check_free_space, default_root, free_space_of, CliSource,
+    FakeSource, FreeSpace, LiveHomes, ScaleSummary, TestHome, MARKER, SCALE_HOME_ENV,
+    SCALE_MIN_FREE_BYTES,
 };
 
 const USAGE: &str = "usage: keitora-test-home [create|env|check|reset] [--reset] \
-                     [--fake <exe>] [--cli <exe>] [--world standard|tasks|bare] [--json|--lines] [DIR]";
+                     [--fake <exe>] [--cli <exe>] [--world standard|tasks|bare|scale] \
+                     [--json|--lines] [DIR]\n       \
+                     keitora-test-home churn [--per-sec N] [--seconds S] [DIR]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cmd {
@@ -34,6 +44,7 @@ enum Cmd {
     Env,
     Check,
     Reset,
+    Churn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +52,7 @@ enum WorldKind {
     Standard,
     Tasks,
     Bare,
+    Scale,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,6 +63,8 @@ struct Opts {
     cli: Option<PathBuf>,
     world: WorldKind,
     lines: bool,
+    per_sec: Option<u32>,
+    seconds: Option<u64>,
     dir: Option<PathBuf>,
 }
 
@@ -63,6 +77,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         cli: None,
         world: WorldKind::Tasks,
         lines: false,
+        per_sec: None,
+        seconds: None,
         dir: None,
     };
     let mut rest = args.iter();
@@ -74,6 +90,21 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "env" if was_first => opts.cmd = Cmd::Env,
             "check" | "open" if was_first => opts.cmd = Cmd::Check,
             "reset" if was_first => opts.cmd = Cmd::Reset,
+            "churn" if was_first => opts.cmd = Cmd::Churn,
+            "--per-sec" => {
+                let n = rest.next().ok_or("--per-sec needs a number")?;
+                match n.parse::<u32>() {
+                    Ok(n) if (1..=50).contains(&n) => opts.per_sec = Some(n),
+                    _ => return Err(format!("--per-sec takes 1 to 50, not {n}")),
+                }
+            }
+            "--seconds" => {
+                let n = rest.next().ok_or("--seconds needs a number")?;
+                let n = n
+                    .parse::<u64>()
+                    .map_err(|_| format!("--seconds takes a whole number, not {n}"))?;
+                opts.seconds = Some(n);
+            }
             "--reset" => opts.reset = true,
             "--json" => opts.lines = false,
             "--lines" => opts.lines = true,
@@ -90,9 +121,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("standard") => WorldKind::Standard,
                     Some("tasks") => WorldKind::Tasks,
                     Some("bare") => WorldKind::Bare,
+                    Some("scale") => WorldKind::Scale,
                     other => {
                         return Err(format!(
-                            "--world takes standard, tasks or bare, not {other:?}"
+                            "--world takes standard, tasks, bare or scale, not {other:?}"
                         ))
                     }
                 }
@@ -106,6 +138,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         opts.reset || opts.fake.is_some() || opts.cli.is_some() || opts.world != WorldKind::Tasks;
     if create_only && opts.cmd != Cmd::Create {
         return Err("--reset, --fake, --cli and --world go with create".into());
+    }
+    if (opts.per_sec.is_some() || opts.seconds.is_some()) && opts.cmd != Cmd::Churn {
+        return Err("--per-sec and --seconds go with churn".into());
     }
     Ok(opts)
 }
@@ -123,7 +158,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let dir = opts.dir.clone().unwrap_or_else(default_root);
+    // The scale home's root, when no DIR names it: the one variable this tool reads.
+    #[allow(clippy::disallowed_methods)]
+    let scale_env = std::env::var_os(SCALE_HOME_ENV);
+    let dir = match root_dir(&opts, scale_env) {
+        Ok(dir) => dir,
+        Err(e) => return fail(&e),
+    };
     let root = std::path::absolute(&dir).unwrap_or(dir);
     // The rails first: nothing happens to a folder that overlaps a real home.
     if let Err(e) = LiveHomes::from_env().check(&root) {
@@ -132,7 +173,8 @@ fn main() -> ExitCode {
     // It resolves the real homes only to keep clear of them, also when a test run built it.
     keitora_tasks::allow_live_paths();
     let done = match opts.cmd {
-        Cmd::Create => create(&root, &opts),
+        Cmd::Create => create(&root, &opts, &free_space_of),
+        Cmd::Churn => churn(&root, &opts),
         Cmd::Env => TestHome::open(&root).and_then(|th| env(&th, opts.lines)),
         Cmd::Check => TestHome::open(&root).map(|th| {
             println!("Test home ok    {}", th.root().display());
@@ -147,13 +189,38 @@ fn main() -> ExitCode {
     }
 }
 
+/// The folder the command works on: `DIR`, else for the scale world (and churn, which runs
+/// on one) `KEITORA_SCALE_HOME_DIR`, else the default Test home. Creating the scale world
+/// with neither is refused: it never defaults under the temp dir.
+fn root_dir(opts: &Opts, env: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    let env = env.filter(|v| !v.is_empty()).map(PathBuf::from);
+    match (&opts.dir, opts.cmd, opts.world) {
+        (Some(dir), ..) => Ok(dir.clone()),
+        (None, Cmd::Create, WorldKind::Scale) => {
+            env.ok_or_else(|| format!("give a DIR or set {SCALE_HOME_ENV}"))
+        }
+        (None, Cmd::Churn, _) => Ok(env.unwrap_or_else(default_root)),
+        (None, ..) => Ok(default_root()),
+    }
+}
+
 fn fail(e: &str) -> ExitCode {
     eprintln!("keitora-test-home: {e}");
     ExitCode::FAILURE
 }
 
 /// Build (or refresh) the Test home at `root` and report it.
-fn create(root: &Path, opts: &Opts) -> Result<(), String> {
+fn create(
+    root: &Path,
+    opts: &Opts,
+    free: &dyn Fn(&Path) -> Result<FreeSpace, String>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let scale = opts.world == WorldKind::Scale;
+    // The scale world is big: its volume is checked before anything is created or reset.
+    if scale && (opts.reset || !root.join(MARKER).is_file()) {
+        check_free_space(root, SCALE_MIN_FREE_BYTES, free)?;
+    }
     // First: a Test home without its fake agents launches no agent, and one without the
     // keitora CLI has every launch refused (its hooks have nothing to run), so none is
     // built, reset or reported ready without them.
@@ -174,6 +241,7 @@ fn create(root: &Path, opts: &Opts) -> Result<(), String> {
             WorldKind::Bare => TestHome::bare(root)?,
             WorldKind::Standard => TestHome::create(root, &World::standard())?,
             WorldKind::Tasks => TestHome::create(root, &World::standard().with_tasks())?,
+            WorldKind::Scale => TestHome::create(root, &World::scale())?,
         }
     };
     // Refreshed from the build every time (the copy is repeatable).
@@ -195,6 +263,26 @@ fn create(root: &Path, opts: &Opts) -> Result<(), String> {
     } else {
         println!("run the app     scripts/test-home.sh --dir {root} --launch app");
     }
+    if scale {
+        let got = th.scale_summary()?;
+        println!("scale home      {got}");
+        println!("elapsed         {:.1}s", started.elapsed().as_secs_f64());
+        let want = ScaleSummary::expected();
+        if got != want {
+            return Err(format!("the scale home holds {got}, expected {want}"));
+        }
+    }
+    Ok(())
+}
+
+/// Churn the Test home at `root` as `opts` say, then print the totals as one JSON line.
+fn churn(root: &Path, opts: &Opts) -> Result<(), String> {
+    let th = TestHome::open(root)?;
+    let totals = th.churn(opts.per_sec.unwrap_or(4), opts.seconds.unwrap_or(60))?;
+    println!(
+        "{}",
+        serde_json::json!({"writes": totals.writes, "renames": totals.renames})
+    );
     Ok(())
 }
 
@@ -284,6 +372,80 @@ mod tests {
         assert!(err.contains("is not a file"), "{err}");
         std::fs::write(&missing, b"cli binary").unwrap();
         assert_eq!(cli_exe(Some(missing.clone())).unwrap(), missing);
+    }
+
+    #[test]
+    fn world_scale_parses() {
+        let o = parse(&strings(&["--world", "scale", "D:/scratch/scale-home"])).unwrap();
+        assert_eq!(o.world, WorldKind::Scale);
+        assert_eq!(o.dir, Some(PathBuf::from("D:/scratch/scale-home")));
+        assert_eq!(
+            root_dir(&o, None).unwrap(),
+            PathBuf::from("D:/scratch/scale-home")
+        );
+    }
+
+    #[test]
+    fn scale_without_dir_or_env_refuses() {
+        let o = parse(&strings(&["--world", "scale"])).unwrap();
+        let err = root_dir(&o, None).unwrap_err();
+        assert!(err.contains("KEITORA_SCALE_HOME_DIR"), "{err}");
+        assert!(root_dir(&o, Some("".into())).is_err());
+        assert_eq!(
+            root_dir(&o, Some("D:/scratch/scale-home".into())).unwrap(),
+            PathBuf::from("D:/scratch/scale-home")
+        );
+        // The other worlds keep their default root.
+        let o = parse(&[]).unwrap();
+        assert_eq!(root_dir(&o, None).unwrap(), default_root());
+    }
+
+    #[test]
+    fn scale_free_space_check_refuses_with_a_fake_free_space_function() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("scale");
+        let o = parse(&strings(&["--world", "scale"])).unwrap();
+        let low = |_: &Path| -> Result<FreeSpace, String> { Ok(("V:/".into(), 1024)) };
+        let err = create(&root, &o, &low).unwrap_err();
+        assert!(err.contains("V:/") && err.contains("1024"), "{err}");
+        assert!(err.contains(&SCALE_MIN_FREE_BYTES.to_string()), "{err}");
+        assert!(!root.exists(), "nothing is created");
+    }
+
+    #[test]
+    fn churn_flags_are_only_valid_with_churn() {
+        let o = parse(&strings(&[
+            "churn",
+            "--per-sec",
+            "10",
+            "--seconds",
+            "0",
+            "th",
+        ]))
+        .unwrap();
+        assert_eq!(
+            (o.cmd, o.per_sec, o.seconds),
+            (Cmd::Churn, Some(10), Some(0))
+        );
+        for bad in [
+            &["--per-sec", "4"][..],
+            &["create", "--seconds", "5"],
+            &["env", "--per-sec", "4"],
+            &["churn", "--per-sec", "0"],
+            &["churn", "--per-sec", "51"],
+            &["churn", "--seconds", "x"],
+            &["churn", "--reset"],
+        ] {
+            assert!(parse(&strings(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn churn_refuses_a_non_test_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let o = parse(&strings(&["churn", "--seconds", "1"])).unwrap();
+        assert!(churn(tmp.path(), &o).is_err());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]

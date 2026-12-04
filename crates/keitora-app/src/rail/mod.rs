@@ -449,6 +449,7 @@ impl RailView {
             // Observers (`when_loaded`) see this notification.
             let _ = this.update(cx, |v, cx| {
                 v.loaded = true;
+                keitora_probe_counters::stamps::stamp("first_rail_apply");
                 cx.notify();
             });
             while let Some(ev) = events.next().await {
@@ -741,7 +742,8 @@ impl RailView {
         self.last_menu.as_ref()
     }
 
-    #[cfg(test)]
+    /// The rail list's scroll (the offset a wheel sets).
+    #[cfg(any(test, feature = "perf"))]
     pub fn scroll_handle(&self) -> &ScrollHandle {
         &self.scroll
     }

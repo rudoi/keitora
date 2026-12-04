@@ -503,6 +503,7 @@ impl Fs for RealFs {
         std::fs::remove_file(p)
     }
     fn list(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
         std::fs::read_dir(p)?.map(|e| e.map(|e| e.path())).collect()
     }
     fn write(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {

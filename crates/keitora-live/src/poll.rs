@@ -306,6 +306,8 @@ pub(crate) struct Poller {
     panics: AtomicUsize,
     /// Set by [`Poller::quiet`]: no tick reads anything from then on.
     quiet: AtomicBool,
+    /// Set once the first tick has been stamped (perf builds only).
+    ticked: AtomicBool,
     /// The status file each tick publishes presence to (held by the backend).
     status: Mutex<Option<Weak<crate::status::StatusLink>>>,
     /// The health monitor each tick gives a turn; `None` without one.
@@ -323,6 +325,7 @@ impl Poller {
             revisions: Mutex::new(Revisions::default()),
             panics: AtomicUsize::new(0),
             quiet: AtomicBool::new(false),
+            ticked: AtomicBool::new(false),
             status: Mutex::new(None),
             health: Mutex::new(None),
             health_list: Mutex::new(None),
@@ -346,6 +349,9 @@ impl Poller {
         let ticked = catch_unwind(AssertUnwindSafe(|| lock(&self.revisions).tick(state)));
         match ticked {
             Ok(moved) => {
+                if keitora_probe_counters::ENABLED && !self.ticked.swap(true, Ordering::Relaxed) {
+                    keitora_probe_counters::stamps::stamp("first_poll_tick");
+                }
                 // Every project's drives when the projects moved, else those that moved:
                 // each told once.
                 let mut drives = moved.drives;

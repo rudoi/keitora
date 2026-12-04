@@ -13,6 +13,7 @@ use keitora_app::boot::{app_settings, run_app, start_failure, stop_managed_serve
 mod cli;
 
 fn main() {
+    keitora_probe_counters::init_tracing();
     std::process::exit(run());
 }
 

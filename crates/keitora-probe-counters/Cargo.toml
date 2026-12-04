@@ -1,0 +1,23 @@
+[package]
+name = "keitora-probe-counters"
+version = "0.6.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Process-wide counters, histograms, a named-moment stamp sink and Tracy zone macros for the perf runs. A std-only leaf crate: every function compiles to nothing unless the `enabled` feature is on."
+
+[features]
+# The atomics are real; without it every function is an empty stub.
+enabled = []
+# Tests' per-thread stamp observer (`stamps::observe`, `stamps::with_recorder`); enable it
+# from dev-dependencies only.
+record = []
+# `zone!` opens a Tracy zone and `init_tracing` installs the Tracy subscriber. Zones are only
+# live when the build also sets the `ZTRACING` environment variable (see the tracing crate).
+tracy = ["dep:ztracing"]
+
+[dependencies]
+ztracing = { package = "gpui-pre-ztracing", version = "=0.3.14", optional = true, features = ["tracy"] }
+
+[lints]
+workspace = true

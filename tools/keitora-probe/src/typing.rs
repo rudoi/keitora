@@ -526,6 +526,16 @@ pub struct Stats {
     pub median: f64,
     /// `max - min`.
     pub spread: f64,
+    /// Hitches: samples strictly greater than 16.7 ms (a missed 60 Hz frame). The
+    /// thresholds assume the samples are milliseconds. Absent from older reports (zero).
+    #[serde(default)]
+    pub over_16_7: u32,
+    /// Samples strictly greater than 33 ms (two missed 60 Hz frames).
+    #[serde(default)]
+    pub over_33: u32,
+    /// Samples strictly greater than 100 ms (a visible stall).
+    #[serde(default)]
+    pub over_100: u32,
 }
 
 impl Stats {
@@ -537,6 +547,7 @@ impl Stats {
             _ => (0.0, 0.0),
         };
         let p50 = round3(percentile(&s, 50.0));
+        let over = |limit: f64| s.iter().filter(|&&v| v > limit).count() as u32;
         Self {
             n: s.len(),
             min: round3(min),
@@ -546,6 +557,9 @@ impl Stats {
             max: round3(max),
             median: p50,
             spread: round3(max - min),
+            over_16_7: over(16.7),
+            over_33: over(33.0),
+            over_100: over(100.0),
         }
     }
 }
@@ -896,6 +910,34 @@ mod tests {
         assert_eq!(Stats::of(&[]), Stats::default());
         let r = Stats::of(&[4.569_400_000_000_001, 9.311_399_999]);
         assert_eq!((r.min, r.max, r.spread), (4.569, 9.311, 4.742));
+    }
+
+    #[test]
+    fn stats_of_counts_hitches_strictly_above_thresholds() {
+        let s = Stats::of(&[1.0, 16.7, 16.71, 33.0, 33.5, 100.0, 100.01, 250.0]);
+        // Equal to a threshold is not over it.
+        assert_eq!((s.over_16_7, s.over_33, s.over_100), (6, 4, 2));
+        let calm = Stats::of(&[0.5, 2.0, 16.7]);
+        assert_eq!((calm.over_16_7, calm.over_33, calm.over_100), (0, 0, 0));
+        assert_eq!(Stats::of(&[]).over_16_7, 0);
+        // Every hop in a report now carries them.
+        let v = serde_json::to_value(Stats::of(&[40.0])).unwrap();
+        assert_eq!(
+            (&v["over_16_7"], &v["over_33"], &v["over_100"]),
+            (
+                &serde_json::json!(1),
+                &serde_json::json!(1),
+                &serde_json::json!(0)
+            )
+        );
+    }
+
+    #[test]
+    fn stats_old_json_without_hitch_fields_deserializes() {
+        let old = r#"{"n":2,"min":1.0,"p50":1.0,"p95":2.0,"p99":2.0,"max":2.0,"median":1.0,"spread":1.0}"#;
+        let s: Stats = serde_json::from_str(old).unwrap();
+        assert_eq!((s.n, s.max), (2, 2.0));
+        assert_eq!((s.over_16_7, s.over_33, s.over_100), (0, 0, 0));
     }
 
     #[test]

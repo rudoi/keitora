@@ -1,9 +1,11 @@
-# Read-only before/after check for a GPUI live run on an isolated herdr server
+# Read-only before/after check for a GPUI live run on an isolated herdr server.
+# Windows only: reads Win32_Process through CIM.
 # (the Test home a live run uses comes from scripts/test-home.ps1).
 #
 #   pwsh scripts/live-snapshot.ps1 -Out $env:TEMP\kgp-check\before.json [-HerdrFolders]
 #   pwsh scripts/live-snapshot.ps1 -Out $env:TEMP\kgp-check\after.json  [-HerdrFolders]
 #   pwsh scripts/live-snapshot.ps1 -Compare $env:TEMP\kgp-check\before.json $env:TEMP\kgp-check\after.json
+#   pwsh scripts/live-snapshot.ps1 -SelfTest    # the fixture rule on fixed strings only
 #
 # A snapshot records:
 #   - every herdr.exe / keitora-herdr.exe process: PID, start time, full path, server or not;
@@ -22,10 +24,11 @@
 #     (the live Keitora and herdr keep writing their databases, logs and session
 #     snapshots: those changes are listed, not failed);
 #   - the registry vanished, shrank below half its size, or changed and now holds a
-#     Test-home fixture (proj, other-proj, shared-tools, or a temp path); any other
-#     change (the live Keitora writes it too) is listed only;
+#     Test-home fixture (proj, other-proj, shared-tools, a scale world's proj-NN, or a
+#     temp path); any other change (the live Keitora writes it too) is listed only;
 #   - herdr's folders differ.
-# Exit 2 on bad usage or an unreadable snapshot.
+# Exit 2 on bad usage or an unreadable snapshot. -SelfTest reads nothing: it runs the
+# fixture rule on fixed strings and exits 0 when every case holds, 1 otherwise.
 #
 # It never writes outside -Out, never opens the registry for writing, and never
 # selects or stops a process. Its output holds real paths: keep it under %TEMP%.
@@ -35,7 +38,8 @@ param(
     [Parameter(ParameterSetName = 'Out', Mandatory)] [string] $Out,
     [Parameter(ParameterSetName = 'Out')] [switch] $HerdrFolders,
     [Parameter(ParameterSetName = 'Compare', Mandatory, Position = 0)] [string] $Compare,
-    [Parameter(ParameterSetName = 'Compare', Mandatory, Position = 1)] [string] $After
+    [Parameter(ParameterSetName = 'Compare', Mandatory, Position = 1)] [string] $After,
+    [Parameter(ParameterSetName = 'SelfTest', Mandatory)] [switch] $SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -132,10 +136,11 @@ function New-Snapshot {
     }
 }
 
-# Whether a registry text holds a Test-home fixture: a placeholder project name as a
-# whole path or quoted component, or a path under the temp folder.
+# Whether a registry text holds a Test-home fixture: a placeholder project name (the
+# standard world's, or a scale world's proj-NN) as a whole path or quoted component, or a
+# path under the temp folder.
 function Test-Fixture([string] $text) {
-    if ($text -match '(?im)["''/\\](proj|other-proj|shared-tools)["''/\\]') { return $true }
+    if ($text -match '(?im)["''/\\](proj|other-proj|shared-tools|proj-\d{2})["''/\\]') { return $true }
     $tmp = [IO.Path]::GetTempPath().TrimEnd('\')
     foreach ($spelling in @($tmp, $tmp.Replace('\', '/'), $tmp.Replace('\', '\\'))) {
         if ($text.IndexOf($spelling, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
@@ -209,6 +214,24 @@ function Compare-Snapshot($a, $b) {
     foreach ($f in $fail) { Write-Output "FAIL: $f" }
     if ($fail.Count -eq 0) { Write-Output 'ok: live servers, the Keitora home and herdr folders unchanged' }
     $script:failed = $fail.Count -gt 0
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'SelfTest') {
+    $cases = @(
+        @('D:\scratch\scale\repos\proj-01\x', $true),
+        @('path = "D:/scratch/scale/repos/proj-11"', $true),
+        @('D:\scratch\std\repos\proj\x', $true),
+        @('D:\scratch\scale\repos\proj-1\x', $false),
+        @('D:\scratch\scale\repos\proj-001\x', $false),
+        @('D:\src\harbor-tools\x', $false)
+    )
+    $bad = 0
+    foreach ($c in $cases) {
+        $got = [bool](Test-Fixture $c[0])
+        $mark = if ($got -eq $c[1]) { 'ok' } else { $bad++; 'FAIL' }
+        Write-Output "${mark}: Test-Fixture '$($c[0])' is $got (want $($c[1]))"
+    }
+    exit $(if ($bad -eq 0) { 0 } else { 1 })
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'Out') {

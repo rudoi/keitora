@@ -33,6 +33,7 @@ pub fn claude_session_file_exists(projects: &Path, encoded: &str, id: &str) -> b
 /// Whether Claude has any transcript (`*.jsonl`) under `<projects>/<encoded>/`, i.e.
 /// whether `claude --continue` has something to continue.
 pub fn claude_project_has_sessions(projects: &Path, encoded: &str) -> bool {
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
     let Ok(entries) = std::fs::read_dir(projects.join(encoded)) else {
         return false;
     };
@@ -118,6 +119,7 @@ pub fn find_live_claude_jsonl(projects: &Path, worktree_cwd: &Path) -> Result<Pa
     let dir_name = encoded_cwd_dir_name(worktree_cwd)?;
     let dir = projects.join(&dir_name);
 
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
     if let Err(e) = std::fs::read_dir(&dir) {
         return Err(format!(
             "no Claude sessions found for this worktree at {}: {e}",
@@ -155,6 +157,7 @@ pub fn claude_jsonl_contained(projects: &Path, path: &Path) -> Result<(), String
 /// session makes it stale. Pure over the filesystem.
 pub fn pick_jsonl(dir: &Path) -> Option<PathBuf> {
     let mut newest: Option<(SystemTime, PathBuf)> = None;
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
         if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {

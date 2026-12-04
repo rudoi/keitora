@@ -403,6 +403,7 @@ fn is_rollout(name: &str) -> bool {
 /// The rollout named for `id` directly inside `dir`.
 fn rollout_in(dir: &Path, id: &str) -> Option<PathBuf> {
     let suffix = format!("-{id}.jsonl");
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
     std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
         let name = e.file_name();
         let name = name.to_str()?;
@@ -413,6 +414,7 @@ fn rollout_in(dir: &Path, id: &str) -> Option<PathBuf> {
 /// Numeric child dirs of `dir`, newest (largest) first.
 fn numeric_dirs_desc(dir: &Path) -> Vec<PathBuf> {
     count_walk_read_dir();
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -545,6 +547,7 @@ pub fn locate_codex(
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     let mut keys: Option<Vec<String>> = None;
     walk_codex_days(&sessions, &days, |dir| {
+        keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
         let entries = std::fs::read_dir(dir).ok()?;
         for e in entries.flatten() {
             let path = e.path();

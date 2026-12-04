@@ -8,6 +8,7 @@ members = [
     "crates/keitora-core",
     "crates/keitora-terminal",
     "crates/keitora-stream",
+    "crates/keitora-probe-counters",
     "crates/keitora-surfaces",
     "crates/keitora-demo",
     "crates/keitora-live",
@@ -19,6 +20,7 @@ members = [
     "tools/keitora-test-home",
     "tools/keitora-harness",
     "tools/keitora-probe",
+    "tools/keitora-loadgen",
 ]
 # Vendored upstream crates (built through `[patch.crates-io]`, never linted or tested here).
 exclude = [

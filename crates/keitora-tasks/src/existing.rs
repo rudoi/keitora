@@ -127,6 +127,7 @@ pub(crate) fn open_existing_conn(db_path: &Path) -> Result<Connection, ExistingD
         return Err(ExistingDbError::Missing(path));
     }
     // No SQLITE_OPEN_CREATE: a file removed since the check fails the open, never reappears.
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::SqliteOpen);
     let conn = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

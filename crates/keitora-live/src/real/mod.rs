@@ -46,6 +46,7 @@ use keitora_core::status::turns::TranscriptSource;
 use keitora_core::transfer::registry::TransferRegistry;
 use keitora_core::transfer::{CodexLauncher, PaneControl};
 use keitora_core::EmitSink;
+use keitora_probe_counters::{Counter, Gauge, Global, Hist, Probe};
 use keitora_surfaces::{
     BackendError, BackendFuture, Event, Keitora, ProjectOverview, Updates, WorktreeInfo,
     WorktreeSession as ModelSession,
@@ -1417,8 +1418,7 @@ impl State {
     }
 
     pub(crate) fn send(&self, event: Event) {
-        let mut subs = lock(&self.subscribers);
-        subs.retain(|tx| tx.unbounded_send(event.clone()).is_ok());
+        broadcast(&mut lock(&self.subscribers), &event, Global);
     }
 
     /// The project registered as `key`, or `NotFound`.
@@ -1465,6 +1465,16 @@ impl EmitSink for State {
     }
 }
 
+/// Send `event` to every subscriber, dropping the ones that are gone, and count the event,
+/// its deliveries and the subscriber count into `probe`.
+fn broadcast(subs: &mut Vec<UnboundedSender<Event>>, event: &Event, probe: impl Probe) {
+    probe.inc(Counter::EventsSent);
+    subs.retain(|tx| tx.unbounded_send(event.clone()).is_ok());
+    let delivered = subs.len() as u64;
+    probe.inc_by(Counter::EventDeliveries, delivered);
+    probe.set_max(Gauge::SubscribersPeak, delivered);
+}
+
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
 /// One thread that runs blocking work in submission order. It ends once the backend is
@@ -1499,13 +1509,29 @@ impl Worker {
     }
 
     /// Run `f` on the worker. A panicking job answers `Failed`; a stopped worker
-    /// answers `Unavailable`.
+    /// answers `Unavailable`. The time the job waited in the queue is recorded as the
+    /// worker queue wait (jobs queued through [`Self::sender`] directly are not measured).
     pub(crate) fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> Result<T, BackendError> + Send + 'static,
     ) -> BackendFuture<T> {
+        self.run_probed(f, Global)
+    }
+
+    /// [`Self::run`], recording the queue wait into `probe` (no clock is read when the probe
+    /// records nothing).
+    fn run_probed<T: Send + 'static, P: Probe + Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T, BackendError> + Send + 'static,
+        probe: P,
+    ) -> BackendFuture<T> {
+        let queued = P::ACTIVE.then(std::time::Instant::now);
         let (tx, rx) = oneshot::channel();
         let job: Job = Box::new(move || {
+            if let Some(queued) = queued {
+                let waited = u64::try_from(queued.elapsed().as_micros()).unwrap_or(u64::MAX);
+                probe.record_us(Hist::WorkerQueueWait, waited);
+            }
             let r = catch_unwind(AssertUnwindSafe(f))
                 .unwrap_or_else(|_| Err(failed("the backend worker hit a bug".into())));
             let _ = tx.send(r);

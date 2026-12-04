@@ -78,10 +78,11 @@ pub fn rail_metrics() -> &'static RailMetrics {
 }
 
 /// The rail's argument-free reads, each named after the `Update` it produces, with the
-/// backend call that answers it. One table gives the `Read` enum, the startup reads and
-/// `load`, so they can't drift apart.
+/// backend call that answers it and the startup phase its first answer stamps. One table
+/// gives the `Read` enum, the startup reads, `load` and the phase names, so they can't drift
+/// apart.
 macro_rules! reads {
-    ($($name:ident => $surface:ident . $call:ident),* $(,)?) => {
+    ($($name:ident => $surface:ident . $call:ident as $phase:literal),* $(,)?) => {
         /// One backend read the rail makes.
         #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum Read {
@@ -94,6 +95,16 @@ macro_rules! reads {
         /// bindings follow once the active project is known.
         pub fn initial_reads() -> Vec<Read> {
             vec![$(Read::$name),*]
+        }
+
+        impl Read {
+            /// The startup phase stamped when this read's answer arrives.
+            pub fn phase(&self) -> &'static str {
+                match self {
+                    $(Read::$name => $phase,)*
+                    Read::Drives(_) => "read_drives",
+                }
+            }
         }
 
         /// Run one read against the Surfaces.
@@ -110,20 +121,20 @@ macro_rules! reads {
 }
 
 reads! {
-    Projects => projects.list_projects,
-    Current => projects.current_project,
-    Overview => projects.projects_overview,
-    Worktrees => projects.worktrees,
-    Sessions => sessions.sessions_list,
-    Activity => sessions.worktree_activity,
-    Daemon => sessions.daemon_status,
-    Stats => sessions.daemon_stats,
-    Recovery => sessions.daemon_recovery,
-    Hints => sessions.daemon_list_sessions,
-    Health => settings.health_list,
-    Deps => settings.deps_status,
-    Providers => settings.available_providers,
-    ActiveTasks => tasks.active_tasks,
+    Projects => projects.list_projects as "read_projects",
+    Current => projects.current_project as "read_current",
+    Overview => projects.projects_overview as "read_overview",
+    Worktrees => projects.worktrees as "read_worktrees",
+    Sessions => sessions.sessions_list as "read_sessions",
+    Activity => sessions.worktree_activity as "read_activity",
+    Daemon => sessions.daemon_status as "read_daemon",
+    Stats => sessions.daemon_stats as "read_stats",
+    Recovery => sessions.daemon_recovery as "read_recovery",
+    Hints => sessions.daemon_list_sessions as "read_hints",
+    Health => settings.health_list as "read_health",
+    Deps => settings.deps_status as "read_deps",
+    Providers => settings.available_providers as "read_providers",
+    ActiveTasks => tasks.active_tasks as "read_active_tasks",
 }
 
 /// A read's result, or an event's payload, as a store update.
@@ -321,7 +332,12 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
 pub async fn load_all(keitora: &Keitora, reads: Vec<Read>) -> Vec<Update> {
     let results = join_all(reads.into_iter().map(|read| async move {
         let what = format!("{read:?}");
-        load(keitora, read).await.map_err(|e| (what, e))
+        let phase = read.phase();
+        let loaded = load(keitora, read).await;
+        if loaded.is_ok() {
+            keitora_probe_counters::stamps::stamp(phase);
+        }
+        loaded.map_err(|e| (what, e))
     }))
     .await;
     results
@@ -2338,6 +2354,26 @@ mod tests {
             let old = before.iter().find(|b| b.group.key == p.group.key).unwrap();
             assert_eq!(ch.changed.contains(&p.group.key), old.ago != p.ago);
         }
+    }
+
+    #[test]
+    fn read_phase_names_are_distinct_and_cover_initial_reads() {
+        let mut reads = initial_reads();
+        reads.push(Read::Drives("proj".into()));
+        let names: Vec<&str> = reads.iter().map(Read::phase).collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        for n in &names {
+            assert!(
+                n.starts_with("read_")
+                    && n[5..].bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{n}"
+            );
+        }
+        assert_eq!(Read::Projects.phase(), "read_projects");
+        assert_eq!(Read::Drives("x".into()).phase(), "read_drives");
     }
 
     #[test]

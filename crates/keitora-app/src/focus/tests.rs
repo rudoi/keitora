@@ -34,7 +34,7 @@ use super::isolated::{self, fakes::FakeBoot, fakes::FakeServer};
 use super::metrics::{Metrics, MetricsSource};
 use super::overlay::{OverlayButton, REATTACHED_PILL, SPINNER_DELAY};
 use super::pane::{PaneObserver, TerminalPane};
-use super::probe::{open_load_panes, typing_start, TypingProbe, Wake};
+use super::probe::{eligible_lanes, open_load_panes, typing_start, TypingProbe, Wake};
 use super::{FocusOptions, FocusShell, Terminals, HUD_TIME, MAX_PANES};
 use crate::ids;
 use crate::rail::{RailOptions, RailView};
@@ -2283,6 +2283,43 @@ fn load_panes_open_on_waits_woken_by_the_panes_themselves(cx: &mut TestAppContex
         "back on the typed lane"
     );
     assert_eq!(cx.read(|cx| r.shell.read(cx).lanes()).len(), 3);
+}
+
+#[gpui::test]
+fn eligible_lanes_filters_terminated_and_typed(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    let shell = r.shell.clone();
+    let lanes = r.drive(
+        cx,
+        |mut cx| async move { eligible_lanes(&shell, &mut cx) },
+        |_, _| {},
+    );
+    let keys: Vec<String> = lanes.iter().map(|(p, w)| format!("{p}/{w}")).collect();
+    // The shown lane is left out; the rest come in rail order.
+    assert!(!keys.contains(&MAIN.to_string()), "{keys:?}");
+    assert_eq!(keys[..2], [ALPHA.to_string(), "my-game/bravo".to_string()]);
+    // No terminated or missing lane is offered.
+    let rail = r.rail.clone();
+    let (terminated, offered_terminated) = cx.read(|cx| {
+        let props = rail.read(cx).store().props().to_vec();
+        let terminated: Vec<String> = props
+            .iter()
+            .flat_map(|p| {
+                p.group
+                    .lanes
+                    .iter()
+                    .filter(|l| l.terminated)
+                    .map(|l| format!("{}/{}", p.group.key, l.name))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let offered = terminated.iter().any(|t| keys.contains(t));
+        (terminated, offered)
+    });
+    assert!(!offered_terminated, "{terminated:?} in {keys:?}");
+    // The pure filter, with nothing shown, offers the shown lane too.
+    let all = cx.read(|cx| super::probe::eligible_in(rail.read(cx).store().props(), None));
+    assert_eq!(all.len(), lanes.len() + 1);
 }
 
 #[gpui::test]

@@ -35,9 +35,10 @@ use keitora_demo::Demo;
 use keitora_surfaces::tasks::{TaskStatus, TaskWithDeps};
 use serde_json::{json, Value};
 
-use crate::live_perf::{memory_json, ms_f64, stats_json};
+use crate::live_perf::{memory_json, stats_json};
 use crate::perf::{frame_stats, sweep, FRAMES};
 use crate::scripted::input_move;
+use crate::stats::ms_f64;
 use keitora_app::boot::{Scenario, ScenarioCtx, TickPolicy};
 use keitora_app::harness::board::drop::{DropGeometry, Rect};
 use keitora_app::harness::board::BoardView;
@@ -278,11 +279,7 @@ fn first_frame(
     set(
         &report,
         "startup",
-        json!({
-            "loaded_ms": loaded.map(ms_f64),
-            "first_frame_ms": first.map(ms_f64),
-            "phases": startup_phases::json(),
-        }),
+        crate::live_perf::startup_json(loaded, first),
     );
     set(
         &report,
@@ -340,11 +337,12 @@ fn finish(run: &BoardPerfRun, report: &Report, cx: &mut App) {
     body.insert("scenario".into(), json!(run.scenario));
     body.insert("reduced_motion".into(), json!(run.reduced_motion));
     let report = Value::Object(body);
-    let text = serde_json::to_string_pretty(&report).unwrap_or_default();
-    println!("keitora-harness: board perf\n{text}");
-    if let Some(path) = &run.out {
-        crate::perf::emit_report(path, &report);
-    }
+    crate::perf::print_and_emit(
+        "board perf",
+        &report,
+        run.out.as_deref(),
+        crate::perf::Since::ProcessStart,
+    );
     cx.quit();
 }
 

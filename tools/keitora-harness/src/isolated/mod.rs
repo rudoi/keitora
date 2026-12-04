@@ -61,7 +61,7 @@ use keitora_live::server::herdr::{
 pub use keitora_live::server::isolation::*;
 use keitora_live::server::owned::OwnedPanes;
 
-pub use keitora_probe::PERF_DIR;
+pub use keitora_probe::{FORK_BUILD_DIR, PERF_DIR};
 
 /// The isolated `config.toml`: no background version or manifest checks.
 /// Key names from herdr's `UpdateConfig` (`[update] version_check`,

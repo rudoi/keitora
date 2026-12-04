@@ -77,6 +77,7 @@ use gpui_kit::{
     ScrollDelta, ScrollEvent, ShapedLine, SharedString, Task, TestSupportExt, Transformation,
     UTF16Selection, Window,
 };
+use keitora_probe_counters::{Counter, Global, Hist, Probe};
 use keitora_stream::{ByteStream, EndReason, Out, Pump, SendError};
 use keitora_terminal::clip_image::{paste_plan, save_clip_image, ClipboardContent, PastePlan};
 use keitora_terminal::clipboard_keys::{
@@ -130,6 +131,22 @@ mod pointer;
 pub mod search;
 
 pub use pointer::MenuItem;
+
+/// Count one wake of a pane's service step.
+#[inline(always)]
+fn count_wake(probe: impl Probe) {
+    probe.inc(Counter::PaneWake);
+}
+
+/// Record one stream pump that took `took`, as the shown pane's or a hidden one's.
+fn record_pump(probe: impl Probe, shown: bool, took: std::time::Duration) {
+    let hist = if shown {
+        Hist::PumpVisible
+    } else {
+        Hist::PumpHidden
+    };
+    probe.record_us(hist, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+}
 
 /// The pane's key context.
 pub const CONTEXT: &str = "Terminal";
@@ -1221,8 +1238,11 @@ impl TerminalPane {
     /// One wake: the source's events first (an eviction ends the session before
     /// its stream's end is read), then one pump into the model.
     fn service(&mut self, cx: &mut Context<Self>) {
+        keitora_probe_counters::zone!("keitora.service");
+        count_wake(Global);
         self.drain_source_events(cx);
         let read_at = Instant::now();
+        let shown = self.visible;
         let Some(live) = self.session.live_mut() else {
             return;
         };
@@ -1230,7 +1250,12 @@ impl TerminalPane {
         for o in &self.observers {
             o.pump_woke(read_at);
         }
-        match live.stream.pump(&mut self.model) {
+        let pump_at = keitora_probe_counters::ENABLED.then(Instant::now);
+        let pumped = live.stream.pump(&mut self.model);
+        if let Some(at) = pump_at {
+            record_pump(Global, shown, at.elapsed());
+        }
+        match pumped {
             Pump::Idle => {}
             // With work left over the stream re-armed its wake: the rest comes
             // on the next one, never in a loop here.
@@ -1510,6 +1535,7 @@ impl TerminalPane {
     /// Send finished input down the stream (dropped unless running); whether the
     /// stream took it. Observers hear right after it went.
     fn send_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) -> bool {
+        keitora_probe_counters::zone!("keitora.send_input");
         if !self.input_allowed() || bytes.is_empty() {
             return false;
         }
@@ -1570,6 +1596,7 @@ impl TerminalPane {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        keitora_probe_counters::zone!("keitora.key_down");
         let ks = &ev.keystroke;
         if ks.modifiers.platform || !self.terminal_has_keys(window) {
             return;
@@ -2416,6 +2443,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn pane_wake_and_pump_split_by_shown() {
+        let reg = keitora_probe_counters::Registry::new();
+        count_wake(&reg);
+        count_wake(&reg);
+        record_pump(&reg, true, std::time::Duration::from_micros(40));
+        record_pump(&reg, false, std::time::Duration::from_micros(7));
+        record_pump(&reg, false, std::time::Duration::from_micros(9));
+        assert_eq!(reg.counter(Counter::PaneWake), 2);
+        let (shown, hidden) = (reg.hist(Hist::PumpVisible), reg.hist(Hist::PumpHidden));
+        assert_eq!((shown.n, shown.max_us), (1, 40));
+        assert_eq!((hidden.n, hidden.max_us), (2, 9));
+    }
 
     #[test]
     fn a_local_size_refusal_reads_in_the_view_s_words() {

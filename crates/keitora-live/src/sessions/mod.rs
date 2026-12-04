@@ -541,6 +541,7 @@ impl Sessions {
             return started.map(drop);
         }
         if let Some(r) = self.recovery() {
+            keitora_probe_counters::stamps::stamp("recovery_boot");
             r.handle.boot_recovery(generation, live, true, 0);
         }
         started.map(drop)
@@ -738,6 +739,8 @@ impl Sessions {
     /// started again (bound or mid-launch) is `AlreadyRunning`, its pane left alone; one a
     /// transfer holds fails. Otherwise it launches through the ordinary launch path, in
     /// the worktree's conversation or (with [`ResumeMode::Fresh`]) a new one.
+    /// `resume_one_start` is stamped once the generation check passes and `resume_one_done`
+    /// on every return after it.
     pub(crate) fn resume_one(
         &self,
         s: &State,
@@ -745,9 +748,23 @@ impl Sessions {
         generation: Generation,
         mode: ResumeMode,
     ) -> Option<ResumeReport> {
+        use keitora_probe_counters::stamps::stamp;
         if self.held() || generation != self.generation() {
             return None;
         }
+        stamp("resume_one_start");
+        let report = self.resume_current(s, key, mode);
+        stamp("resume_one_done");
+        report
+    }
+
+    /// The body of [`Self::resume_one`] after its generation check.
+    fn resume_current(
+        &self,
+        s: &State,
+        key: &SessionKey,
+        mode: ResumeMode,
+    ) -> Option<ResumeReport> {
         let report = |outcome, load_related| {
             Some(ResumeReport {
                 outcome,
@@ -1263,10 +1280,11 @@ impl Sessions {
         let path = exe.as_path();
         let args = AgentArgs::launch(cli, &decision, autonomy);
         self.host.run_agent(pane, path, args)?;
+        keitora_probe_counters::stamps::stamp("run_agent");
         let policy = *lock(&self.launch_seen);
         let watched = decision != ResumeDecision::Fresh;
         match pane_io::wait_seen(&*self.io, Some(&*self.host), pane, path, SEEN_CAP) {
-            Seen::Runs => {}
+            Seen::Runs => keitora_probe_counters::stamps::stamp("wait_seen"),
             Seen::Gone if watched => return Ok(Ran::Exited),
             Seen::NoPids if policy == LaunchSeen::KeepUnsendable => {
                 return Ok(Ran::Up(Launched {
@@ -1393,6 +1411,7 @@ impl Sessions {
             // pane's `PATH`.
             let for_agent = agent.as_ref().map(|a| a.exe.as_path());
             let pane = self.host.create(&t.dir, &self.pane_env(), for_agent)?;
+            keitora_probe_counters::stamps::stamp("host_create");
             // The old pane goes only once the new one passed the server's live gate (the
             // create): a refused relaunch leaves the lane as it was, never empty.
             self.close(&t.key, wt)
@@ -1460,6 +1479,7 @@ impl Sessions {
                 via_shim: launched.as_ref().is_some_and(|l| l.via_shim),
             },
         );
+        keitora_probe_counters::stamps::stamp("bind_as");
         let saved = self.map.get(&t.key, wt).map(|b| SavedPane {
             pane_id: b.pane_id,
             terminal_id: b.terminal_id,

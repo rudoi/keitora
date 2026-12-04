@@ -396,6 +396,7 @@ impl TerminalPane {
         {
             self.pointer.row_scans += 1;
         }
+        keitora_probe_counters::inc(keitora_probe_counters::Counter::LinkRowScan);
         let links: Rc<[RowLink]> = links_at_row(&self.model.viewport(), cols, row).into();
         self.pointer.row_links.1.insert(row, links.clone());
         links

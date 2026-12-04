@@ -34,6 +34,17 @@ use super::machine::{
 };
 use super::payload::RecoveryPayload;
 
+/// The stamp a move into `to` takes: `recovery_resuming` when resumes may start and
+/// `recovery_healthy` when an episode is over. Every such move is stamped; a reader of the
+/// stamps takes the first `recovery_resuming` and the last `recovery_healthy` after it.
+fn phase_stamp(to: Phase) -> Option<&'static str> {
+    match to {
+        Phase::Resuming => Some("recovery_resuming"),
+        Phase::Healthy => Some("recovery_healthy"),
+        _ => None,
+    }
+}
+
 /// How one resume ended, as the runner saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeReport {
@@ -281,6 +292,9 @@ impl Driver {
             }
             Command::Record { from, to, reason } => {
                 self.recorder.phase(from.as_str(), to.as_str(), reason);
+                if let Some(name) = phase_stamp(to) {
+                    keitora_probe_counters::stamps::stamp(name);
+                }
                 None
             }
             Command::RecordTiming {
@@ -628,6 +642,21 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Mutex;
     use std::time::SystemTime;
+
+    #[test]
+    fn only_resuming_and_healthy_moves_are_stamped() {
+        assert_eq!(phase_stamp(Phase::Resuming), Some("recovery_resuming"));
+        assert_eq!(phase_stamp(Phase::Healthy), Some("recovery_healthy"));
+        for p in [
+            Phase::Down,
+            Phase::AwaitHeadroom,
+            Phase::Restarting,
+            Phase::Reconciling,
+            Phase::Paused,
+        ] {
+            assert_eq!(phase_stamp(p), None, "{p:?}");
+        }
+    }
 
     /// Every notification shown, as `(title, body)`.
     #[derive(Default)]

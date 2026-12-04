@@ -1173,6 +1173,7 @@ impl UserConfig {
         }
         let text = std::fs::read_to_string(path)
             .map_err(|e| ResolveError::Io(format!("reading {}: {e}", path.display())))?;
+        keitora_probe_counters::inc(keitora_probe_counters::Counter::TomlParse);
         toml::from_str(&text)
             .map_err(|e| ResolveError::Io(format!("parsing {}: {e}", path.display())))
     }
@@ -1737,6 +1738,7 @@ impl ProjectConfig {
         };
         let text = std::fs::read_to_string(&toml_path)
             .map_err(|e| ResolveError::Io(format!("reading {}: {e}", toml_path.display())))?;
+        keitora_probe_counters::inc(keitora_probe_counters::Counter::TomlParse);
         let mut cfg: ProjectConfig = toml::from_str(&text)
             .map_err(|e| ResolveError::Io(format!("parsing {}: {e}", toml_path.display())))?;
 
@@ -2210,7 +2212,10 @@ pub fn quick_project_name(pref: &ProjectRef) -> Option<String> {
         name: Option<String>,
     }
     let name = match std::fs::read_to_string(pref.path.join("keitora.toml")) {
-        Ok(text) => toml::from_str::<File>(&text).ok()?.project?.name?,
+        Ok(text) => {
+            keitora_probe_counters::inc(keitora_probe_counters::Counter::TomlParse);
+            toml::from_str::<File>(&text).ok()?.project?.name?
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Some(ProjectConfig::scaffold(&pref.path).project.name);
         }
@@ -2890,6 +2895,7 @@ pub fn herdr_releases_dir_with_home(home: &Path) -> PathBuf {
 
 /// The release dirs (`<root>/<version>`) that exist on disk.
 fn herdr_release_dirs_in(root: &Path) -> Vec<PathBuf> {
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -3398,6 +3404,7 @@ fn mirror_suffix() -> String {
 /// modified within `min_age` (or whose age can't be read).
 fn sweep_moved_aside(dir: &Path, name: &str, min_age: std::time::Duration) {
     let prefix = format!("{name}.old-");
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

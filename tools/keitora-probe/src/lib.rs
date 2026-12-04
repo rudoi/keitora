@@ -13,6 +13,15 @@ use std::time::Duration;
 /// The folder under `%TEMP%` every isolated home lives in, one `<run>` each.
 pub const PERF_DIR: &str = "keitora-perf";
 
+/// The folder under `%LOCALAPPDATA%` the keitora-herdr fork's stream build is built into
+/// (with its `conpty\` folder copied beside the binary): the default private server of the
+/// harness's isolated runs (the pane's byte stream needs the fork's stream mode) and of the
+/// perf runner's `--live scale-home`.
+pub const FORK_BUILD_DIR: &str = r"keitora-gpui-poc\herdr-build\target-stream\release";
+
+/// The fork's server image.
+pub use keitora_live::server::isolation::FORK_IMAGE;
+
 /// `d` in milliseconds.
 pub fn duration_ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0

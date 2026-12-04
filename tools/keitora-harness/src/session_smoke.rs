@@ -23,7 +23,8 @@
 //! The report (`--perf-out`) holds every step's timing, the echo latencies, the home's
 //! server's PID and start, its stop, and the live server before and after; any failure
 //! exits non-zero. The sequencing and the report are [`run`] over a [`Driver`]; the app's
-//! driver is [`AppDriver`].
+//! driver is [`AppDriver`], which `perf session-start` and `perf resume` drive too (with a
+//! [`LaunchLog`] when the launches are timed).
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -32,7 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, AsyncApp, Entity};
+use gpui_kit::{AnyWindowHandle, App, AsyncApp, Entity};
 use keitora_app::harness::rail::attention::notification_tag;
 use keitora_live::sessions::FlagStore;
 use keitora_live::{Live, ServerLanes};
@@ -45,17 +46,19 @@ use keitora_terminal::pane_status::Status;
 use keitora_test_home::{TestHome, FAKE_AGENT_BANNER};
 use serde_json::{json, Value};
 
-use crate::drive::ms;
+use crate::session_start::{self, LaunchLog};
+use crate::stats::ms;
 use keitora_app::boot::{Scenario, ScenarioCtx};
 use keitora_app::harness::focus::pane::TerminalPane;
 use keitora_app::harness::focus::probe::{at_prompt, has_row, show_lane, shown, wait_for, Wake};
 use keitora_app::harness::focus::FocusShell;
 use keitora_app::harness::rail::RailView;
+use keitora_app::harness::stamps::stamp;
 use keitora_core::run::RunSettings;
 use keitora_live::LiveHost;
 
 /// How long the server's start, an attach or a pane's end may take.
-const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a typed echo may take to show.
 const ECHO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a hook write may take to post its notification: the backend's poll (2.5 s),
@@ -194,6 +197,9 @@ pub(crate) trait Driver {
     async fn terminate(&mut self) -> Result<(), String>;
     /// The lane's pane shows the session of generation `gen` (its first Snapshot is in).
     async fn attached(&mut self, gen: u64) -> Result<(), String>;
+    /// The window has drawn and presented a frame since the pane attached (two frame
+    /// callbacks on, as `perf startup` takes its first frame).
+    async fn painted(&mut self) -> Result<(), String>;
     /// Type `echo <text>` and wait for `text` on screen; gives the time it took.
     async fn echo(&mut self, text: &str) -> Result<Duration, String>;
     /// The lane's pane shows its session ended.
@@ -223,6 +229,7 @@ pub(crate) enum Op {
     Launch,
     Restart,
     Attached,
+    Painted,
     Echo,
     Terminate,
     Ended,
@@ -277,11 +284,11 @@ fn live_json(r: &Result<Option<ServerId>, String>) -> Value {
 }
 
 /// Run the plan on `d` for `lane`, echoing `token`-based texts; gives the report.
-pub(crate) async fn run(
+pub(crate) async fn run<N: AsRef<str>>(
     d: &mut impl Driver,
     lane: &str,
     token: &str,
-    plan: &[(&'static str, Op)],
+    plan: &[(N, Op)],
 ) -> Value {
     let live_before = d.live_server().await;
     let mut steps = Vec::new();
@@ -290,7 +297,8 @@ pub(crate) async fn run(
     let mut gen = None;
     let mut home_server = None;
     let mut stop = None;
-    for &(name, op) in plan {
+    for (name, op) in plan {
+        let (name, op) = (name.as_ref(), *op);
         if failed_step.is_some() && !op.cleans_up() {
             continue;
         }
@@ -312,6 +320,7 @@ pub(crate) async fn run(
                 Some(g) => d.attached(g).await.map(|()| None),
                 None => Err("no generation to attach to".into()),
             },
+            Op::Painted => d.painted().await.map(|()| None),
             Op::Echo => {
                 let text = format!("{token}-{}", echoes.len() + 1);
                 d.echo(&text).await.map(|took| {
@@ -451,6 +460,8 @@ impl SmokePlace {
 
 /// What the app's run is given.
 pub struct SessionSmokeRun {
+    /// The run's window, whose frames the painted step waits on.
+    pub window: AnyWindowHandle,
     /// The world's Surfaces, which the smoke drives.
     pub keitora: Keitora,
     /// The live world under them, for what only it answers (the session worker's start,
@@ -503,27 +514,13 @@ impl Scenario for SessionSmoke {
     }
 
     fn start(&self, ctx: ScenarioCtx, cx: &mut App) {
-        let parts = (
-            ctx.shell,
-            ctx.live,
-            ctx.pane_source,
-            ctx.host,
-            self.place.borrow_mut().take(),
-        );
-        match parts {
-            (Some(shell), Some(live), Some(source), Some(host), Some(place)) => {
-                let run = SessionSmokeRun {
-                    keitora: ctx.keitora,
-                    live,
-                    source,
-                    host,
-                    place,
-                    lane: self.lane.clone(),
-                    out: self.out.clone(),
-                };
-                RailView::when_loaded(&ctx.rail, cx, move |cx| start(shell, run, cx));
+        let place = self.place.borrow_mut().take();
+        let rail = ctx.rail.clone();
+        match run_parts(ctx, place, self.lane.clone(), self.out.clone()) {
+            Some((shell, run)) => {
+                RailView::when_loaded(&rail, cx, move |cx| start(shell, run, cx));
             }
-            _ => {
+            None => {
                 eprintln!(
                     "keitora-harness: session smoke: the home's terminal server is not set up"
                 );
@@ -538,6 +535,41 @@ impl Scenario for SessionSmoke {
     }
 }
 
+/// What a session run on a home takes from the app's start: the focus view's shell and the
+/// run on `place`, or `None` when the home's terminal server is not set up.
+pub(crate) fn run_parts(
+    ctx: ScenarioCtx,
+    place: Option<SmokePlace>,
+    lane: Option<(String, String)>,
+    out: Option<PathBuf>,
+) -> Option<(Entity<FocusShell>, SessionSmokeRun)> {
+    let ScenarioCtx {
+        window,
+        shell,
+        keitora,
+        live,
+        pane_source,
+        host,
+        ..
+    } = ctx;
+    match (shell, live, pane_source, host, place) {
+        (Some(shell), Some(live), Some(source), Some(host), Some(place)) => Some((
+            shell,
+            SessionSmokeRun {
+                window,
+                keitora,
+                live,
+                source,
+                host,
+                place,
+                lane,
+                out,
+            },
+        )),
+        _ => None,
+    }
+}
+
 /// The run on the app: the backend's session actions, the shell's pane for the lane.
 pub(crate) struct AppDriver<'a> {
     cx: &'a mut AsyncApp,
@@ -548,10 +580,64 @@ pub(crate) struct AppDriver<'a> {
     /// The background step's notification tag and the shell's notification setting
     /// before it, once it ran.
     background: Option<(String, bool)>,
+    /// Each launch's stamps and herdr calls, when the launches are timed.
+    log: Option<LaunchLog>,
 }
 
-fn backend_error(e: keitora_surfaces::BackendError) -> String {
+pub(crate) fn backend_error(e: keitora_surfaces::BackendError) -> String {
     format!("{e:?}")
+}
+
+impl<'a> AppDriver<'a> {
+    /// A driver of `run` on `lane`, in `shell`.
+    pub(crate) fn new(
+        cx: &'a mut AsyncApp,
+        shell: Entity<FocusShell>,
+        wake: Wake,
+        run: &'a SessionSmokeRun,
+        lane: Lane,
+    ) -> AppDriver<'a> {
+        AppDriver {
+            cx,
+            shell,
+            wake,
+            run,
+            lane,
+            background: None,
+            log: None,
+        }
+    }
+
+    /// Time every launch from here on: each one's stamps and herdr calls go into `log`.
+    pub(crate) fn timing(mut self, log: LaunchLog) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    /// The launches timed so far.
+    pub(crate) fn take_log(&mut self) -> Option<LaunchLog> {
+        self.log.take()
+    }
+
+    /// Drive `lane` from here on.
+    pub(crate) fn set_lane(&mut self, lane: Lane) {
+        self.lane = lane;
+    }
+
+    /// The app's async context.
+    pub(crate) fn cx(&mut self) -> &mut AsyncApp {
+        self.cx
+    }
+
+    /// The lane shows in the focus view, so its pane is the one that attaches.
+    pub(crate) async fn show(&mut self) -> Result<(), String> {
+        let (key, wt) = (self.lane.key.clone(), self.lane.worktree.clone());
+        if show_lane(&self.shell, &self.wake, (&key, &wt), self.cx).await {
+            Ok(())
+        } else {
+            Err(format!("{key}/{wt} did not show"))
+        }
+    }
 }
 
 impl AppDriver<'_> {
@@ -601,11 +687,7 @@ impl Driver for AppDriver<'_> {
             ));
         }
         // The lane shows from here on, so its pane is the one that attaches.
-        let (key, wt) = (self.lane.key.clone(), self.lane.worktree.clone());
-        if !show_lane(&self.shell, &self.wake, (&key, &wt), self.cx).await {
-            return Err(format!("{key}/{wt} did not show"));
-        }
-        Ok(())
+        self.show().await
     }
 
     fn home_server(&self) -> Option<ServerId> {
@@ -616,6 +698,11 @@ impl Driver for AppDriver<'_> {
     }
 
     async fn launch(&mut self) -> Result<u64, String> {
+        if let Some(log) = &mut self.log {
+            session_start::clear_recorded();
+            log.begin(session_start::herdr_spawns());
+        }
+        stamp("session_launch");
         let (p, w) = (&self.lane.resolved, &self.lane.worktree);
         self.run
             .keitora
@@ -659,12 +746,39 @@ impl Driver for AppDriver<'_> {
         })
         .await;
         if done {
+            stamp("first_snapshot");
             Ok(())
         } else {
             Err(format!(
                 "the pane never showed session {gen} at a prompt (attached: {:?})",
                 self.run.source.attached_gen(&lane)
             ))
+        }
+    }
+
+    async fn painted(&mut self) -> Result<(), String> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.run
+            .window
+            .update(self.cx, move |_, window, _| {
+                window.refresh();
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, _| {
+                        let _ = tx.send(());
+                    });
+                });
+            })
+            .map_err(|e| format!("the window is gone: {e}"))?;
+        let timer = self.cx.background_executor().timer(STEP_TIMEOUT);
+        match futures::future::select(rx, timer).await {
+            futures::future::Either::Left((Ok(()), _)) => {
+                stamp("first_painted");
+                if let Some(log) = &mut self.log {
+                    log.end(session_start::recorded(), session_start::herdr_spawns());
+                }
+                Ok(())
+            }
+            _ => Err("no frame was painted after the pane attached".into()),
         }
     }
 
@@ -939,10 +1053,11 @@ fn public_report(place: &SmokePlace, (user, host): (&str, &str)) -> keitora_prob
 }
 
 /// Write the report, scrubbed of the home's root, the username and the machine name.
-fn write_report(run: &SessionSmokeRun, value: &Value) {
+pub(crate) fn write_report(run: &SessionSmokeRun, value: &Value) {
     use keitora_probe::scrub::{identity, scrubbed_pretty, write_public_json};
     let mut value = value.clone();
     crate::platform_frames::add_env(&mut value);
+    crate::perf::add_probe_objects(&mut value, crate::perf::Since::ProcessStart, None);
     let (user, host) = identity();
     let scrubber = public_report(&run.place, (&user, &host));
     match scrubbed_pretty(&value, &scrubber) {
@@ -963,14 +1078,7 @@ pub fn start(shell: Entity<FocusShell>, run: SessionSmokeRun, cx: &mut App) {
             Ok(lane) => {
                 let name = format!("{}/{}", lane.key, lane.worktree);
                 let wake = Wake::new(&shell, cx);
-                let mut d = AppDriver {
-                    cx,
-                    shell: shell.clone(),
-                    wake,
-                    run: &run,
-                    lane,
-                    background: None,
-                };
+                let mut d = AppDriver::new(cx, shell.clone(), wake, &run, lane);
                 run_report(&mut d, &name).await
             }
             Err(e) => json!({ "run": "session-smoke", "error": e, "ok": false }),
@@ -990,7 +1098,7 @@ async fn run_report(d: &mut AppDriver<'_>, name: &str) -> Value {
 }
 
 /// The lane from the backend's projects and the active project's worktrees.
-async fn pick_lane(run: &SessionSmokeRun) -> Result<Lane, String> {
+pub(crate) async fn pick_lane(run: &SessionSmokeRun) -> Result<Lane, String> {
     let projects = run
         .keitora
         .projects
@@ -1077,6 +1185,9 @@ mod tests {
         }
         async fn attached(&mut self, gen: u64) -> Result<(), String> {
             self.step(&format!("attached {gen}"))
+        }
+        async fn painted(&mut self) -> Result<(), String> {
+            Ok(())
         }
         async fn echo(&mut self, text: &str) -> Result<Duration, String> {
             self.step(&format!("echo {text}"))?;

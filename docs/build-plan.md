@@ -271,6 +271,7 @@ keitora/
     keitora-tasks/        the task store, registry, rules (shared by the CLI and the app)
     keitora-cli/          the `keitora` CLI
     keitora-updater/      the self-updater
+    keitora-probe-counters/ perf counters, histograms and phase stamps (no-ops without `perf`)
   tools/
     keitora-bundle/       the installer and packager, the frozen Tauri-updater oracle
     keitora-harness/      demo, screenshot, perf and smoke runs over the app lib
@@ -278,9 +279,10 @@ keitora/
     keitora-perf/         the perf regression gate and baselines.json
     keitora-test-home/    Test homes: seed, rails, Run settings of a run on one
     keitora-fake-agents/  the Fake agent CLIs
+    keitora-loadgen/      the cross-platform load generator for loaded perf runs
   vendor/  patches/       GPUI, vendored, and the patch sets it carries
   packaging/              icons and the NSIS installer script
-  scripts/                release scripts (slim Node), bundle, perf, test-home, cross-check
+  scripts/                release scripts (slim Node), bundle, perf, perf A/B, test-home, cross-check
   docs/                   architecture.md, adr/, this document
 ```
 

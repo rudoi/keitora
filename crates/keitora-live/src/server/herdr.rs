@@ -492,6 +492,7 @@ pub struct RealRunner {
 
 impl Runner for RealRunner {
     fn run(&self, args: &[String], deadline: Duration) -> Result<RawOutput, HerdrError> {
+        keitora_probe_counters::inc(keitora_probe_counters::Counter::HerdrSpawn);
         run_bounded(self.env.command(args)?, &args.join(" "), deadline)
     }
 }

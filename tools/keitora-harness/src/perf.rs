@@ -36,8 +36,9 @@ use serde_json::{json, Value};
 use keitora_app::harness::drag::{AUTOSCROLL_ZONE, NUDGE};
 use keitora_app::harness::rail::menus::ProjectMenuItem;
 
-use crate::live_perf::{ms_f64, stats_json};
+use crate::live_perf::stats_json;
 use crate::scripted::{drag_to, lift};
+use crate::stats::ms_f64;
 use keitora_app::boot::{Scenario, ScenarioCtx};
 use keitora_app::harness::rail::RailView;
 
@@ -91,13 +92,82 @@ pub fn refresh_interval(window: &Window, cx: &App) -> (Duration, bool) {
     }
 }
 
+/// When a run's counters were last zeroed: a report's `counters.since`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Since {
+    /// Never reset: the counters cover the whole process, boot and load included.
+    ProcessStart,
+    /// Reset when the run's measured window opened.
+    WindowStart,
+}
+
+impl Since {
+    pub fn name(self) -> &'static str {
+        match self {
+            Since::ProcessStart => "process_start",
+            Since::WindowStart => "window_start",
+        }
+    }
+}
+
+/// Zero the counters as a run's measured window opens; its report then says
+/// [`Since::WindowStart`].
+pub fn reset_counters() -> Since {
+    keitora_app::harness::counters::reset();
+    Since::WindowStart
+}
+
+/// Add what every report carries beside its own numbers: `counters` (the registry now,
+/// zeroed at `since`), `process` (this process, and the private server `server_pid` when the
+/// run has one, else `null`) and the top-level `memory_source` this process's memory is
+/// read with.
+pub fn add_probe_objects(value: &mut Value, since: Since, server_pid: Option<u32>) {
+    use keitora_app::harness::process_metrics::probe;
+    let counters = keitora_app::harness::counters::probe_json(since.name());
+    let mut p = probe();
+    let me = p.sample(None);
+    let server = server_pid.map(|pid| p.sample(Some(pid)));
+    insert_probe_objects(value, counters, &me, server.as_ref());
+}
+
+/// [`add_probe_objects`] of given samples.
+fn insert_probe_objects(
+    value: &mut Value,
+    counters: Value,
+    me: &keitora_app::harness::process_metrics::ProcessMetrics,
+    server: Option<&keitora_app::harness::process_metrics::ProcessMetrics>,
+) {
+    use keitora_app::harness::process_metrics::{memory_source_name, process_json};
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    obj.insert("counters".into(), counters);
+    obj.insert(
+        "process".into(),
+        json!({ "self": process_json(me), "server": server.map(process_json) }),
+    );
+    obj.insert("memory_source".into(), json!(memory_source_name(me.memory)));
+}
+
+/// Print `report` under `keitora-harness: {label}` and, with an `out` path, write it there
+/// through [`emit_report`].
+pub fn print_and_emit(label: &str, report: &Value, out: Option<&Path>, since: Since) {
+    let text = serde_json::to_string_pretty(report).unwrap_or_default();
+    println!("keitora-harness: {label}\n{text}");
+    if let Some(path) = out {
+        emit_report(path, report, since);
+    }
+}
+
 /// Write a perf run's JSON report to `path`, scrubbed of the working directory, the
 /// username and the machine name, through the same boundary as every public report.
-/// Its `env` gets the GPUI platform's patches and vsync mode (`platform_frames`).
-pub fn emit_report(path: &Path, value: &Value) {
+/// Its `env` gets the GPUI platform's patches and vsync mode (`platform_frames`), and it
+/// gets the counters (zeroed at `since`), the process metrics and the memory source.
+pub fn emit_report(path: &Path, value: &Value, since: Since) {
     let root = std::env::current_dir().unwrap_or_default();
     let mut value = value.clone();
     crate::platform_frames::add_env(&mut value);
+    add_probe_objects(&mut value, since, None);
     if let Err(e) = write_public_json(path, &value, &Scrubber::for_process(&root)) {
         eprintln!("keitora-harness: could not write the perf report: {e}");
     }
@@ -335,7 +405,7 @@ fn finish(run: Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
     }
     if let Some(path) = out {
         let report = drag_report(groups, refresh, delta_stats, draw_stats, &drops, moved);
-        emit_report(&path, &report);
+        emit_report(&path, &report, Since::ProcessStart);
     }
     cx.quit();
 }
@@ -510,12 +580,51 @@ mod tests {
     }
 
     #[test]
+    fn emit_report_adds_counters_process_and_memory_source() {
+        let dir = std::env::temp_dir().join(format!("keitora-emit-probe-{}", std::process::id()));
+        let path = dir.join("r.json");
+        emit_report(
+            &path,
+            &json!({ "startup": { "first_frame_ms": 1.0 } }),
+            Since::WindowStart,
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        // The run's own numbers stay where they were.
+        assert_eq!(v["startup"]["first_frame_ms"], json!(1.0));
+        assert_eq!(v["counters"]["enabled"], json!(true), "{v}");
+        assert_eq!(v["counters"]["since"], json!("window_start"));
+        assert!(v["counters"]["hist"]["pump_visible_us"].is_object(), "{v}");
+        assert!(v["process"]["self"].is_object(), "{v}");
+        assert!(v["process"]["server"].is_null(), "{v}");
+        assert!(v["memory_source"].is_string(), "{v}");
+    }
+
+    #[test]
+    fn probe_objects_name_the_memory_source_or_say_unsupported() {
+        use keitora_app::harness::process_metrics::{MemorySource, ProcessMetrics};
+        let mut me = ProcessMetrics::unsupported();
+        let mut v = json!({});
+        insert_probe_objects(&mut v, json!({ "enabled": false }), &me, None);
+        assert_eq!(v["memory_source"], json!("unsupported"));
+        assert_eq!(v["process"]["self"]["memory_mib"], Value::Null);
+        assert_eq!(v["counters"], json!({ "enabled": false }));
+        me.memory = Some((2 * 1024 * 1024, MemorySource::Pss));
+        let server = ProcessMetrics::unsupported();
+        insert_probe_objects(&mut v, json!({}), &me, Some(&server));
+        assert_eq!(v["memory_source"], json!("pss"));
+        assert_eq!(v["process"]["self"]["memory_mib"], json!(2.0));
+        assert!(v["process"]["server"].is_object());
+    }
+
+    #[test]
     fn emit_report_scrubs_the_working_directory_and_ends_with_a_newline() {
         let cwd = std::env::current_dir().unwrap();
         let dir = std::env::temp_dir().join(format!("keitora-emit-{}", std::process::id()));
         let path = dir.join("nested").join("r.json");
         let here = cwd.join("target").to_string_lossy().into_owned();
-        emit_report(&path, &json!({ "log": here }));
+        emit_report(&path, &json!({ "log": here }), Since::ProcessStart);
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(text.ends_with("}\n"), "{text:?}");

@@ -81,8 +81,11 @@ impl StatusPublisher {
     }
 
     /// Open `path` and take the lease when free, without a heartbeat thread (the
-    /// caller beats).
+    /// caller beats). Its start and its end (after the first lease attempt) are stamped, so
+    /// a startup report can say what the open cost the calling thread.
     pub fn open(path: PathBuf, me: WriterIdentity, now_ms: i64) -> Arc<StatusPublisher> {
+        use keitora_probe_counters::stamps::stamp;
+        stamp("status_publisher_open_start");
         let p = Arc::new(StatusPublisher {
             path,
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -100,6 +103,7 @@ impl StatusPublisher {
             stop: AtomicBool::new(false),
         });
         p.beat(now_ms);
+        stamp("status_publisher_open");
         p
     }
 
@@ -504,6 +508,28 @@ mod tests {
         let before = r.data_version().unwrap();
         f();
         r.data_version().unwrap() != before
+    }
+
+    #[test]
+    fn status_publisher_open_emits_start_then_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.db");
+        // Records each stamp with whether the status file existed when it was taken.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (log, file) = (std::rc::Rc::clone(&seen), path.clone());
+        let p = keitora_probe_counters::stamps::observe(
+            move |name| log.borrow_mut().push((name, file.exists())),
+            || StatusPublisher::open(path, me("a"), T0),
+        );
+        assert_eq!(p.lease(), LeaseState::Owned);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                ("status_publisher_open_start", false),
+                ("status_publisher_open", true)
+            ],
+            "the start comes before the file is opened, the end after the lease attempt"
+        );
     }
 
     #[test]

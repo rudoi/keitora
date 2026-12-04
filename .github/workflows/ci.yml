@@ -87,6 +87,18 @@ jobs:
       - name: "GPUI: shipping bins"
         run: cargo clippy --workspace --bins --locked -- -D warnings
 
+      - name: "Perf feature: type-check (macOS and Linux)"
+        if: runner.os != 'Windows'
+        run: cargo check -p keitora-harness --features perf --locked
+
+      - name: "Probe crates: every feature (macOS and Linux)"
+        if: runner.os != 'Windows'
+        run: cargo check -p keitora-loadgen -p keitora-probe-counters --all-features --locked
+
+      - name: "Tracy feature: type-check (macOS and Linux)"
+        if: runner.os != 'Windows'
+        run: cargo check -p keitora-harness --features tracy --locked
+
       # The perf and screenshot features are Windows tooling (perf reads DWM and QPC), and Windows
       # is the shipping platform, so their lint and tests run there only. Only the harness turns
       # them on (it forwards them to keitora-app); the shipping bins never do. Every feature at once

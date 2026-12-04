@@ -76,27 +76,58 @@ pub fn since_start() -> Option<Duration> {
 /// The process's memory counters.
 #[cfg(all(windows, feature = "perf"))]
 pub fn memory() -> Option<Memory> {
-    use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS_EX2 {
-        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `c` is a live PROCESS_MEMORY_COUNTERS_EX2 and `cb` says so.
-    let ok = unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
-            c.cb,
-        )
-    };
-    (ok != 0).then_some(Memory {
+    memory_counters(None).map(|c| Memory {
         working_set: c.WorkingSetSize as u64,
         private_working_set: c.PrivateWorkingSetSize as u64,
         private_bytes: c.PrivateUsage as u64,
     })
+}
+
+/// The raw memory counters of process `pid` (`None` is this process), or `None` when the
+/// process can't be opened or queried. The one place the app asks Windows for them.
+#[cfg(all(windows, feature = "perf"))]
+pub(crate) fn memory_counters(
+    pid: Option<u32>,
+) -> Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX2> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+    let query = |handle: HANDLE| {
+        let mut c = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `handle` is a live process handle and `c` is a live
+        // PROCESS_MEMORY_COUNTERS_EX2 whose `cb` says so.
+        let ok = unsafe {
+            GetProcessMemoryInfo(
+                handle,
+                (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
+                c.cb,
+            )
+        };
+        (ok != 0).then_some(c)
+    };
+    match pid {
+        // SAFETY: the pseudo handle needs no closing.
+        None => query(unsafe { GetCurrentProcess() }),
+        Some(pid) => {
+            // SAFETY: a read-only open of another process; the handle is closed below.
+            let handle =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
+            if handle.is_null() {
+                return None;
+            }
+            let c = query(handle);
+            // SAFETY: `handle` came from OpenProcess and is closed once.
+            unsafe { CloseHandle(handle) };
+            c
+        }
+    }
 }
 
 /// CPU time this process has used, user and system.

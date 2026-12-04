@@ -32,6 +32,10 @@ pub enum Verdict {
     Improved,
     /// Within the threshold or the floor.
     Pass,
+    /// Every run reported an explicit `null`: not measurable on this OS.
+    NotApplicable,
+    /// The baseline was measured with another memory definition: not compared.
+    SourceChanged,
 }
 
 impl Verdict {
@@ -42,6 +46,8 @@ impl Verdict {
             Verdict::New => "new",
             Verdict::Improved => "improved",
             Verdict::Pass => "ok",
+            Verdict::NotApplicable => "n/a",
+            Verdict::SourceChanged => "source changed, re-baseline",
         }
     }
 
@@ -179,7 +185,13 @@ mod tests {
     fn only_a_regression_or_a_missing_metric_fails() {
         assert!(Verdict::Regressed.fails());
         assert!(Verdict::Missing.fails());
-        for v in [Verdict::New, Verdict::Improved, Verdict::Pass] {
+        for v in [
+            Verdict::New,
+            Verdict::Improved,
+            Verdict::Pass,
+            Verdict::NotApplicable,
+            Verdict::SourceChanged,
+        ] {
             assert!(!v.fails());
         }
     }
