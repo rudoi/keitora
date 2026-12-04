@@ -2883,6 +2883,60 @@ fn the_open_group_under_the_top_pins_its_header_there(cx: &mut TestAppContext) {
     assert_eq!(r.pin(cx, &first), None);
 }
 
+/// The model's height agrees with the laid-out list, give or take layout's rounding.
+#[gpui::test]
+fn the_model_content_height_matches_the_laid_out_list(cx: &mut TestAppContext) {
+    init(cx);
+    let mock = Demo::named("large", Arc::new(ManualTimer::new())).unwrap();
+    let r = open_sized(cx, mock, 500.);
+    let (content, view, max) = r.read(cx, |v| {
+        let h = v.scroll_handle();
+        (
+            v.store().content_height().unwrap(),
+            f32::from(h.bounds().size.height),
+            f32::from(h.max_offset().y),
+        )
+    });
+    assert!(max > 0.0);
+    assert!(
+        (content - view - max).abs() < 0.5,
+        "{content} - {view} vs {max}"
+    );
+}
+
+/// A wheel past the list's bottom stops there: an open group's pinned header holds where
+/// it sits at the end instead of riding the overscroll for a frame.
+#[gpui::test]
+fn scrolling_past_the_bottom_holds_a_pinned_header_still(cx: &mut TestAppContext) {
+    init(cx);
+    let mock = Demo::named("large", Arc::new(ManualTimer::new())).unwrap();
+    let r = open_sized(cx, mock, 500.);
+    // Open every group, so the last one's header is pinned at the end with room to spare.
+    r.rail.update(cx, |v, cx| v.expand_all(cx));
+    r.win(cx, |_, _| ());
+    let max = f32::from(r.read(cx, |v| v.scroll_handle().max_offset().y));
+    assert!(max > 0.0);
+    r.scroll_to(cx, max);
+    let (key, at_end) = r
+        .keys(cx)
+        .into_iter()
+        .rev()
+        .find_map(|k| r.pin(cx, &k).map(|p| (k, p)))
+        .expect("a header pinned at the end");
+    let room = r.read(cx, |v| {
+        let group = v.store().props().iter().find(|p| p.group.key == key);
+        group.unwrap().height
+    });
+    assert!(
+        at_end + 200.0 < room,
+        "{at_end} + 200 must stay under {room}"
+    );
+    r.scroll_to(cx, max + 200.);
+    assert_eq!(r.pin(cx, &key), Some(at_end));
+    let held = -f32::from(r.read(cx, |v| v.scroll_handle().offset().y));
+    assert!((held - max).abs() < 0.5, "{held} vs {max}");
+}
+
 #[gpui::test]
 fn every_header_tile_carries_its_chevron(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
