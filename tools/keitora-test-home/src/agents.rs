@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use keitora_tasks::path_key::{canonical, inside, plain};
 use keitora_tasks::UserConfig;
 
-use crate::layout::{FAKE_AGENTS_EXE, FAKE_NAMES};
+use crate::layout::{exe_name, FAKE_AGENTS_EXE, FAKE_NAMES};
 use crate::seed::io;
 use crate::TestHome;
 
@@ -47,12 +47,13 @@ impl TestHome {
                     .map_err(|e| format!("copying the fake agents to {}: {e}", to.display()))?,
                 None => std::fs::write(&to, PLACEHOLDER_AGENT).map_err(io)?,
             }
+            make_executable(&to)?;
         }
         let text = |p: PathBuf| Some(p.to_string_lossy().into_owned());
         self.edit_registry(|registry| {
-            registry.claude.path = text(self.bin().join("claude.exe"));
-            registry.codex.path = text(self.bin().join("npm").join("codex.exe"));
-            registry.antigravity.path = text(self.bin().join("agy.exe"));
+            registry.claude.path = text(self.bin().join(exe_name("claude")));
+            registry.codex.path = text(self.bin().join("npm").join(exe_name("codex")));
+            registry.antigravity.path = text(self.bin().join(exe_name("agy")));
         })
     }
 
@@ -97,6 +98,18 @@ impl TestHome {
             ))
         }
     }
+}
+
+/// Let `file` run: mode 0755 on Unix (Windows goes by the name).
+#[cfg(unix)]
+pub(crate) fn make_executable(file: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).map_err(io)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn make_executable(_file: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// An exe of this build that an install copies into a Test home's `bin`.
@@ -175,12 +188,18 @@ mod tests {
     fn assert_registry_points_at_bin(th: &TestHome) {
         let registry = UserConfig::load_from(&th.registry()).unwrap();
         let path = |p: PathBuf| Some(p.to_string_lossy().into_owned());
-        assert_eq!(registry.claude.path, path(th.bin().join("claude.exe")));
+        assert_eq!(
+            registry.claude.path,
+            path(th.bin().join(exe_name("claude")))
+        );
         assert_eq!(
             registry.codex.path,
-            path(th.bin().join("npm").join("codex.exe"))
+            path(th.bin().join("npm").join(exe_name("codex")))
         );
-        assert_eq!(registry.antigravity.path, path(th.bin().join("agy.exe")));
+        assert_eq!(
+            registry.antigravity.path,
+            path(th.bin().join(exe_name("agy")))
+        );
     }
 
     #[test]
@@ -210,7 +229,7 @@ mod tests {
             .install_fake_agents(FakeSource::Exe(tmp.path().join(FAKE_AGENTS_EXE)))
             .unwrap_err();
         assert!(err.contains("cargo build -p keitora-fake-agents"), "{err}");
-        assert!(!th.bin().join("codex.exe").exists());
+        assert!(!th.bin().join(exe_name("codex")).exists());
     }
 
     #[test]
@@ -229,6 +248,29 @@ mod tests {
         TestHome::open(th.root()).unwrap();
     }
 
+    /// A launch refuses an agent file it couldn't run, so every install is runnable.
+    #[cfg(unix)]
+    #[test]
+    fn installed_agents_and_the_cli_are_executable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let th = standard(tmp.path());
+        let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let src = tmp.path().join("built");
+        std::fs::write(&src, b"fake binary").unwrap();
+        for source_mode in [0o644, 0o755] {
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(source_mode)).unwrap();
+            for source in [FakeSource::Exe(src.clone()), FakeSource::Placeholder] {
+                th.install_fake_agents(source).unwrap();
+                for name in FAKE_NAMES {
+                    assert_eq!(mode(th.bin().join(name)), 0o755, "{name}");
+                }
+            }
+            let cli = crate::CliSource::Exe(src.clone());
+            assert_eq!(mode(th.install_keitora_cli(cli).unwrap()), 0o755);
+        }
+    }
+
     #[test]
     fn install_refuses_a_fake_inside_the_test_home() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -237,7 +279,7 @@ mod tests {
         std::fs::write(&fake, b"fake binary").unwrap();
         let err = th.install_fake_agents(FakeSource::Exe(fake)).unwrap_err();
         assert!(err.contains("which a reset deletes"), "{err}");
-        assert!(!th.bin().join("claude.exe").exists());
+        assert!(!th.bin().join(exe_name("claude")).exists());
     }
 
     #[test]
@@ -245,15 +287,18 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let th = standard(tmp.path());
         th.install_fake_agents(FakeSource::Placeholder).unwrap();
-        th.assert_launched_under_bin(&th.bin().join("claude.exe"))
+        th.assert_launched_under_bin(&th.bin().join(exe_name("claude")))
             .unwrap();
-        th.assert_launched_under_bin(&th.bin().join("npm").join("codex.exe"))
+        th.assert_launched_under_bin(&th.bin().join("npm").join(exe_name("codex")))
             .unwrap();
         for outside in [
-            tmp.path().join("claude.exe"),
-            th.user().join(".claude").join("local").join("claude.exe"),
-            th.bin().join("..").join("claude.exe"),
-            PathBuf::from("claude.exe"),
+            tmp.path().join(exe_name("claude")),
+            th.user()
+                .join(".claude")
+                .join("local")
+                .join(exe_name("claude")),
+            th.bin().join("..").join(exe_name("claude")),
+            PathBuf::from(exe_name("claude")),
         ] {
             let err = th.assert_launched_under_bin(&outside).unwrap_err();
             assert!(err.contains("not in the Test home's"), "{err}");

@@ -13,6 +13,9 @@
 //! 5. **panes:** `pane list` parsed strictly, every pane with a cwd, and none of them under
 //!    the lane's worktree or above it.
 //!
+//! A Mac's herdr writes no markers: there the process at the other end of both live sockets
+//! takes the place of the first three ([`OwnershipProof::SocketPeers`]).
+//!
 //! Keitora has replaced the app that ran the stock herdr, so a stock herdr that is provably
 //! down (no call needed) leaves a lane clear ([`lane_gate`]); everything else goes through
 //! the five steps.
@@ -23,7 +26,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::server::herdr::{normalize_path, PaneInfo, ServerStatus};
-use crate::server::isolation::{filetime_unix_nanos, Marker, PipeProbe, ProcessFacts};
+use crate::server::isolation::{
+    filetime_unix_nanos, is_stock_herdr_image, Marker, Peer, PipeProbe, ProcessFacts,
+};
+use crate::server::platform::{MacRules, OwnershipProof, PlatformRules};
 
 /// What the gate reads of the live machine (tests fake it).
 pub trait LiveReads {
@@ -43,13 +49,46 @@ pub trait LiveReads {
     fn autorun(&self) -> Result<Vec<String>, String>;
     /// `path` canonical (junctions, `subst` and 8.3 names resolved); `None` when it can't be.
     fn canonical(&self, path: &Path) -> Option<PathBuf>;
+    /// What shows which process the live server is.
+    fn proof(&self) -> OwnershipProof {
+        OwnershipProof::Markers
+    }
+    /// Whether this system's shells have an `AutoRun` to check ([`autorun_clear`]).
+    fn has_autorun(&self) -> bool {
+        true
+    }
+    /// The live client socket, probed with no byte sent (socket peers only).
+    fn client_probe(&self) -> PipeProbe {
+        PipeProbe::Other(0)
+    }
+    /// The process behind the live API socket (socket peers only).
+    fn api_peer(&self) -> Option<Peer> {
+        None
+    }
+    /// The process behind the live client socket (socket peers only).
+    fn client_peer(&self) -> Option<Peer> {
+        None
+    }
+    /// The user this process runs as (socket peers only).
+    fn user(&self) -> Option<u32> {
+        None
+    }
+    /// Whether neither live socket's file is there at all (socket peers only).
+    fn sockets_missing(&self) -> bool {
+        false
+    }
+    /// A stock herdr server of this user's, whatever home it serves: its PID (socket peers
+    /// only).
+    fn any_stock_server(&self) -> Result<Option<u32>, String> {
+        Err("not read here".into())
+    }
 }
 
 /// The live server, as steps 1–4 found it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveServer {
     pub pid: u32,
-    /// The process's creation time, a `FILETIME` in 100 ns units.
+    /// The process's start time, in the system's own unit ([`ProcessFacts::start_time`]).
     pub start_time: u64,
     pub version: Option<String>,
     pub protocol: u64,
@@ -68,6 +107,12 @@ pub struct LaneFacts {
 /// the live socket. `Ok(None)` when no live server runs (no markers, or its process gone):
 /// nothing was called.
 pub fn live_server(r: &dyn LiveReads) -> Result<Option<LiveServer>, String> {
+    if r.proof() == OwnershipProof::SocketPeers {
+        return match peers_down(r)? {
+            true => Ok(None),
+            false => live_peer(r).map(Some),
+        };
+    }
     let (api, client) = r.markers();
     let (api, client) = match (api, client) {
         (None, None) => return Ok(None),
@@ -104,13 +149,26 @@ pub fn live_server(r: &dyn LiveReads) -> Result<Option<LiveServer>, String> {
             ))
         }
     }
+    vouched(r, api.pid, facts.start_time, |a, b| {
+        normalize_path(a) == normalize_path(b)
+    })
+    .map(Some)
+}
+
+/// The live server `pid`, once `status` says it runs on the live API socket.
+fn vouched(
+    r: &dyn LiveReads,
+    pid: u32,
+    start_time: u64,
+    same: impl Fn(&str, &str) -> bool,
+) -> Result<LiveServer, String> {
     let status = r.status().map_err(|e| format!("the live status: {e}"))?;
     if !status.running {
         return Err("the live status says not running".into());
     }
-    let want = normalize_path(&r.live_api_socket().to_string_lossy());
+    let want = r.live_api_socket();
     match &status.socket {
-        Some(s) if normalize_path(s) == want => {}
+        Some(s) if same(s, &want.to_string_lossy()) => {}
         other => {
             return Err(format!(
                 "the live status answers for another socket ({other:?})"
@@ -120,12 +178,80 @@ pub fn live_server(r: &dyn LiveReads) -> Result<Option<LiveServer>, String> {
     let protocol = status
         .protocol
         .ok_or("the live status reports no protocol")?;
-    Ok(Some(LiveServer {
-        pid: api.pid,
-        start_time: facts.start_time,
+    Ok(LiveServer {
+        pid,
+        start_time,
         version: status.version,
         protocol,
-    }))
+    })
+}
+
+/// The live server behind both live sockets: one process of this user's, a stock herdr, the
+/// same when read twice. Its folder is not checked: the old app ran the person's own herdr.
+fn live_peer(r: &dyn LiveReads) -> Result<LiveServer, String> {
+    for (what, probe) in [("API", r.pipe_probe()), ("client", r.client_probe())] {
+        match probe {
+            PipeProbe::Present => {}
+            PipeProbe::Absent => return Err(format!("the live herdr's {what} socket is silent")),
+            PipeProbe::Other(code) => {
+                return Err(format!(
+                    "the live herdr's {what} socket can't be probed (error {code})"
+                ))
+            }
+        }
+    }
+    let (Some(api), Some(client)) = (r.api_peer(), r.client_peer()) else {
+        return Err("the live herdr's sockets have no readable process".into());
+    };
+    let pid = api.pid;
+    if pid != client.pid || pid <= 1 {
+        return Err(format!(
+            "the live herdr's sockets disagree: {pid} vs {}",
+            client.pid
+        ));
+    }
+    let me = r.user().ok_or("this user can't be read")?;
+    let facts = r
+        .process(pid)
+        .filter(|f| f.alive)
+        .ok_or_else(|| format!("the live herdr's process {pid} can't be read"))?;
+    if [api.uid, client.uid, facts.uid]
+        .iter()
+        .any(|u| *u != Some(me))
+    {
+        return Err(format!("the live herdr {pid} runs as another user"));
+    }
+    if !is_stock_herdr_image(&facts.image, &MacRules) {
+        return Err(format!(
+            "the process {pid} on the live socket is not herdr ({})",
+            facts.image
+        ));
+    }
+    if facts.start_time == 0 || r.process(pid).as_ref() != Some(&facts) {
+        return Err(format!("the live herdr {pid} changed while it was read"));
+    }
+    vouched(r, pid, facts.start_time, |a, b| MacRules.same_path(a, b))
+}
+
+/// Whether no old herdr can be behind the live sockets: `Ok(true)` when none is, `Ok(false)`
+/// when one answers (or a socket can't be told), and an error when a leftover socket file may
+/// belong to a server that is only too busy to answer.
+fn peers_down(r: &dyn LiveReads) -> Result<bool, String> {
+    if [r.pipe_probe(), r.client_probe()] != [PipeProbe::Absent; 2] {
+        return Ok(false);
+    }
+    // No file at all: another home's herdr is never consulted.
+    if r.sockets_missing() {
+        return Ok(true);
+    }
+    match r.any_stock_server() {
+        Ok(None) => Ok(true),
+        Ok(Some(pid)) => Err(format!(
+            "a herdr server (process {pid}) may be the old app's, which doesn't answer: its \
+             sessions can't be checked"
+        )),
+        Err(e) => Err(format!("the running herdr servers can't be listed: {e}")),
+    }
 }
 
 /// The live gate for a lane in `worktree` (no Tauri app runs the stock herdr any more): an
@@ -133,7 +259,11 @@ pub fn live_server(r: &dyn LiveReads) -> Result<Option<LiveServer>, String> {
 /// herdr call; otherwise it must pass the five steps and have no pane in or above the
 /// worktree (an empty pane list passes); any doubt refuses.
 pub fn lane_gate(r: &dyn LiveReads, worktree: &Path) -> Result<LaneFacts, String> {
-    if old_herdr_is_down(r) {
+    let down = match r.proof() {
+        OwnershipProof::Markers => old_herdr_is_down(r),
+        OwnershipProof::SocketPeers => peers_down(r)?,
+    };
+    if down {
         return Ok(LaneFacts {
             server: None,
             pane_count: 0,
@@ -151,7 +281,13 @@ pub fn lane_gate(r: &dyn LiveReads, worktree: &Path) -> Result<LaneFacts, String
 ///
 /// An old herdr mid-start (its process up, its pipe and markers not yet written) reads as
 /// down for those seconds; only a hand-started one can race the gate now.
+///
+/// With socket peers: both sockets are silent, and either neither has a file or no stock
+/// herdr server of this user's runs at all (a busy server's socket reads as a dead one's).
 pub fn old_herdr_is_down(r: &dyn LiveReads) -> bool {
+    if r.proof() == OwnershipProof::SocketPeers {
+        return peers_down(r) == Ok(true);
+    }
     if r.pipe_probe() != PipeProbe::Absent {
         return false;
     }

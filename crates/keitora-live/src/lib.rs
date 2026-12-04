@@ -27,11 +27,14 @@ mod drawer;
 pub mod first_run;
 pub mod flows;
 mod health;
-#[cfg(all(test, windows))]
+// It launches agents, which start on Windows only for now.
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod home_dispatch_gated;
 pub mod hooks;
 pub mod host;
+pub mod login_env;
 mod managed_cli;
+pub mod migrate;
 pub mod opener;
 mod poll;
 pub mod real;

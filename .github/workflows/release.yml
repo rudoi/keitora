@@ -3,20 +3,32 @@ name: Release
 # Only GitHub-authored actions (actions/*) are used, so no third-party code ever sees a secret. This workflow is the
 # only thing that publishes: scripts/release.ts bumps, commits, tags and pushes; the tag push lands here.
 #
-# One app ships, on Windows only (macOS releases are paused until the app has a macOS release of its own). A release
-# carries the NSIS installer Keitora_<v>_x64-setup.exe and its updater signature (.sig), under the names the Tauri
-# updater looks for, so installed Tauri copies update into it. The tag must name the app crate's version
-# (crates/keitora-app/Cargo.toml); the `version` job stops the release before anything builds when it does not.
+# One app ships, on Windows and on Mac (Apple silicon). A release carries five files, under the names the Tauri updater
+# looks for, so installed Tauri copies update into it: the NSIS installer Keitora_<v>_x64-setup.exe and its updater
+# signature (.sig), and the Mac Keitora_<v>_aarch64.dmg, the update archive Keitora.app.tar.gz and its .sig. The tag
+# must name the app crate's version (crates/keitora-app/Cargo.toml); the `version` job stops the release before
+# anything builds when it does not. A tag publishes only when both platforms built.
 #
-# Tag runs use the `release` environment: they sign the updater file with the updater key (TAURI_SIGNING_PRIVATE_KEY*),
-# Authenticode-sign when its secrets are set, check that the .sig was made by the committed updater key
-# (crates/keitora-updater/updater-key.pub), and fail if the key is missing. Every other run (PR, schedule, dispatch)
-# never sees a secret, builds unsigned, and publishes nothing.
+# Each platform has a helper job (sidecar, sidecar-macos) and a pair of build jobs: windows-build and macos-build run
+# on every other run (PR, schedule, dispatch), never see a secret, build unsigned and publish nothing;
+# windows-release and macos-release run on a tag in the `release` environment. They sign the updater files with the
+# updater key (TAURI_SIGNING_PRIVATE_KEY*) and check that each .sig was made by the committed updater key
+# (crates/keitora-updater/updater-key.pub). Windows Authenticode-signs when its secrets are set; the Mac job signs with
+# the team's Developer ID certificate and notarizes, and fails when any of its settings is missing.
 
 on:
   push:
     tags: ["v*"]
+  # A manual run builds unsigned, like a PR. With signed-trial ticked it instead runs the Mac release job in the
+  # release environment: signed, notarized and checked, uploaded only as the artifact keitora-macos-trial. It never
+  # tags or publishes (publish runs only on a tag push). Run it before the first Mac tag to prove the signing
+  # settings; the release environment must allow the branch it runs on.
   workflow_dispatch:
+    inputs:
+      signed-trial:
+        description: "Sign and notarize the Mac app as a release would, without publishing"
+        type: boolean
+        default: false
   # Keeps the release cache warm (see the save steps) and catches runner-image drift between releases.
   schedule:
     - cron: "17 6 * * 1"
@@ -149,6 +161,81 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The bundled keitora-herdr for the Mac app, built from the same pin on an Apple silicon runner. It runs beside the
+  # Windows helper job rather than after it, so it reads the pin itself. It always runs and fails when the fork isn't
+  # hosted: a Mac app is never built without its helper.
+  #
+  # The helper travels to the Mac jobs as one tar file, never as a folder: upload-artifact can drop a file's
+  # executable bit, and a tar keeps it.
+  sidecar-macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      # The published DMG's name carries the build machine's architecture.
+      - name: Require an Apple silicon runner
+        run: |
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::This job must run on Apple silicon (arm64), not $(uname -m)."
+            exit 1
+          fi
+
+      - name: Read the fork pin
+        id: pin
+        run: |
+          repo="$(jq -r '.repo' scripts/herdr-fork.json)"
+          if [ -z "${repo// /}" ]; then
+            echo "::error::The keitora-herdr fork is not hosted: set repo in scripts/herdr-fork.json to its clone URL (a public repository)."
+            exit 1
+          fi
+          echo "id=$(jq -r '.build_id' scripts/herdr-fork.json)" | tee -a "$GITHUB_OUTPUT"
+
+      # The same paths and key as the Windows job's; runner.os keeps the two entries apart.
+      - name: Restore the fork build cache
+        id: fork-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig
+            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig-cache
+            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/target
+          key: keitora-herdr-${{ runner.os }}-${{ hashFiles('scripts/herdr-fork.json') }}
+
+      - name: Build the helper
+        run: python3 scripts/herdr-fork-build.py --jobs 4
+
+      - name: Save the fork build cache
+        if: ${{ env.SAVE_RELEASE_CACHE == 'true' && steps.fork-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig
+            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig-cache
+            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/target
+          key: keitora-herdr-${{ runner.os }}-${{ hashFiles('scripts/herdr-fork.json') }}
+
+      # COPYFILE_DISABLE keeps macOS's extra "._" files out of the tar.
+      - name: Pack the helper
+        env:
+          ID: ${{ steps.pin.outputs.id }}
+        run: |
+          set -euo pipefail
+          tar_file="$RUNNER_TEMP/keitora-macos-sidecar.tar"
+          COPYFILE_DISABLE=1 tar -C "target/keitora-herdr/$ID/sidecar" -cf "$tar_file" .
+          mode="$(tar -tvf "$tar_file" | awk '$NF ~ /(^|\/)herdr\/keitora-herdr$/ {print $1}')"
+          case "$mode" in
+            -rwx*) echo "herdr/keitora-herdr is packed as $mode" ;;
+            *) echo "::error::herdr/keitora-herdr is missing from the tar or can't run (mode '$mode')."; exit 1 ;;
+          esac
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: keitora-macos-sidecar
+          path: ${{ runner.temp }}/keitora-macos-sidecar.tar
+          if-no-files-found: error
+          retention-days: 14
+
   # Two Windows jobs rather than one job with a conditional `environment:`: the signing secrets live in the `release`
   # environment, and a job either names an environment or it does not, so the secret-free job (PR, dispatch,
   # schedule) is kept entirely separate from the tag job. Exactly one of the two runs.
@@ -190,6 +277,80 @@ jobs:
             target/keitora-bundle/
             !target/keitora-bundle/bin/
             !target/keitora-bundle/out/
+          if-no-files-found: error
+          retention-days: 14
+
+      # The bundle output is rebuilt every time and already uploaded.
+      - name: Save cargo cache
+        if: env.SAVE_RELEASE_CACHE == 'true' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/save-rust-cache
+        with:
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          trim: target/keitora-bundle
+
+  # The Mac pair, split for the same reason as the Windows pair. This one runs on every run that isn't a tag (PR,
+  # schedule, dispatch), with no environment and no secret. It bundles the app unsigned, with the helper and a throwaway
+  # updater key, so the bundle's own checks run (it refuses a missing helper, a file that can't run and a wrong macOS
+  # target), then checks the result as the release would, with that key's public half.
+  macos-build:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'workflow_dispatch' && inputs.signed-trial) }}
+    needs: sidecar-macos
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Require an Apple silicon runner
+        run: |
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::This job must run on Apple silicon (arm64), not $(uname -m)."
+            exit 1
+          fi
+
+      - uses: ./.github/actions/setup-rust
+        id: cargo-cache
+        with:
+          key-prefix: cargo-release
+
+      - uses: ./.github/actions/setup-node-yarn
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: keitora-macos-sidecar
+
+      - name: Unpack the helper
+        run: mkdir sidecar && tar -xf keitora-macos-sidecar.tar -C sidecar
+
+      # Not a tag, so the version job gives no version: the app crate's is what the bundle ships at.
+      - name: Read the app version
+        id: version
+        run: yarn --silent tsx scripts/release-version.ts --app-version | tee -a "$GITHUB_OUTPUT"
+
+      - name: Make a throwaway updater key
+        run: cargo run -q --locked -p keitora-bundle -- keygen --out "$RUNNER_TEMP/dry-key"
+
+      # No Apple signing identity or notary key is set, so nothing is signed by Apple's tools or notarized. The update archive is signed
+      # with the throwaway key (the bundle takes the key as a file path; keygen's password is dry-run).
+      - name: Bundle the app (unsigned)
+        run: |
+          export TAURI_SIGNING_PRIVATE_KEY="$RUNNER_TEMP/dry-key/updater.key"
+          export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=dry-run
+          cargo run -q --locked -j 4 -p keitora-bundle -- --jobs 4 --sidecar-dir sidecar --updater-pubkey "$RUNNER_TEMP/dry-key/updater.pub"
+
+      - name: Check the Mac release files
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir="target/keitora-bundle/$VERSION"
+          cargo run -q --locked -p keitora-bundle -- check-release "$dir" "$VERSION" --platform macos --updater-pubkey "$RUNNER_TEMP/dry-key/updater.pub"
+          yarn --silent tsx scripts/release-version.ts --check-release "$dir" --version "$VERSION" --platform macos
+
+      # Signed with a throwaway key, so never under the release's artifact name.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: keitora-macos-unsigned
+          path: target/keitora-bundle/${{ steps.version.outputs.version }}
           if-no-files-found: error
           retention-days: 14
 
@@ -290,7 +451,7 @@ jobs:
             [ -f "$src/$f" ] || { echo "Missing release file: $src/$f" >&2; exit 1; }
             cp "$src/$f" "$out/"
           done
-          yarn --silent tsx scripts/release-version.ts --check-release "$out" --version "$VERSION"
+          yarn --silent tsx scripts/release-version.ts --check-release "$out" --version "$VERSION" --platform windows
           echo "dir=$out" >> "$GITHUB_OUTPUT"
 
       # Installed copies reject a signature from any other key than the committed one.
@@ -306,43 +467,302 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Publishes only on a tag push (a manual dispatch on a tag never publishes). The explicit result checks keep it
-  # strict: the version check and the signed Windows build must both have succeeded.
+  # Tag runs, and the hand-started signed trial: the Mac DMG, Keitora.app.tar.gz and its .sig, signed with the team's
+  # Developer ID certificate, notarized and stapled, and the archive signed with the updater key. Every setting is
+  # required, so a run without one fails here and publishes nothing. The trial's files go only to the artifact
+  # keitora-macos-trial, which publish never reads. Never saves the cache (tag-scoped entries are wasted quota).
+  macos-release:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.signed-trial) }}
+    needs: [version, sidecar-macos]
+    runs-on: macos-latest
+    timeout-minutes: 150
+    environment: release
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Require an Apple silicon runner
+        run: |
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::This job must run on Apple silicon (arm64), not $(uname -m)."
+            exit 1
+          fi
+
+      # Each HAS_ expression evaluates to a bare true or false, so no secret value reaches this step or its shell.
+      # The Team ID is public: MACOS_TEAM_ID, or else the one MACOS_SIGNING_IDENTITY names
+      # ("Developer ID Application: <name> (<team>)").
+      - name: Require the signing configuration
+        id: config
+        env:
+          HAS_P12: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && 'true' || 'false' }}
+          HAS_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD != '' && 'true' || 'false' }}
+          HAS_SHA1: ${{ vars.MACOS_SIGNING_SHA1 != '' && 'true' || 'false' }}
+          HAS_NOTARY: ${{ secrets.APPLE_API_KEY_P8 != '' && secrets.APPLE_API_KEY != '' && secrets.APPLE_API_ISSUER != '' && 'true' || 'false' }}
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && 'true' || 'false' }}
+          TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
+          IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+        run: |
+          missing=0
+          see='See CONTRIBUTING.md, "Mac signing and notarization".'
+          if [ "$HAS_NOTARY" != "true" ]; then
+            echo "::error::Missing notarization secrets APPLE_API_KEY_P8, APPLE_API_KEY or APPLE_API_ISSUER in the release environment. $see"
+            missing=1
+          fi
+          if [ "$HAS_P12" != "true" ]; then
+            echo "::error::Missing secret MACOS_CERTIFICATE_P12 in the release environment. $see"
+            missing=1
+          fi
+          if [ "$HAS_PASSWORD" != "true" ]; then
+            echo "::error::Missing secret MACOS_CERTIFICATE_PASSWORD in the release environment. $see"
+            missing=1
+          fi
+          if [ "$HAS_SHA1" != "true" ]; then
+            echo "::error::Missing variable MACOS_SIGNING_SHA1. $see"
+            missing=1
+          fi
+          if [ "$HAS_UPDATER_KEY" != "true" ]; then
+            echo "::error::Missing secret TAURI_SIGNING_PRIVATE_KEY in the release environment. $see"
+            missing=1
+          fi
+          named=""
+          if [[ "$IDENTITY" =~ ^Developer\ ID\ Application:.*\(([A-Z0-9]{10})\)$ ]]; then
+            named="${BASH_REMATCH[1]}"
+          fi
+          team="${TEAM_ID:-$named}"
+          if ! [[ "$team" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::Set variable MACOS_TEAM_ID to the 10-character Apple Team ID of the Developer ID certificate. $see"
+            missing=1
+          elif [ -n "$named" ] && [ "$named" != "$team" ]; then
+            echo "::error::MACOS_TEAM_ID is $team but MACOS_SIGNING_IDENTITY names team $named. $see"
+            missing=1
+          else
+            echo "team=$team" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$missing"
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          key-prefix: cargo-release
+
+      - uses: ./.github/actions/setup-node-yarn
+
+      # A tag's version, checked by the version job; a trial off a tag builds the app crate's version.
+      - name: Read the release version
+        id: version
+        env:
+          TAG_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if [ -n "$TAG_VERSION" ]; then
+            echo "version=$TAG_VERSION" | tee -a "$GITHUB_OUTPUT"
+          else
+            yarn --silent tsx scripts/release-version.ts --app-version | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      # The only step that sees the certificate secrets; -x keeps the key non-extractable. A release is signed with a
+      # Developer ID Application certificate, whose Apple root is already trusted; the chain also needs Apple's
+      # intermediate, which the .p12 may or may not carry, so the one that issued the certificate is fetched. The
+      # certificate is found by the SHA-1 pin, and the pin makes a wrongly exported identity fail loudly instead of
+      # silently resetting users' permission grants.
+      - name: Import the signing identity
+        timeout-minutes: 5
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_SHA1: ${{ vars.MACOS_SIGNING_SHA1 }}
+        run: |
+          set -euo pipefail
+          # The pin must be a full SHA-1: a partial value would match almost any identity.
+          if ! [[ "$MACOS_SIGNING_SHA1" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+            echo "::error::MACOS_SIGNING_SHA1 must be the full 40-character SHA-1 from security find-identity." >&2
+            exit 1
+          fi
+          KC="$RUNNER_TEMP/keitora-signing.keychain-db"; KC_PASS="$(openssl rand -hex 24)"
+          # Path only (never the password) so the cleanup step can find the keychain.
+          echo "KEITORA_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/id.p12"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$RUNNER_TEMP/id.p12" -k "$KC" -f pkcs12 -P "$MACOS_CERTIFICATE_PASSWORD" -x -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/id.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          # The pinned certificate (public), to read who issued it.
+          security find-certificate -a -Z -p "$KC" | awk -v want="$MACOS_SIGNING_SHA1" '
+            /^SHA-1 hash:/ { hit = (toupper($3) == toupper(want)) }
+            hit && /-----BEGIN CERTIFICATE-----/ { p = 1 }
+            p { print }
+            p && /-----END CERTIFICATE-----/ { exit }' > "$RUNNER_TEMP/id.pem"
+          if [ ! -s "$RUNNER_TEMP/id.pem" ]; then
+            echo "::error::MACOS_CERTIFICATE_P12 holds no certificate with the SHA-1 in MACOS_SIGNING_SHA1." >&2
+            exit 1
+          fi
+          issuer="$(openssl x509 -in "$RUNNER_TEMP/id.pem" -noout -issuer)"
+          case "$issuer" in
+            *"Developer ID Certification Authority"*"OU=G2"* | *"OU=G2"*"Developer ID Certification Authority"*)
+              ca=DeveloperIDG2CA.cer ;;
+            *"Developer ID Certification Authority"*) ca=DeveloperIDCA.cer ;;
+            *) echo "::error::Unsupported certificate issuer (a release needs a Developer ID Application certificate): $issuer" >&2; exit 1 ;;
+          esac
+          curl -fsSL --proto '=https' --retry 3 "https://www.apple.com/certificateauthority/$ca" -o "$RUNNER_TEMP/$ca"
+          if ! out="$(security import "$RUNNER_TEMP/$ca" -k "$KC" 2>&1)"; then
+            case "$out" in
+              *"already exists"*) echo "Intermediate $ca is already in the keychain" ;;
+              *) echo "$out" >&2; exit 1 ;;
+            esac
+          fi
+          # find-identity -v lists only identities whose chain is complete and trusted.
+          security find-identity -v -p codesigning "$KC" | grep -i -F "$MACOS_SIGNING_SHA1"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: keitora-macos-sidecar
+
+      - name: Unpack the helper
+        run: mkdir sidecar && tar -xf keitora-macos-sidecar.tar -C sidecar
+
+      # The only step that sees the updater key and the notarization key. The bundle signs by the pinned SHA-1
+      # (codesign accepts a hash), so the certificate checked is the one used; notarizes and staples the app and the
+      # DMG; refuses any copy of the app, its CLI or the helper not signed by the team's Developer ID with the
+      # hardened runtime; and signs the update archive, checking it against the app's embedded key. Tauri's
+      # certificate-import variable is deliberately never set: codesign finds the identity in the keychain search
+      # list. The App Store Connect key is written to a private file for notarytool and removed whatever happens.
+      - name: Bundle, sign, notarize and check the app
+        timeout-minutes: 110
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_SHA1 }}
+          KEITORA_MAC_TEAM_ID: ${{ steps.config.outputs.team }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          export APPLE_API_KEY_PATH="$RUNNER_TEMP/notary/AuthKey_${APPLE_API_KEY}.p8"
+          trap 'rm -rf "$RUNNER_TEMP/notary"' EXIT
+          mkdir -m 700 "$RUNNER_TEMP/notary"
+          (umask 077 && printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH")
+          unset APPLE_API_KEY_P8
+          cargo run -q --locked -j 4 -p keitora-bundle -- --jobs 4 --sidecar-dir sidecar
+
+      # The three Mac files, flat, under the names the Tauri updater looks for, checked with the app's embedded key.
+      - name: Collect and check the Mac release files
+        id: collect
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          src="target/keitora-bundle/$VERSION"
+          out="$RUNNER_TEMP/keitora-macos"
+          mkdir -p "$out"
+          for f in "Keitora_${VERSION}_aarch64.dmg" Keitora.app.tar.gz Keitora.app.tar.gz.sig; do
+            [ -f "$src/$f" ] || { echo "Missing release file: $src/$f" >&2; exit 1; }
+            cp "$src/$f" "$out/"
+          done
+          cargo run -q --locked -p keitora-bundle -- check-release "$out" "$VERSION" --platform macos
+          yarn --silent tsx scripts/release-version.ts --check-release "$out" --version "$VERSION" --platform macos
+          echo "dir=$out" >> "$GITHUB_OUTPUT"
+          echo "dmg=$out/Keitora_${VERSION}_aarch64.dmg" >> "$GITHUB_OUTPUT"
+
+      # Notarization must have happened: the DMG carries a stapled ticket and Gatekeeper accepts it.
+      - name: Check the DMG is notarized
+        env:
+          DMG: ${{ steps.collect.outputs.dmg }}
+        run: |
+          set -euo pipefail
+          xcrun stapler validate "$DMG"
+          spctl --assess --type open --context context:primary-signature --verbose "$DMG"
+
+      # Installed copies reject a signature from any other key than the committed one.
+      - name: Check the updater signature's key
+        env:
+          SIG: ${{ steps.collect.outputs.dir }}/Keitora.app.tar.gz.sig
+        run: yarn --silent tsx scripts/check-updater-sig.ts "$SIG"
+
+      # Only a tag push's artifact is named keitora-macos, the name publish downloads.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event_name == 'push' && 'keitora-macos' || 'keitora-macos-trial' }}
+          path: ${{ steps.collect.outputs.dir }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Delete the signing keychain
+        if: always()
+        run: |
+          if [ -n "${KEITORA_KEYCHAIN:-}" ] && [ -e "$KEITORA_KEYCHAIN" ]; then
+            security delete-keychain "$KEITORA_KEYCHAIN"
+          fi
+
+  # Publishes only on a tag push (a manual dispatch on a tag never publishes). Both platforms must have been built,
+  # signed and checked: the explicit result checks keep it strict, so a tag whose Mac or Windows job failed publishes
+  # nothing (re-run the failed jobs on that tag). Before uploading it checks all five files together.
   publish:
-    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.version.result == 'success' && needs.windows-release.result == 'success' }}
-    needs: [version, windows-release]
+    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.version.result == 'success' && needs.windows-release.result == 'success' && needs.macos-release.result == 'success' }}
+    needs: [version, windows-release, macos-release]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          key-prefix: cargo-release
+
+      - uses: ./.github/actions/setup-node-yarn
+
       - uses: actions/download-artifact@v8
         with:
           name: keitora-windows
           path: windows
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: keitora-macos
+          path: macos
+
+      # The whole release in one flat folder, checked with the app's embedded updater key.
+      - name: Check all five release files together
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          all="$RUNNER_TEMP/all"
+          mkdir -p "$all"
+          cp windows/* macos/* "$all/"
+          yarn --silent tsx scripts/release-version.ts --check-release "$all" --version "$VERSION" --platform all
+          cargo run -q --locked -p keitora-bundle -- check-release "$all" "$VERSION" --platform all
+
       - name: Create or update the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          # The installer, plus the signature the in-app updater verifies.
+          # The Windows installer, the Mac DMG and update archive, and the signatures the in-app updater verifies.
           files=(
             windows/Keitora_*_x64-setup.exe
             windows/Keitora_*_x64-setup.exe.sig
+            macos/Keitora_*_aarch64.dmg
+            macos/Keitora.app.tar.gz
+            macos/Keitora.app.tar.gz.sig
           )
-          if [ "${#files[@]}" -ne 2 ]; then
-            echo "Expected exactly two release files, found: ${files[*]}" >&2
+          if [ "${#files[@]}" -ne 5 ]; then
+            echo "Expected exactly five release files, found: ${files[*]}" >&2
             exit 1
           fi
           for f in "${files[@]}"; do
             [ -f "$f" ] || { echo "Missing release file: $f" >&2; exit 1; }
           done
           # Published, not a prerelease, and marked latest: GitHub's "latest release" is what every installed copy's
-          # updater reads. A re-run of a tag whose release already exists replaces the assets instead of failing, and
+          # updater reads. Its notes are packaging/release-notes.md (what the Mac update ends, and the risk of going
+          # back to the old app), then GitHub's generated notes. A re-run of a tag whose release already exists replaces the assets instead of failing, and
           # makes sure it is published and latest (a release someone drafted by hand would otherwise stay invisible).
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit "$TAG" --latest --draft=false --prerelease=false --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" "${files[@]}" --title "$TAG" --latest --generate-notes --verify-tag --repo "$GITHUB_REPOSITORY"
+            gh release create "$TAG" "${files[@]}" --title "$TAG" --latest --notes-file packaging/release-notes.md --generate-notes --verify-tag --repo "$GITHUB_REPOSITORY"
           fi

@@ -170,6 +170,15 @@ pub fn bind_keys(cx: &mut App) {
         chord("ctrl-v"),
         chord("ctrl-shift-v"),
     ]);
+    // On a Mac, Cmd+C and Cmd+V are the menu's Copy and Paste, which a terminal handles
+    // itself (never as keys for the shell: Ctrl+C stays the interrupt).
+    if cfg!(target_os = "macos") {
+        use gpui_kit::component::input::{Copy, Paste};
+        cx.bind_keys([
+            KeyBinding::new("cmd-c", Copy, ctx),
+            KeyBinding::new("cmd-v", Paste, ctx),
+        ]);
+    }
     search::bind_keys(cx);
 }
 
@@ -493,6 +502,24 @@ impl Focusable for TerminalPane {
     }
 }
 
+/// The fonts a terminal falls back to for a character its own font lacks, in order. On a
+/// Mac the system adds its own list after these.
+pub fn terminal_fallbacks(mac: bool) -> &'static [&'static str] {
+    if mac {
+        &[
+            "SF Mono",
+            "Menlo",
+            "Monaco",
+            "PingFang SC",
+            "Hiragino Sans",
+            "Apple SD Gothic Neo",
+            "Apple Color Emoji",
+        ]
+    } else {
+        &["Cascadia Mono", "Consolas"]
+    }
+}
+
 impl TerminalPane {
     pub fn new(
         lane: impl Into<String>,
@@ -501,10 +528,12 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut font = font(MONO_FONT);
-        font.fallbacks = Some(FontFallbacks::from_fonts(vec![
-            "Cascadia Mono".to_string(),
-            "Consolas".to_string(),
-        ]));
+        font.fallbacks = Some(FontFallbacks::from_fonts(
+            terminal_fallbacks(cfg!(target_os = "macos"))
+                .iter()
+                .map(|n| n.to_string())
+                .collect(),
+        ));
         let lane: String = lane.into();
         let session_watch =
             source
@@ -1603,6 +1632,35 @@ impl TerminalPane {
         }
     }
 
+    /// The menu's Copy (Cmd+C on a Mac): the selection, if there is one. Never a key for
+    /// the shell. Anything else inside the pane (the search field) copies for itself.
+    fn on_menu_copy(
+        &mut self,
+        _: &gpui_kit::component::input::Copy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.terminal_has_keys(window) {
+            cx.propagate();
+            return;
+        }
+        self.copy_selection(cx);
+    }
+
+    /// The menu's Paste (Cmd+V on a Mac): the clipboard, as Ctrl+V pastes on Windows.
+    fn on_menu_paste(
+        &mut self,
+        _: &gpui_kit::component::input::Paste,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.terminal_has_keys(window) {
+            cx.propagate();
+            return;
+        }
+        self.paste_clipboard(cx);
+    }
+
     // ── Paste and drop ───────────────────────────────────────────────────────
 
     /// Paste what the clipboard holds: text, else an image saved as a clip file (its
@@ -2210,6 +2268,10 @@ impl Render for TerminalPane {
             .on_action(cx.listener(Self::on_find_newer))
             .on_action(cx.listener(Self::on_close_search))
             .on_action(cx.listener(Self::on_copy_hit))
+            .when(cfg!(target_os = "macos"), |d| {
+                d.on_action(cx.listener(Self::on_menu_copy))
+                    .on_action(cx.listener(Self::on_menu_paste))
+            })
             .on_scroll(cx.listener(Self::on_scroll))
             .on_drop(
                 cx.listener(|p, paths: &ExternalPaths, window, cx| p.drop_paths(paths, window, cx)),
@@ -2334,6 +2396,25 @@ impl EntityInputHandler for TerminalPane {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_system_has_its_own_fallback_fonts() {
+        assert_eq!(
+            super::terminal_fallbacks(false),
+            ["Cascadia Mono", "Consolas"]
+        );
+        let mac = super::terminal_fallbacks(true);
+        assert_eq!(mac.first(), Some(&"SF Mono"));
+        for name in [
+            "Menlo",
+            "PingFang SC",
+            "Hiragino Sans",
+            "Apple SD Gothic Neo",
+        ] {
+            assert!(mac.contains(&name), "{name}");
+        }
+        assert_eq!(mac.last(), Some(&"Apple Color Emoji"));
+    }
+
     use super::*;
 
     #[test]

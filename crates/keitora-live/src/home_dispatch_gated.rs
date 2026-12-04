@@ -2,11 +2,11 @@
 //! as the app's own live shell server (`Server::live`, as the app's real-projects
 //! host builds it), over a Test home's registry (no Test home root, so the backend treats it
 //! as real projects). The lane's pane
-//! is a plain cmd shell:
+//! is a plain shell (cmd, or zsh on a Mac):
 //!
 //! - with nothing running in it, a dispatch is reserved and queued, and nothing is typed;
 //! - once an agent runs in it (our own `keitora-fake-agents`, copied as the worktree's
-//!   `claude.exe` and started by typing its path into the shell, as a user types `claude`),
+//!   `claude` and started by typing its path into the shell, as a user types `claude`),
 //!   the dispatch line and its Enter reach the agent's input;
 //! - a CLI dispatch request is taken only for a lane whose pane runs an agent: requests for
 //!   two bare-shell lanes keep their rows exactly as filed, with nothing reserved or logged;
@@ -15,8 +15,8 @@
 //!   reports itself idle to the server and turned bracketed paste on) reads it as one
 //!   bracketed block, then Enter.
 //!
-//! Runs only with `KEITORA_TEST_HERDR_BIN` naming a built `keitora-herdr.exe` (with its
-//! `conpty\` folder beside it), and skips with a note otherwise. The live gate reads a fake
+//! Runs only with `KEITORA_TEST_HERDR_BIN` naming a built `keitora-herdr` (on Windows with
+//! its `conpty\` folder beside it), and skips with a note otherwise. The live gate reads a fake
 //! live machine (a healthy live herdr with no panes): the user's own herdr is never read,
 //! started or touched. Everything else is in temp folders (`KEITORA_HOME` and
 //! `KEITORA_CONFIG_HOME` included); the server starts from an env with no inherited
@@ -47,6 +47,12 @@ use keitora_test_home::LiveHomes;
 const BIN_ENV: &str = "KEITORA_TEST_HERDR_BIN";
 const BANNER: &str = "keitora fake agent: claude ready";
 const WAIT: Duration = Duration::from_secs(20);
+/// Enter as the fake agent reads it: a Unix terminal in line mode turns its `\r` into `\n`.
+const ENTER: &[u8] = if cfg!(unix) { b"\n" } else { b"\r" };
+/// What the panes' shell quotes a path with.
+const QUOTE: char = if cfg!(unix) { '\'' } else { '"' };
+/// What the panes' shell's prompt holds.
+const PROMPT: char = if cfg!(unix) { '%' } else { '>' };
 const PROJECT: &str = "proj-core";
 const KEY: &str = "proj";
 const MAIN: &str = "proj";
@@ -157,7 +163,20 @@ fn start() -> Option<Rig> {
 
     // The app's own live shell server, from the Test home's launch env: no inherited
     // herdr variable, and no home of this machine's.
-    let vars = sb.launch_env().expect("the Test home's launch env");
+    #[allow(unused_mut)] // only a Mac adds to it
+    let mut vars = sb.launch_env().expect("the Test home's launch env");
+    // A Mac's server needs a shell and an exact `PATH`; no login shell is asked for either.
+    #[cfg(windows)]
+    let login_path = None;
+    #[cfg(not(windows))]
+    let login_path = {
+        vars.retain(|(k, _)| k != "SHELL");
+        vars.push(("SHELL".into(), "/bin/zsh".into()));
+        let path = vars.iter().find(|(k, _)| k == "PATH");
+        Some(crate::login_env::LoginPath::own(
+            path.map(|(_, v)| v.clone()),
+        ))
+    };
     let pane_vars = shell
         .pane_vars
         .clone()
@@ -174,6 +193,7 @@ fn start() -> Option<Rig> {
         app_dir: None,
         update_home: None,
         cli_dir: None,
+        login_path,
     };
     let gate = || Ok(LiveGate::new(Arc::new(FakeLive::with_panes(Vec::new()))));
     let server = Arc::new(
@@ -211,7 +231,10 @@ impl Rig {
             .expect("the shell is bound")
             .pane_id;
         assert!(
-            until(|| self.server.read(&pane, 20).is_ok_and(|s| s.contains('>'))),
+            until(|| self
+                .server
+                .read(&pane, 20)
+                .is_ok_and(|s| s.contains(PROMPT))),
             "the shell never prompted:\n{}",
             self.screen(&pane)
         );
@@ -227,9 +250,9 @@ impl Rig {
     /// The user starts an agent in `pane`'s shell (our fake, as the worktree's `claude`),
     /// and the server's process list catches up with it.
     fn start_agent(&self, pane: &str) {
-        let claude = self.sb.bin().join("claude.exe");
+        let claude = self.sb.bin().join(keitora_test_home::exe_name("claude"));
         self.server
-            .send_text(pane, &format!("\"{}\"", claude.display()))
+            .send_text(pane, &format!("{QUOTE}{}{QUOTE}", claude.display()))
             .unwrap();
         self.server.send_keys(pane, "Enter").unwrap();
         assert!(
@@ -254,7 +277,7 @@ impl Rig {
 
     /// Whether the agent's input log holds `line` and its Enter.
     fn agent_read(&self, line: &str) -> bool {
-        let want: Vec<u8> = [line.as_bytes(), b"\r"].concat();
+        let want: Vec<u8> = [line.as_bytes(), ENTER].concat();
         std::fs::read_to_string(self.sb.bin().join("claude.input"))
             .map(|log| unhex(&log).windows(want.len()).any(|w| w == want))
             .unwrap_or(false)
@@ -313,7 +336,7 @@ fn a_real_projects_drive_send_reaches_the_agent_as_one_bracketed_paste() {
         std::fs::read_to_string(&input)
             .map(|log| {
                 let bytes = unhex(&log);
-                bytes.windows(want.len()).any(|w| w == want) && bytes.ends_with(b"\r")
+                bytes.windows(want.len()).any(|w| w == want) && bytes.ends_with(ENTER)
             })
             .unwrap_or(false)
     });

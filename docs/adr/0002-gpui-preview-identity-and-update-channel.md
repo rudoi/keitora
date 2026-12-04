@@ -70,4 +70,12 @@ same `v*` releases for its own updates. The details, and what is deferred, are i
   survive the upgrade.
 - Tauri-updater compatibility is proved by the frozen oracle in `tools/keitora-bundle`
   (`tests/tauri_updater.rs`).
-- macOS releases are paused until the app has a macOS release of its own.
+
+**Amendment (Mac release).**
+- A release now carries five files: `Keitora_<v>_x64-setup.exe` and its `.sig`,
+  `Keitora_<v>_aarch64.dmg`, and `Keitora.app.tar.gz` and its `.sig`.
+- The Mac update file is `Keitora.app.tar.gz`, with no version in its name, as the Tauri updater
+  looks for it. Installed Tauri copies on a Mac update into the new app through it.
+- A release publishes only when both platforms built, so a Mac copy is never shown a release
+  without its file.
+- This supersedes the earlier line that macOS releases were paused.

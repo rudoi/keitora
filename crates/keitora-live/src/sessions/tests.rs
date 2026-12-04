@@ -1,34 +1,34 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_surfaces::Settings as _;
 use keitora_surfaces::{Events as _, Projects as _, Sessions as _, Tasks as _};
 use std::sync::Arc;
 
 use futures::executor::block_on;
 use keitora_surfaces::contract::World;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_surfaces::drive::DriveSwapAsk;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_surfaces::drive::SwapReport;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_surfaces::AgentPresence;
 use keitora_surfaces::BackendError;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_surfaces::SessionState;
 use keitora_surfaces::{DaemonState, RecoveryPhase};
 use keitora_tasks::UserConfig;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::Duration;
 
 use super::fake::FakeHost;
 use super::*;
 use crate::opener::RecordingOpener;
 use crate::real::{Home, Live};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::test_util::eventually;
 use keitora_test_home::{FakeSource, TempHome, TestHome};
 
-const P: &str = "proj-core";
-const W: &str = "alpha";
+pub(super) const P: &str = "proj-core";
+pub(super) const W: &str = "alpha";
 
 /// A scratch folder a test may fill, and a standard Test home with no agent CLIs in its
 /// `bin` yet.
@@ -39,7 +39,7 @@ fn bare_test_home() -> (tempfile::TempDir, TempHome) {
 
 /// [`bare_test_home`] with the fake agent CLIs in the Test home's `bin` (inert placeholders:
 /// the sessions run on a fake host, so nothing is ever spawned).
-fn test_home() -> (tempfile::TempDir, TempHome) {
+pub(super) fn test_home() -> (tempfile::TempDir, TempHome) {
     let (tmp, sb) = bare_test_home();
     sb.install_fake_agents(FakeSource::Placeholder).unwrap();
     (tmp, sb)
@@ -58,14 +58,14 @@ fn home_tuning(sb: &TestHome, home: &Home, tuning: SessionTuning) -> SessionTuni
 }
 
 /// The claude fake a launch in `sb` runs.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn claude(sb: &TestHome) -> std::path::PathBuf {
     pane_io::cli_exe(&sb.bin(), keitora_tasks::CliKind::Claude)
 }
 
 /// Set `sb`'s worktree `wt` of the project registered as `key` to run `cli`, with `id` as
 /// its registry conversation for `cli` (`None`: the ids kept), as a switch persists it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn switch_lane(sb: &TestHome, key: &str, wt: &str, cli: keitora_tasks::CliKind, id: Option<&str>) {
     use keitora_tasks::{FieldIntent, ProviderIds};
     let view = crate::registry_view::RegistryView::at(sb.registry());
@@ -79,7 +79,7 @@ fn switch_lane(sb: &TestHome, key: &str, wt: &str, cli: keitora_tasks::CliKind, 
         .unwrap();
 }
 
-fn backend(sb: &TestHome, host: &Arc<FakeHost>) -> Live {
+pub(super) fn backend(sb: &TestHome, host: &Arc<FakeHost>) -> Live {
     let home = home_of(sb);
     let tuning = home_tuning(sb, &home, fake::quick_tuning(Arc::default()));
     let b = crate::real::tests::quiet_sessions_tuned(
@@ -94,8 +94,8 @@ fn backend(sb: &TestHome, host: &Arc<FakeHost>) -> Live {
 }
 
 /// [`backend`] whose recovery runs with `tuning`.
-#[cfg(windows)]
-fn backend_tuned(sb: &TestHome, host: &Arc<FakeHost>, tuning: SessionTuning) -> Live {
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn backend_tuned(sb: &TestHome, host: &Arc<FakeHost>, tuning: SessionTuning) -> Live {
     let home = home_of(sb);
     let tuning = home_tuning(sb, &home, tuning);
     let b = crate::real::tests::quiet_sessions_tuned(
@@ -110,8 +110,8 @@ fn backend_tuned(sb: &TestHome, host: &Arc<FakeHost>, tuning: SessionTuning) -> 
 
 /// Quick recovery that waits out an hour's backoff after a death: the server stays down
 /// until the user restarts it.
-#[cfg(windows)]
-fn waiting_tuning() -> SessionTuning {
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn waiting_tuning() -> SessionTuning {
     SessionTuning {
         recovery: Some(keitora_core::recovery::machine::RecoveryParams {
             backoff: vec![std::time::Duration::from_secs(60 * 60)],
@@ -129,6 +129,51 @@ fn phase(b: &Live) -> RecoveryPhase {
 
 fn unavailable<T: std::fmt::Debug>(r: Result<T, BackendError>) -> bool {
     matches!(r, Err(BackendError::Unavailable(_)))
+}
+
+/// Panes whose shell can't start an agent: a launch and a Restart open a plain shell and say
+/// why, keeping the conversation; a launch that must start the agent opens nothing.
+#[test]
+fn a_shell_that_starts_no_agent_opens_plain_with_a_message() {
+    let (_tmp, sb) = test_home();
+    let host = Arc::new(FakeHost::default());
+    let b = backend(&sb, &host);
+    let why = "the pane's shell dash can't start an agent";
+    *keitora_core::locks::lock(&host.no_agent_shell) = Some(why.into());
+    let mut rx = b.subscribe();
+    let mut notices = || {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let keitora_surfaces::Event::PlainShellNotice {
+                project,
+                worktree,
+                why,
+            } = e
+            {
+                assert_eq!((project.as_str(), worktree.as_str()), (P, W));
+                out.push(why);
+            }
+        }
+        out
+    };
+    block_on(b.session_launch(P, W, false)).unwrap();
+    assert_eq!(notices(), [why]);
+    for fresh in [false, true] {
+        block_on(b.session_restart(P, W, fresh)).unwrap();
+        assert_eq!(notices(), [why]);
+    }
+    assert!(host.runs().is_empty(), "{:?}", host.calls());
+    let se = b.sessions_for_test().unwrap();
+    let key = SessionKey {
+        project: P.into(),
+        worktree: W.into(),
+    };
+    assert_eq!(se.resume_store().row(&key), None, "no resume row");
+    host.clear();
+    let must = se.launch_agent(b.state(), P, W, true, false);
+    assert_eq!(must, Err(BackendError::Unavailable(why.into())));
+    assert!(host.attempts().is_empty(), "{:?}", host.attempts());
+    assert!(notices().is_empty());
 }
 
 /// Every action on a herdr server, by name, with its result reduced to `Unavailable` or
@@ -174,7 +219,7 @@ fn without_a_host_every_session_action_is_refused() {
     assert!(!sb.herdr_home().join(flags::FILE).exists());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_server_that_is_not_the_test_home_s_is_refused_with_no_call() {
     let (_tmp, sb) = test_home();
@@ -262,7 +307,7 @@ fn a_name_two_registry_keys_resolve_to_is_refused() {
 
 /// A launch runs the worktree's CLI from the home's agents folder in a pane carrying the
 /// home's pane env.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_launch_runs_the_cli_in_the_worktree_with_the_home_s_pane_env() {
     let (_tmp, sb) = test_home();
@@ -321,7 +366,7 @@ fn a_launch_runs_the_cli_in_the_worktree_with_the_home_s_pane_env() {
     assert_eq!(row.pid, None);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn terminate_persists_the_flag_before_closing_the_pane() {
     let (_tmp, sb) = test_home();
@@ -346,7 +391,7 @@ fn terminate_persists_the_flag_before_closing_the_pane() {
     assert!(b.session_map().unwrap().get("proj", W).is_none());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn restart_is_refused_when_terminated_and_launch_clears_the_flag() {
     let (_tmp, sb) = test_home();
@@ -377,7 +422,7 @@ fn restart_is_refused_when_terminated_and_launch_clears_the_flag() {
 }
 
 /// `W`'s hook row in `sb`'s `proj` store (`None`: none).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn hook_state(sb: &TestHome) -> Option<String> {
     keitora_tasks::LocalStore::open_read_only(&sb.task_db("proj").to_string_lossy())
         .unwrap()
@@ -392,7 +437,7 @@ fn hook_state(sb: &TestHome) -> Option<String> {
 /// hook row, then runs the agent: while the new pane is made the old one and its row are
 /// as they were, and a create the server refuses leaves both. Windows-only: a live agent's
 /// path must be a drive path, so a launch elsewhere is refused before any pane is made.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_relaunch_creates_the_new_pane_before_closing_the_old_one() {
     let (_tmp, sb) = test_home();
@@ -436,7 +481,7 @@ fn a_relaunch_creates_the_new_pane_before_closing_the_old_one() {
     assert_eq!(hook_state(&sb).as_deref(), Some("offline"));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn stop_all_closes_only_the_session_panes_and_keeps_terminated_flags() {
     let (_tmp, sb) = test_home();
@@ -459,7 +504,7 @@ fn stop_all_closes_only_the_session_panes_and_keeps_terminated_flags() {
     assert!(b.session_map().unwrap().is_empty());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn daemon_shutdown_stops_the_server_and_keeps_the_flags_for_its_next_start() {
     let (_tmp, sb) = test_home();
@@ -495,7 +540,7 @@ fn daemon_shutdown_stops_the_server_and_keeps_the_flags_for_its_next_start() {
 // ---- resume -----------------------------------------------------------------------
 
 /// Flags as a previous run left them.
-fn seed_flags(sb: &TestHome, entries: &[(&str, &str, Flag)]) {
+pub(super) fn seed_flags(sb: &TestHome, entries: &[(&str, &str, Flag)]) {
     FlagStore::open(&sb.herdr_home())
         .0
         .update(|f| {
@@ -511,7 +556,7 @@ const LIVE: Flag = Flag {
     terminated: false,
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_start_relaunches_the_live_sessions_and_never_the_terminated() {
     let (_tmp, sb) = test_home();
@@ -556,7 +601,7 @@ fn a_start_relaunches_the_live_sessions_and_never_the_terminated() {
     assert!(f.get("proj", "proj").terminated);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_session_that_no_longer_resolves_is_skipped_and_the_rest_resume() {
     let (_tmp, sb) = test_home();
@@ -613,7 +658,7 @@ fn without_a_host_nothing_resumes() {
 
 /// A session launched on `host`, then the app quits leaving the server running: the
 /// session's binding as the quit left it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn launched_then_quit(sb: &TestHome, host: &Arc<FakeHost>) -> Binding {
     let b = backend(sb, host);
     let gen = block_on(b.session_launch(P, W, false)).unwrap();
@@ -633,7 +678,7 @@ fn launched_then_quit(sb: &TestHome, host: &Arc<FakeHost>) -> Binding {
     bound
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn restart_adopts_panes_recorded_in_flags() {
     let (_tmp, sb) = test_home();
@@ -670,7 +715,7 @@ fn restart_adopts_panes_recorded_in_flags() {
     );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn lost_pane_falls_back_to_new_generation() {
     let (_tmp, sb) = test_home();
@@ -707,7 +752,7 @@ fn lost_pane_falls_back_to_new_generation() {
     assert_ne!(resumed.pane_id, after.pane_id);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn the_overlay_reads_launched_lanes_and_leaves_the_rest_as_hooks_wrote_them() {
     let (_tmp, sb) = test_home();
@@ -751,7 +796,7 @@ fn the_overlay_reads_launched_lanes_and_leaves_the_rest_as_hooks_wrote_them() {
 }
 
 /// `key`'s overview rows: (worktree, state, agent).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn overview_rows(b: &Live, key: &str) -> Vec<(String, SessionState, Option<AgentPresence>)> {
     block_on(b.projects_overview())
         .unwrap()
@@ -764,7 +809,7 @@ fn overview_rows(b: &Live, key: &str) -> Vec<(String, SessionState, Option<Agent
         .collect()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_failed_reset_creates_no_pane_and_settles_the_map() {
     let (_tmp, sb) = test_home();
@@ -794,7 +839,7 @@ fn a_failed_reset_creates_no_pane_and_settles_the_map() {
     assert!(map.get("other-proj", "other-proj").is_none());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_running_lane_whose_task_db_is_gone_still_shows_in_the_overview() {
     let (_tmp, sb) = test_home();
@@ -829,20 +874,20 @@ fn a_running_lane_whose_task_db_is_gone_still_shows_in_the_overview() {
 
 /// A backend whose host plays Claude over the Test home's own Claude home (each fresh start
 /// writes a transcript there).
-#[cfg(windows)]
-fn on_transcripts(sb: &TestHome) -> (Live, Arc<FakeHost>) {
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn on_transcripts(sb: &TestHome) -> (Live, Arc<FakeHost>) {
     let host = Arc::new(FakeHost::with_claude_projects(claude_projects(sb)));
     let b = backend(sb, &host);
     (b, host)
 }
 
-#[cfg(windows)]
-fn claude_projects(sb: &TestHome) -> std::path::PathBuf {
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn claude_projects(sb: &TestHome) -> std::path::PathBuf {
     sb.user().join(".claude").join("projects")
 }
 
 /// The resume store's key of `P`/`W`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn resume_key() -> SessionKey {
     SessionKey {
         project: P.into(),
@@ -851,20 +896,20 @@ fn resume_key() -> SessionKey {
 }
 
 /// `W`'s folder, as its launch's create saw it.
-#[cfg(windows)]
-fn worktree_dir(b: &Live) -> std::path::PathBuf {
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn worktree_dir(b: &Live) -> std::path::PathBuf {
     b.session_map().unwrap().get("proj", W).unwrap().cwd
 }
 
 /// The `n`th transcript a fresh Claude start writes on the fake host.
-#[cfg(windows)]
-fn fake_conversation(n: u32) -> String {
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn fake_conversation(n: u32) -> String {
     format!("00000000-0000-4000-8000-{n:012}")
 }
 
 /// Write `<id>.jsonl` in `cwd`'s transcript folder, modified `secs` from now.
-#[cfg(windows)]
-fn write_transcript(sb: &TestHome, cwd: &std::path::Path, id: &str, secs: u64) {
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn write_transcript(sb: &TestHome, cwd: &std::path::Path, id: &str, secs: u64) {
     let dir = claude_projects(sb)
         .join(keitora_core::transfer::transcript::encoded_cwd_dir_name(cwd).unwrap());
     std::fs::create_dir_all(&dir).unwrap();
@@ -880,7 +925,7 @@ fn write_transcript(sb: &TestHome, cwd: &std::path::Path, id: &str, secs: u64) {
 }
 
 /// `W`'s stored (id, cleared id).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn stored(b: &Live) -> (Option<String>, Option<String>) {
     let row = b
         .sessions_for_test()
@@ -892,7 +937,7 @@ fn stored(b: &Live) -> (Option<String>, Option<String>) {
 }
 
 /// The resume notices in `events`, as (outcome, fell back).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn notices(events: &[keitora_surfaces::Event]) -> Vec<(keitora_surfaces::ResumeOutcome, bool)> {
     events
         .iter()
@@ -912,7 +957,7 @@ fn notices(events: &[keitora_surfaces::Event]) -> Vec<(keitora_surfaces::ResumeO
 }
 
 /// The last agent run that reached the host, without its pane.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn last_run(host: &FakeHost) -> String {
     let run = host.runs().pop().unwrap();
     run.split_once(' ')
@@ -924,7 +969,7 @@ fn last_run(host: &FakeHost) -> String {
         .to_string()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn claude_line(sb: &TestHome, tail: &str) -> String {
     let exe = claude(sb).display().to_string();
     if tail.is_empty() {
@@ -938,7 +983,7 @@ fn claude_line(sb: &TestHome, tail: &str) -> String {
 /// compiled fake), fresh while the Test home's own brain folder doesn't hold the registry's
 /// conversation; once it does, a Restart resumes it with `--conversation <id>`, and a Fresh
 /// starts new again.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_test_home_antigravity_lane_launches_its_fake_and_resumes_its_conversation() {
     use keitora_tasks::CliKind;
@@ -967,7 +1012,7 @@ fn a_test_home_antigravity_lane_launches_its_fake_and_resumes_its_conversation()
     assert_eq!(last_run(&host), agy, "fresh");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_restart_resumes_the_conversation_the_launch_started() {
     use keitora_surfaces::ResumeOutcome;
@@ -996,7 +1041,7 @@ fn a_restart_resumes_the_conversation_the_launch_started() {
     assert_eq!(stored(&b), (Some(first), None));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn fresh_clears_the_conversation_and_the_next_restart_resumes_the_new_one() {
     use keitora_surfaces::ResumeOutcome;
@@ -1022,7 +1067,7 @@ fn fresh_clears_the_conversation_and_the_next_restart_resumes_the_new_one() {
 }
 
 /// A fresh launch (not only a restart) starts anew too.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_fresh_launch_starts_anew() {
     let (_tmp, sb) = test_home();
@@ -1036,7 +1081,7 @@ fn a_fresh_launch_starts_anew() {
 
 /// After `/clear` the worktree's newest transcript is the new conversation: a fresh start
 /// clears that one, not the conversation the launch began.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_clear_command_then_fresh_clears_the_newest_conversation() {
     let (_tmp, sb) = test_home();
@@ -1054,7 +1099,7 @@ fn a_clear_command_then_fresh_clears_the_newest_conversation() {
 
 /// The known edge: a fresh start whose conversation wrote no transcript yet leaves only
 /// the old one, cleared and never taken back, so the next restart continues the newest.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_restart_before_the_fresh_conversation_wrote_a_transcript_continues() {
     use keitora_surfaces::ResumeOutcome;
@@ -1079,7 +1124,7 @@ fn a_restart_before_the_fresh_conversation_wrote_a_transcript_continues() {
 }
 
 /// A stored id too long to type continues instead.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_stored_id_over_64_bytes_continues() {
     use keitora_surfaces::ResumeOutcome;
@@ -1126,17 +1171,17 @@ fn a_live_lane_launch_touches_no_resume_row() {
 
 // ---- the server going by itself, and reads that never wait -----------------------
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_surfaces::contract::{drain, drain_told};
 
 /// How long a test here waits for what a thread of its own hears (an exit), and how often
 /// it looks.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const WAIT: Duration = Duration::from_secs(5);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const POLL: Duration = Duration::from_millis(10);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_server_that_exits_by_itself_reads_down_and_its_sessions_go() {
     use keitora_surfaces::Event;
@@ -1177,7 +1222,7 @@ fn a_server_that_exits_by_itself_reads_down_and_its_sessions_go() {
 
 /// The rail reads the server once when it opens; the poll keeps its dock and the quit
 /// question's session count current from then on (the dock's own tests cover its cadence).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn each_poll_tells_the_dock_the_servers_session_count_and_stats() {
     use keitora_surfaces::Event;
@@ -1218,7 +1263,7 @@ fn each_poll_tells_the_dock_the_servers_session_count_and_stats() {
         "the launched session is counted: {ev:?}"
     );
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_shutdown_is_not_an_exit_and_an_old_exit_changes_nothing() {
     let (_tmp, sb) = test_home();
@@ -1240,7 +1285,7 @@ fn a_shutdown_is_not_an_exit_and_an_old_exit_changes_nothing() {
     assert!(b.session_map().unwrap().get("proj", W).is_some());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn the_daemon_reads_answer_while_a_session_action_runs() {
     let (_tmp, sb) = test_home();
@@ -1266,7 +1311,7 @@ fn the_daemon_reads_answer_while_a_session_action_runs() {
     assert_eq!(launching.join().unwrap().unwrap(), 1);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_refused_restart_tells_the_pane_source_at_once() {
     let (_tmp, sb) = test_home();
@@ -1290,7 +1335,7 @@ fn a_refused_restart_tells_the_pane_source_at_once() {
     assert_eq!(map.get("proj", W).unwrap().gen, 1);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_broken_flag_file_never_fails_an_action() {
     let (_tmp, sb) = test_home();
@@ -1316,7 +1361,7 @@ fn host_with_agent(dir: &std::path::Path) -> (FakeHost, HostPane, std::path::Pat
     let host = FakeHost::default();
     host.start().unwrap();
     let pane = host.create(dir, &[], None).unwrap();
-    let exe = dir.join("claude.exe");
+    let exe = dir.join(keitora_test_home::exe_name("claude"));
     host.run_agent(&pane, &exe, AgentArgs::none()).unwrap();
     (host, pane, exe)
 }
@@ -1347,7 +1392,7 @@ fn the_window_sees_a_pane_leave_and_never_takes_a_failed_list_for_one() {
     let tmp = tempfile::TempDir::new().unwrap();
     let host = FakeHost::default();
     host.start().unwrap();
-    let exe = tmp.path().join("claude.exe");
+    let exe = tmp.path().join(keitora_test_home::exe_name("claude"));
     *keitora_core::locks::lock(&host.exit_after_lists) = Some(1);
     let leaving = host.create(tmp.path(), &[], None).unwrap();
     host.run_agent(&leaving, &exe, AgentArgs::none()).unwrap();
@@ -1365,7 +1410,9 @@ fn the_window_sees_a_pane_leave_and_never_takes_a_failed_list_for_one() {
 
 /// A `.cmd` shim never runs as itself: it is seen once a process other than the pane's
 /// shell runs, never by the shell alone nor by a list that names no shell; an `.exe` still
-/// needs its own image.
+/// needs its own image. Not on Linux: there the rules are Windows' while the fake's
+/// processes are Unix ones.
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_cmd_shim_is_seen_by_a_process_besides_the_shell_only() {
     use std::time::Duration;
@@ -1374,7 +1421,7 @@ fn a_cmd_shim_is_seen_by_a_process_besides_the_shell_only() {
     host.start().unwrap();
     let pane = host.create(tmp.path(), &[], None).unwrap();
     let cmd = tmp.path().join("claude.cmd");
-    let exe = tmp.path().join("claude.exe");
+    let exe = tmp.path().join(keitora_test_home::exe_name("claude"));
     let look =
         |exe: &std::path::Path| pane_io::wait_seen(&host, Some(&host), &pane, exe, Duration::ZERO);
     let fixed = |shell_pid, pids| {
@@ -1395,7 +1442,7 @@ fn a_cmd_shim_is_seen_by_a_process_besides_the_shell_only() {
 }
 
 /// The agent runs that reached the host, each without its pane, and the panes they ran in.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn runs_and_panes(host: &FakeHost) -> (Vec<String>, Vec<String>) {
     host.runs()
         .iter()
@@ -1407,8 +1454,8 @@ fn runs_and_panes(host: &FakeHost) -> (Vec<String>, Vec<String>) {
 }
 
 /// `W`'s transcript folder.
-#[cfg(windows)]
-fn transcript_dir(sb: &TestHome, b: &Live) -> std::path::PathBuf {
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn transcript_dir(sb: &TestHome, b: &Live) -> std::path::PathBuf {
     claude_projects(sb)
         .join(keitora_core::transfer::transcript::encoded_cwd_dir_name(&worktree_dir(b)).unwrap())
 }
@@ -1416,7 +1463,7 @@ fn transcript_dir(sb: &TestHome, b: &Live) -> std::path::PathBuf {
 /// A resume whose transcript went between the decision and the run exits at once; so does
 /// the continue after it (nothing left); the fresh start runs, on a pane of its own each
 /// time, and the notice says it fell back. The stored id stays.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_resume_whose_transcript_went_falls_back_to_continue_then_fresh() {
     use keitora_surfaces::ResumeOutcome;
@@ -1453,7 +1500,7 @@ fn a_resume_whose_transcript_went_falls_back_to_continue_then_fresh() {
 /// continue, the fresh one's pane gone at once) did not start: the error names the CLI,
 /// the last step's reason and every step tried, the last pane
 /// is closed and nothing is bound. The spawn-failed screen shows it as it is.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn an_agent_that_exits_at_every_step_did_not_start_naming_each_step() {
     use keitora_surfaces::launch_error::spawn_failed_copy;
@@ -1488,7 +1535,7 @@ fn an_agent_that_exits_at_every_step_did_not_start_naming_each_step() {
 
 /// A continue with nothing to continue (the stored id's transcript is gone, and the only
 /// file left goes before the run) starts fresh; the stored id is never cleared.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_continue_with_nothing_to_continue_falls_back_to_fresh_and_keeps_the_stored_id() {
     use keitora_surfaces::ResumeOutcome;
@@ -1516,7 +1563,7 @@ fn a_continue_with_nothing_to_continue_falls_back_to_fresh_and_keeps_the_stored_
 }
 
 /// An agent seen running that exits within the window falls back one step.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_resumed_agent_that_exits_within_the_window_falls_back_one_step() {
     use keitora_surfaces::ResumeOutcome;
@@ -1544,7 +1591,7 @@ fn a_resumed_agent_that_exits_within_the_window_falls_back_one_step() {
 /// A plain fresh launch is never watched: one list read (the seen check), no window. A
 /// watched window reads the list before it waits, so a single read proves none was watched
 /// (a wall-clock bound would only measure the machine's load).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn an_ordinary_fresh_launch_waits_no_window() {
     let (_tmp, sb) = test_home();
@@ -1558,7 +1605,7 @@ fn an_ordinary_fresh_launch_waits_no_window() {
 
 /// A fresh launch whose pane is already gone fails at once (no wait for the cap), never
 /// falling back.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_fresh_launch_whose_pane_is_gone_fails_at_once() {
     use std::time::Instant;
@@ -1585,7 +1632,7 @@ fn a_fresh_launch_whose_pane_is_gone_fails_at_once() {
 }
 
 /// The sessions and the state, for a quit check run on the test's thread.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn quit_parts(b: &Live) -> (Arc<Sessions>, Arc<crate::real::State>) {
     (
         Arc::clone(b.sessions_for_test().unwrap()),
@@ -1595,7 +1642,7 @@ fn quit_parts(b: &Live) -> (Arc<Sessions>, Arc<crate::real::State>) {
 
 /// An agent the user quit is forgotten and its live flag cleared, so no start resumes it;
 /// a later restart still comes back in its conversation.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn an_agent_the_user_quit_is_forgotten_and_not_resumed() {
     use keitora_surfaces::Event;
@@ -1629,7 +1676,7 @@ fn an_agent_the_user_quit_is_forgotten_and_not_resumed() {
 }
 
 /// A list that can't be read is never a quit.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_failed_list_read_is_never_a_quit() {
     let (_tmp, sb) = test_home();
@@ -1648,7 +1695,7 @@ fn a_failed_list_read_is_never_a_quit() {
 }
 
 /// A pane rebound, or a server changed, while the check read the list is not a quit.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_rebound_pane_or_a_new_server_is_not_a_quit() {
     let (_tmp, sb) = test_home();
@@ -1681,7 +1728,7 @@ fn a_rebound_pane_or_a_new_server_is_not_a_quit() {
 }
 
 /// A binding mid-launch is not looked at.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_pending_binding_is_not_a_quit() {
     let (_tmp, sb) = test_home();
@@ -1826,32 +1873,32 @@ fn a_live_lane_without_a_launchable_agent_is_never_restarted() {
 // ── Drive requests served on a running lane ──────────────────────────────────
 
 /// Where the drive helpers find the `proj` task store: a Test home's or a Test home's.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 trait ProjStore {
     fn proj_db(&self) -> std::path::PathBuf;
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl ProjStore for keitora_test_home::TestHome {
     fn proj_db(&self) -> std::path::PathBuf {
         self.task_db("proj")
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn drive_get(sb: &impl ProjStore, id: i64) -> keitora_tasks::DriveRequest {
     let local = keitora_tasks::LocalStore::open_read_only(&sb.proj_db().to_string_lossy()).unwrap();
     local.drive_request_get(id).unwrap().unwrap()
 }
 
 /// The Test home's `proj` store, writable, as the CLI opens it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn drive_store(sb: &impl ProjStore) -> keitora_tasks::LocalStore {
     #[allow(clippy::disallowed_methods)] // the sandbox's own DB, as the CLI writes it
     keitora_tasks::LocalStore::open(&sb.proj_db().to_string_lossy()).unwrap()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn file_kind(sb: &impl ProjStore, kind: &str, payload: serde_json::Value) -> i64 {
     drive_store(sb)
         .drive_request_add(kind, W, "proj", &payload, false)
@@ -1862,7 +1909,7 @@ fn file_kind(sb: &impl ProjStore, kind: &str, payload: serde_json::Value) -> i64
 // ── Drive swaps ──────────────────────────────────────────────────────────────
 
 /// File a swap to `to`, serve it, and wait for its ask (bounded).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn ask_swap(sb: &impl ProjStore, b: &Live, to: &str) -> (i64, DriveSwapAsk) {
     let mut rx = b.subscribe();
     let id = file_kind(sb, "swap", serde_json::json!({ "to": to }));
@@ -1884,7 +1931,7 @@ fn ask_swap(sb: &impl ProjStore, b: &Live, to: &str) -> (i64, DriveSwapAsk) {
 }
 
 /// Waits (bounded) until row `id` reads as `done` says.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn wait_row(
     sb: &impl ProjStore,
     id: i64,
@@ -1902,13 +1949,13 @@ fn wait_row(
 }
 
 /// Row `id` once resolved (applied or refused).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn swap_row(sb: &impl ProjStore, id: i64) -> keitora_tasks::DriveRequest {
     wait_row(sb, id, |r| r.status == "applied" || r.status == "refused")
 }
 
 /// Row `id` once it reads `status`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn row_reads(sb: &impl ProjStore, id: i64, status: &str) -> keitora_tasks::DriveRequest {
     wait_row(sb, id, |r| r.status == status)
 }
@@ -1945,7 +1992,7 @@ fn told(rx: &Told) -> Vec<keitora_core::recovery::machine::Event> {
     rx.try_iter().collect()
 }
 
-fn key(w: &str) -> SessionKey {
+pub(super) fn key(w: &str) -> SessionKey {
     SessionKey {
         project: P.into(),
         worktree: w.into(),
@@ -2219,19 +2266,19 @@ fn a_paused_recovery_refuses_launches_and_restarts_saying_so() {
 // The runner: each check on its own.
 
 /// Resume `w` as recovery's runner does, in the current generation.
-#[cfg(windows)]
-fn resume_as_runner(b: &Live, w: &str, mode: ResumeMode) -> Option<ResumeReport> {
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn resume_as_runner(b: &Live, w: &str, mode: ResumeMode) -> Option<ResumeReport> {
     let se = b.sessions_for_test().unwrap();
     se.resume_one(b.state(), &key(w), se.generation(), mode)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn outcome(r: Option<ResumeReport>) -> (ResumeOutcomeKind, bool) {
     let r = r.expect("not skipped");
     (r.outcome, r.load_related)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_resume_of_an_older_generation_is_skipped_and_touches_nothing() {
     let (_tmp, sb) = test_home();
@@ -2249,7 +2296,7 @@ fn a_resume_of_an_older_generation_is_skipped_and_touches_nothing() {
     assert!(se.map().is_empty());
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_terminated_or_quit_session_is_not_resumed() {
     let (_tmp, sb) = test_home();
@@ -2288,7 +2335,7 @@ fn a_terminated_or_quit_session_is_not_resumed() {
 }
 
 /// A session the user already started again (bound, or mid-launch) is left as it is.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_running_or_launching_session_is_already_running_and_left_alone() {
     let (_tmp, sb) = test_home();
@@ -2316,7 +2363,7 @@ fn a_running_or_launching_session_is_already_running_and_left_alone() {
 }
 
 /// A held session, and one that no longer resolves, fail without a launch.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_held_or_vanished_session_fails_without_a_launch() {
     let (_tmp, sb) = test_home();
@@ -2347,7 +2394,7 @@ fn a_held_or_vanished_session_fails_without_a_launch() {
 
 /// A stored resume comes back in the worktree's conversation; a fresh one clears the row
 /// first and starts anew.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_resume_comes_back_in_its_conversation_and_a_fresh_one_clears_it() {
     let (_tmp, sb) = test_home();
@@ -2369,7 +2416,7 @@ fn a_resume_comes_back_in_its_conversation_and_a_fresh_one_clears_it() {
 }
 
 /// A resume whose agent fell back to a weaker decision reads as load-related.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_resume_that_fell_back_is_load_related() {
     let (_tmp, sb) = test_home();
@@ -2389,7 +2436,7 @@ fn a_resume_that_fell_back_is_load_related() {
 
 /// A pane that never showed its agent fails the resume as load-related (the nearest thing
 /// to a timeout).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_resume_whose_pane_never_ran_its_agent_is_load_related() {
     let (_tmp, sb) = test_home();
@@ -2413,11 +2460,11 @@ fn a_resume_whose_pane_never_ran_its_agent_is_load_related() {
 // The recovery driver over the Test home's server.
 
 /// How long a recovery test waits for the driver over a real server.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const RECOVERY_WAIT: Duration = Duration::from_secs(30);
 
 /// The recovery phases among `events`, in order.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn phases(events: &[keitora_surfaces::Event]) -> Vec<RecoveryPhase> {
     events
         .iter()
@@ -2429,7 +2476,7 @@ fn phases(events: &[keitora_surfaces::Event]) -> Vec<RecoveryPhase> {
 }
 
 /// Whether `want` appears in `seen` in order.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn in_order(seen: &[RecoveryPhase], want: &[RecoveryPhase]) -> bool {
     let mut it = seen.iter();
     want.iter().all(|w| it.any(|s| s == w))
@@ -2437,7 +2484,7 @@ fn in_order(seen: &[RecoveryPhase], want: &[RecoveryPhase]) -> bool {
 
 /// A server that dies again on a reused pid is recovered again: the second death is not
 /// taken for the first.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_second_crash_on_a_reused_pid_is_recovered_too() {
     let (_tmp, sb) = test_home();
@@ -2465,7 +2512,7 @@ fn a_second_crash_on_a_reused_pid_is_recovered_too() {
 /// The server dies under a running session: the one recovery driver, the backend's, restarts
 /// it and resumes the session, and the app hears all of it through events alone: the
 /// server going and coming back, the recovery phases in order, and the sessions changing.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn recovery_reports_server_restart_through_events() {
     use keitora_surfaces::Event;
@@ -2513,7 +2560,7 @@ fn recovery_reports_server_restart_through_events() {
 /// Settings' restart of a healthy server: recovery stops it (forgetting its panes), starts
 /// it, and resumes the live session on it; a read right after the call never sees the
 /// healthy state from before.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_daemon_restart_goes_through_recovery_and_resumes_the_session() {
     let (_tmp, sb) = test_home();
@@ -2550,7 +2597,7 @@ fn a_daemon_restart_goes_through_recovery_and_resumes_the_session() {
 
 /// While recovery resumes, a daemon restart is refused at once, and so are user launches
 /// and restarts.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn while_recovery_resumes_restarts_and_launches_are_refused() {
     let (_tmp, sb) = test_home();
@@ -2589,7 +2636,7 @@ fn while_recovery_resumes_restarts_and_launches_are_refused() {
 /// A user restart that reaches recovery only after a crash already set it restarting is
 /// dropped by recovery; the resumes it then runs are still current, so the episode ends
 /// healthy with the session back, never stuck resuming.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_user_restart_racing_a_crash_never_strands_recovery_resuming() {
     let (_tmp, sb) = test_home();
@@ -2632,8 +2679,48 @@ fn a_user_restart_racing_a_crash_never_strands_recovery_resuming() {
     block_on(b.session_launch(P, "proj", false)).expect("a launch is admitted again");
 }
 
+/// A server with no session in it that dies is started again, with nothing to resume.
+#[test]
+fn a_server_without_sessions_is_recovered_too() {
+    let (_tmp, sb) = bare_test_home();
+    let host = Arc::new(FakeHost::default());
+    let b = backend(&sb, &host);
+    host.crash("test crash");
+    let starts = || host.calls().iter().filter(|c| *c == "start").count();
+    assert!(crate::test_util::eventually(
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(10),
+        || starts() == 2 && phase(&b) == RecoveryPhase::Healthy
+    ));
+    block_on(b.wait_for_sessions()).unwrap();
+    assert_eq!(
+        block_on(b.daemon_status()).unwrap().state,
+        DaemonState::Connected
+    );
+    assert!(b.session_map().unwrap().is_empty());
+}
+
+/// Settings' restart needs no session, and a shutdown stays down.
+#[test]
+fn a_server_without_sessions_restarts_and_shuts_down_as_asked() {
+    let (_tmp, sb) = bare_test_home();
+    let host = Arc::new(FakeHost::default());
+    let b = backend(&sb, &host);
+    host.clear();
+    block_on(b.daemon_restart()).unwrap();
+    block_on(b.wait_for_sessions()).unwrap();
+    assert_eq!(&host.calls()[..2], ["stop", "start"]);
+    assert_eq!(phase(&b), RecoveryPhase::Healthy);
+    host.clear();
+    block_on(b.daemon_shutdown()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(host.calls(), ["stop"]);
+    let info = block_on(b.daemon_status()).unwrap();
+    assert_eq!(info.reason.as_deref(), Some("shut down"));
+}
+
 /// A shutdown stands recovery down: nothing is restarted or resumed after it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn after_a_daemon_shutdown_nothing_is_resumed() {
     let (_tmp, sb) = test_home();
@@ -2649,7 +2736,7 @@ fn after_a_daemon_shutdown_nothing_is_resumed() {
 }
 
 /// A backend over `host` whose memory a test starves.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn starvable(sb: &TestHome, host: &Arc<FakeHost>) -> (Live, Arc<fake::SwitchHeadroom>) {
     let switch = Arc::new(fake::SwitchHeadroom::default());
     let b = backend_tuned(sb, host, fake::quick_tuning(Arc::clone(&switch)));
@@ -2658,7 +2745,7 @@ fn starvable(sb: &TestHome, host: &Arc<FakeHost>) -> (Live, Arc<fake::SwitchHead
 
 /// Crash the server with memory enough to restart it but not to resume anything: recovery
 /// waits for memory, the server up and its sessions queued.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn crash_starved(b: &Live, host: &FakeHost, switch: &fake::SwitchHeadroom, owed: usize) {
     switch.starve_after(1);
     host.crash("test crash");
@@ -2675,7 +2762,7 @@ fn crash_starved(b: &Live, host: &FakeHost, switch: &fake::SwitchHeadroom, owed:
 /// While recovery waits for memory: a launch is refused; a terminate persists its flag
 /// and leaves the queue; a settled session's pane is closed, and a session still owed its
 /// resume (no pane on the new server) has nothing to close, so its terminate succeeds.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn while_recovery_waits_a_terminate_cancels_and_closes_only_a_settled_pane() {
     let (_tmp, sb) = test_home();
@@ -2714,7 +2801,7 @@ fn while_recovery_waits_a_terminate_cancels_and_closes_only_a_settled_pane() {
 /// A terminate of a session recovery already resumed closes its pane even when the driver
 /// acts on the terminate's cancel (which takes the session out of the settled set) before
 /// the close: the gate is asked about the view the terminate found.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_terminate_closes_a_settled_pane_however_soon_recovery_hears_the_cancel() {
     let (_tmp, sb) = test_home();
@@ -2751,7 +2838,7 @@ fn a_terminate_closes_a_settled_pane_however_soon_recovery_hears_the_cancel() {
 }
 
 /// A removed project's sessions leave recovery's queue.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_removed_project_leaves_the_recovery_queue() {
     let (_tmp, sb) = test_home();
@@ -2775,7 +2862,7 @@ fn a_removed_project_leaves_the_recovery_queue() {
 /// runs over a Test home's registry on a fake host, with a fake launcher, one that never
 /// launches, or the production one asked only about empty files: no real CLI and no real
 /// server is ever reached.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod live_agents {
     use super::launcher::{FakeLauncher, LiveAgentLauncher, LIVE_LAUNCH_REFUSAL};
     use super::*;
@@ -2836,7 +2923,7 @@ mod live_agents {
         }
         let bin = hook_bin(tmp);
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(&bin, "").unwrap();
+        keitora_core::hooks::claude::write_executable(&bin, "");
         let bin = bin.display().to_string();
         let fills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&fills);
@@ -2884,7 +2971,9 @@ mod live_agents {
 
     /// The `keitora` a live launch's hooks name: `<tmp>\hook-bin\keitora.exe`.
     fn hook_bin(tmp: &tempfile::TempDir) -> std::path::PathBuf {
-        tmp.path().join("hook-bin").join("keitora.exe")
+        tmp.path()
+            .join("hook-bin")
+            .join(keitora_test_home::exe_name("keitora"))
     }
 
     /// The live lane `key`/`wt`'s folder in `b`.
@@ -3016,9 +3105,12 @@ mod live_agents {
         let host = Arc::new(FakeHost::default());
         let b = live_backend(&sb, &tmp, &host, Some(launcher(&tmp)), None);
         let dir = lane_dir(&b, OTHER.0, OTHER.1);
-        let theirs = tmp.path().join("their-bin").join("keitora.exe");
+        let theirs = tmp
+            .path()
+            .join("their-bin")
+            .join(keitora_test_home::exe_name("keitora"));
         std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
-        std::fs::write(&theirs, "").unwrap();
+        keitora_core::hooks::claude::write_executable(&theirs, "");
         let theirs = theirs.display().to_string().replace('\\', "/");
         let doc =
             keitora_core::hooks::claude::merged_hooks_settings(serde_json::json!({}), &theirs);
@@ -3504,16 +3596,20 @@ mod live_agents {
         );
     }
 
-    /// A live CLI installed as a `.cmd` shim (as npm installs one) is seen running through
-    /// the process its batch starts beside the pane's shell, and the lane comes up.
+    /// A live CLI installed as a `.cmd` shim (as npm installs one; on Unix a script) is seen
+    /// running through the process it starts in the pane, and the lane comes up.
     #[test]
     fn a_live_cmd_shim_is_seen_through_its_process_and_comes_up() {
         let (tmp, sb) = bare_test_home();
         let host = Arc::new(FakeHost::default());
-        let l = Arc::new(FakeLauncher::with_cmd_shims(tmp.path().join("live-bin")));
+        let shims = tmp.path().join("live-bin");
+        let l = Arc::new(FakeLauncher::with_cmd_shims(shims.clone()));
+        let cmd = shims.join(if cfg!(unix) { "claude" } else { "claude.cmd" });
+        std::fs::create_dir_all(&shims).unwrap();
+        keitora_core::hooks::claude::write_executable(&cmd, "#!/usr/bin/env node\n");
         let b = live_backend(&sb, &tmp, &host, Some(l), None);
         block_on(b.session_launch(P, W, false)).unwrap();
-        let cmd = tmp.path().join("live-bin").join("claude.cmd");
+        assert!(b.session_map().unwrap().get("proj", W).unwrap().via_shim);
         assert_eq!(last_run(&host), cmd.display().to_string());
         assert!(b.session_map().unwrap().get("proj", W).is_some());
         host.clear();
@@ -3618,8 +3714,8 @@ mod live_agents {
             worktree: W.into(),
             dir: tmp.path().into(),
         };
-        let exe = data.join("claude.exe");
-        std::fs::write(&exe, "").unwrap();
+        let exe = data.join(keitora_test_home::exe_name("claude"));
+        keitora_core::hooks::claude::write_executable(&exe, "");
         let got = l.exe_for(
             keitora_tasks::CliKind::Claude,
             &lane,
@@ -3643,14 +3739,17 @@ mod live_agents {
             user_home: home.map(Into::into),
             ..LiveDirs::default()
         };
-        let home = Some(r"C:\Users\x");
+        let (home, cfg) = match cfg!(unix) {
+            true => ("/Users/x", "/t/claude-cfg"),
+            false => (r"C:\Users\x", r"D:\scratch\claude-cfg"),
+        };
         assert_eq!(
-            projects(&dirs(Some(r"D:\scratch\claude-cfg"), home)),
-            Some(std::path::PathBuf::from(r"D:\scratch\claude-cfg\projects"))
+            projects(&dirs(Some(cfg), Some(home))),
+            Some(std::path::Path::new(cfg).join("projects"))
         );
         assert_eq!(
-            projects(&dirs(Some(""), home)),
-            Some(std::path::PathBuf::from(r"C:\Users\x\.claude\projects"))
+            projects(&dirs(Some(""), Some(home))),
+            Some(std::path::Path::new(home).join(".claude").join("projects"))
         );
         assert_eq!(projects(&dirs(None, None)), None);
         // Through the Run settings: the Test home's Claude config reaches the sessions.
@@ -3894,6 +3993,6 @@ fn a_launch_resumes_only_an_id_the_server_takes() {
 }
 
 /// The transfer and switch on live lanes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "live_flow_tests.rs"]
 mod live_flows;

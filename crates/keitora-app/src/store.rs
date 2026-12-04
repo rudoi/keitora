@@ -311,6 +311,7 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
         | Event::TransferProgress(_)
         | Event::AgentUpdatePrompt { .. }
         | Event::ResumeNotice { .. }
+        | Event::PlainShellNotice { .. }
         | Event::DriveSwap(_) => (vec![], vec![]),
     }
 }
@@ -2461,6 +2462,17 @@ mod tests {
             worktree: "alpha".into(),
             outcome: keitora_surfaces::ResumeOutcome::Resumed,
             fell_back: false,
+        });
+        assert_eq!((ups, reads), (vec![], vec![]));
+    }
+
+    /// So is a plain shell's notice.
+    #[test]
+    fn a_plain_shell_notice_routes_to_nothing() {
+        let (ups, reads) = route_event(Event::PlainShellNotice {
+            project: "proj-core".into(),
+            worktree: "alpha".into(),
+            why: "no agent".into(),
         });
         assert_eq!((ups, reads), (vec![], vec![]));
     }

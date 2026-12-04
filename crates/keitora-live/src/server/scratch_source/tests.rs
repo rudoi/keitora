@@ -533,7 +533,11 @@ fn a_server_without_a_stream_port_creates_no_pane() {
 fn the_startup_sweep_runs_first_and_skips_a_live_instance() {
     let rig = Rig::new();
     // pid 7 is another live app instance; pid 9 is gone.
-    let procs = FakeProcs([(7, "keitora-app.exe".to_string())].into_iter().collect());
+    let procs = FakeProcs(
+        [(7, crate::server::scratch::APP_IMAGE.to_string())]
+            .into_iter()
+            .collect(),
+    );
     let scratch = rig.scratch(procs);
     let cwd = |run: &str| -> String {
         scratch

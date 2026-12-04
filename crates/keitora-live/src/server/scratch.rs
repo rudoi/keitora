@@ -46,7 +46,36 @@ pub fn scratch_root() -> PathBuf {
 }
 
 /// The image name of the app; a live run under it is never swept.
-pub const APP_IMAGE: &str = "keitora-app.exe";
+pub const APP_IMAGE: &str = if cfg!(windows) {
+    "keitora-app.exe"
+} else {
+    "keitora-app"
+};
+
+/// A folder's spelling where a match grants something (a close, a create): without case or
+/// separators on Windows, where they tell no two folders apart; exact elsewhere.
+pub(crate) fn grant_key(path: &str) -> String {
+    if cfg!(windows) {
+        return normalize_path(path);
+    }
+    match path.trim_end_matches('/') {
+        "" if !path.is_empty() => "/".into(),
+        p => p.into(),
+    }
+}
+
+/// Whether `path` is `root` or lies under it, where that grants something ([`grant_key`]).
+pub(crate) fn granted_under(path: &str, root: &str) -> bool {
+    if cfg!(windows) {
+        return is_under(path, root);
+    }
+    let (path, root) = (grant_key(path), grant_key(root));
+    !root.is_empty()
+        && !path.split('/').any(|part| part == "..")
+        && path
+            .strip_prefix(root.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || root == "/")
+}
 
 /// A run id: unix seconds and the PID, unique per process start.
 pub fn new_run_id() -> String {
@@ -60,14 +89,14 @@ pub fn run_pid(run: &str) -> Option<u32> {
 
 /// What the sweep asks the OS about a run's process. Faked in tests.
 pub trait ProcessQuery: Send + Sync {
-    /// The image file name (`keitora-app.exe`) of live process `pid`, or
+    /// The image file name ([`APP_IMAGE`] for the app) of live process `pid`, or
     /// `None` when no such process is running.
     fn image_of(&self, pid: u32) -> Option<String>;
 }
 
-/// The real query: the process opened by PID, or a Toolhelp snapshot when it
-/// cannot be ([`crate::server::winproc::image_name`]). Off Windows it knows no
-/// process, so nothing is protected there.
+/// The real query: on Windows the process opened by PID, or a Toolhelp snapshot when it
+/// cannot be; on a Mac the process's facts. One that runs but can't be read counts as the
+/// app, so its run stays protected. Elsewhere it knows no process, so nothing is protected.
 pub struct OsProcesses;
 
 impl ProcessQuery for OsProcesses {
@@ -76,7 +105,16 @@ impl ProcessQuery for OsProcesses {
         crate::server::winproc::image_name(pid)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    fn image_of(&self, pid: u32) -> Option<String> {
+        let facts = crate::server::mac::process::facts(pid)?;
+        match facts.image.rsplit('/').next() {
+            Some(name) if !name.is_empty() => Some(name.to_string()),
+            _ => Some(APP_IMAGE.to_string()),
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn image_of(&self, _pid: u32) -> Option<String> {
         None
     }
@@ -196,7 +234,7 @@ pub fn sweep_targets_skipping(
     live: &[PaneInfo],
     mut protected: impl FnMut(&str) -> bool,
 ) -> Vec<PaneInfo> {
-    let key = |pane: &str, cwd: &str| (pane.to_string(), normalize_path(cwd));
+    let key = |pane: &str, cwd: &str| (pane.to_string(), grant_key(cwd));
     let mut closed: HashSet<(String, String)> = HashSet::new();
     let mut settled_cwds: HashSet<String> = HashSet::new();
     let mut created: Vec<(String, String)> = Vec::new();
@@ -205,19 +243,19 @@ pub fn sweep_targets_skipping(
         match e {
             LedgerEntry::Closed { pane_id, cwd, .. } => {
                 closed.insert(key(pane_id, cwd));
-                settled_cwds.insert(normalize_path(cwd));
+                settled_cwds.insert(grant_key(cwd));
             }
             LedgerEntry::Created {
                 run, pane_id, cwd, ..
             } => {
-                settled_cwds.insert(normalize_path(cwd));
+                settled_cwds.insert(grant_key(cwd));
                 if !protected(run) {
                     created.push(key(pane_id, cwd));
                 }
             }
             LedgerEntry::Intent { run, cwd, .. } => {
                 if !protected(run) {
-                    intents.push(normalize_path(cwd));
+                    intents.push(grant_key(cwd));
                 }
             }
         }
@@ -233,7 +271,7 @@ pub fn sweep_targets_skipping(
     live.iter()
         .filter(|p| {
             p.cwd.as_deref().is_some_and(|cwd| {
-                open.contains(&key(&p.pane_id, cwd)) || intent_only.contains(&normalize_path(cwd))
+                open.contains(&key(&p.pane_id, cwd)) || intent_only.contains(&grant_key(cwd))
             })
         })
         .cloned()
@@ -251,9 +289,7 @@ pub fn canonical_root(root: &Path) -> PathBuf {
 
 /// Whether pane `p`'s cwd lies under `root`.
 fn pane_under(p: &PaneInfo, root: &str) -> bool {
-    p.cwd
-        .as_deref()
-        .is_some_and(|c| crate::server::herdr::is_under(c, root))
+    p.cwd.as_deref().is_some_and(|c| granted_under(c, root))
 }
 
 /// The live panes whose cwd lies under `root` (for verifying nothing leaked).
@@ -453,7 +489,7 @@ impl Scratch {
         let root = self.root.to_string_lossy().into_owned();
         let targets: Vec<PaneInfo> = sweep_targets_skipping(&entries, &live, protected)
             .into_iter()
-            .filter(|p| p.cwd.as_deref().is_some_and(|c| is_under(c, &root)))
+            .filter(|p| p.cwd.as_deref().is_some_and(|c| granted_under(c, &root)))
             .collect();
         for pane in targets {
             let cwd = pane.cwd.clone().unwrap_or_default();
@@ -565,6 +601,7 @@ mod tests {
         assert!(text.starts_with(r#"{"event":"intent","#), "{text}");
     }
 
+    #[cfg(windows)]
     #[test]
     fn sweep_needs_both_id_and_cwd_and_skips_closed() {
         let entries = vec![
@@ -605,6 +642,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn sweep_closes_intent_only_panes_by_cwd_but_not_settled_ones() {
         let intent = |n: u32| LedgerEntry::Intent {
@@ -678,6 +716,7 @@ mod tests {
         assert_eq!(canonical_root(&missing), missing);
     }
 
+    #[cfg(windows)]
     #[test]
     fn panes_under_matches_by_normalised_prefix() {
         let live = vec![
@@ -689,6 +728,54 @@ mod tests {
         let got = panes_under(&live, "c:/tmp/poc");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].pane_id, "w1:p1");
+    }
+
+    /// A match here closes a pane, so elsewhere only the exact folder matches.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_sweep_takes_only_panes_in_exactly_the_ledgers_folders() {
+        let entries = vec![
+            created("w1:p1", "/tmp/poc/r/1"),
+            LedgerEntry::Intent {
+                run: "r".into(),
+                n: 4,
+                cwd: "/tmp/poc/r/4".into(),
+            },
+            created("w3:p1", "/tmp/poc/r/3"),
+            LedgerEntry::Closed {
+                run: "r".into(),
+                pane_id: "w3:p1".into(),
+                cwd: "/tmp/poc/r/3".into(),
+            },
+        ];
+        let ours = [
+            pane("w1:p1", Some("/tmp/poc/r/1/")),
+            pane("w4:p1", Some("/tmp/poc/r/4")),
+        ];
+        let mut live = ours.to_vec();
+        live.extend([
+            pane("w1:p1", Some("/tmp/POC/r/1")),
+            pane("w2:p1", Some("/TMP/poc/r/4")),
+            pane("w1:p1", Some(r"\tmp\poc\r\1")),
+            pane("w9:p9", Some("/tmp/poc/r/1")),
+            pane("w3:p1", Some("/tmp/poc/r/3")),
+            pane("w1:p1", None),
+        ]);
+        assert_eq!(sweep_targets(&entries, &live), ours);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn panes_under_matches_the_exact_root_by_whole_parts() {
+        let live = vec![
+            pane("w1:p1", Some("/tmp/poc/r/1")),
+            pane("w2:p1", Some("/tmp/poc-other")),
+            pane("w3:p1", Some("/tmp/Poc/r/1")),
+            pane("w4:p1", Some("/tmp/poc/../r")),
+            pane("w5:p1", None),
+        ];
+        assert_eq!(panes_under(&live, "/tmp/poc/"), live[..1]);
+        assert_eq!(count_under(&live, ""), 0);
     }
 
     /// A fake process table: pid → image name.
@@ -771,9 +858,9 @@ mod tests {
     #[test]
     fn only_another_live_app_instance_is_protected() {
         let p = procs(&[
-            (7, "keitora-app.exe"),
+            (7, APP_IMAGE),
             (8, "cmd.exe"),
-            (9, "KEITORA-APP.EXE"),
+            (9, &APP_IMAGE.to_uppercase()),
         ]);
         assert!(run_is_protected("1-7", "1-1", p.as_ref()));
         assert!(
@@ -794,9 +881,14 @@ mod tests {
         let image = OsProcesses.image_of(std::process::id());
         if cfg!(windows) {
             assert!(image.is_some_and(|i| i.to_ascii_lowercase().ends_with(".exe")));
+        } else if cfg!(target_os = "macos") {
+            let exe = std::env::current_exe().unwrap();
+            let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(image, Some(name));
         } else {
             assert!(image.is_none());
         }
+        assert_eq!(OsProcesses.image_of(u32::MAX), None);
     }
 
     #[test]
@@ -983,7 +1075,7 @@ mod tests {
         let fake = Arc::new(FakeRunner::default());
         // pid 7 is another live app, pid 8 is some other program (a reused
         // pid), pid 9 is gone.
-        let p = procs(&[(7, "keitora-app.exe"), (8, "cmd.exe")]);
+        let p = procs(&[(7, APP_IMAGE), (8, "cmd.exe")]);
         let s = scratch_with(&fake, dir.path(), p);
         let live_run = cwd_in(&s, "50-7", 1);
         let reused = cwd_in(&s, "50-8", 1);

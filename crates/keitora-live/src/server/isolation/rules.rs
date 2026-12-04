@@ -56,6 +56,14 @@ impl SocketPaths {
     pub fn pipes(&self) -> [String; 2] {
         [pipe_name(&self.api), pipe_name(&self.client)]
     }
+
+    /// What `rules` serve the two sockets on, API first.
+    pub fn endpoints(
+        &self,
+        rules: &dyn crate::server::platform::PlatformRules,
+    ) -> Result<[String; 2], String> {
+        Ok([rules.endpoint(&self.api)?, rules.endpoint(&self.client)?])
+    }
 }
 
 /// Pipe names are case-insensitive.
@@ -100,6 +108,20 @@ pub fn image_file_name(image: &str) -> String {
 pub fn is_herdr_image(image: &str) -> bool {
     image_file_name(image).eq_ignore_ascii_case(HERDR_IMAGE)
 }
+
+/// Whether a program path is the stock herdr, by `rules`: [`is_herdr_image`] on Windows, a
+/// last part of exactly `herdr` on a Mac (`keitora-herdr` never is).
+pub fn is_stock_herdr_image(
+    image: &str,
+    rules: &dyn crate::server::platform::PlatformRules,
+) -> bool {
+    use crate::server::platform::OwnershipProof;
+    match rules.proof() {
+        OwnershipProof::Markers => is_herdr_image(image),
+        OwnershipProof::SocketPeers => image.rsplit('/').next() == Some("herdr"),
+    }
+}
+
 /// What `status server --json` says, as far as the guards care.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusFacts {

@@ -37,7 +37,7 @@ impl LiveReads for Flip {
     fn process(&self, pid: u32) -> Option<ProcessFacts> {
         self.inner.process(pid)
     }
-    fn pipe_probe(&self) -> PipeProbe {
+    fn pipe_probe(&self) -> EndpointProbe {
         self.inner.pipe_probe()
     }
     fn live_api_socket(&self) -> PathBuf {

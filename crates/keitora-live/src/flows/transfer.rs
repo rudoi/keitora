@@ -155,6 +155,7 @@ fn resolve(
 /// lane's own launcher vets it: [`live_env`]), then mark `worktree` in the transfer
 /// registry and hold it. The flow gate already passed.
 fn take(state: &State, project: &str, worktree: &str, mode: &Mode) -> Result<Taken, BackendError> {
+    state.refuse_held()?;
     let user = state.load()?;
     let (reg_key, config) = resolve(state, &user, project)?;
     let env = live_env(state, reg_key, worktree, &user, &config, mode)?;

@@ -21,6 +21,8 @@ use keitora_tasks::{CliKind, LocalStore, ResumeRow};
 pub(crate) const FILE: &str = "resume.db";
 /// Who wrote a transfer's id.
 const TRANSFER_SOURCE: &str = "keitora:transfer";
+/// Who wrote the id of a session brought over from the old app.
+const MOVED_SOURCE: &str = "keitora:moved";
 /// Who wrote an id observed from Claude's transcripts.
 const CLAUDE_SOURCE: &str = "transcript:claude";
 
@@ -184,6 +186,52 @@ impl ResumeStore {
             .map_err(|e| e.to_string())
     }
 
+    /// Record the conversation `id` a session brought over from the old app had, over the row
+    /// `unchanged` still knows (`None`: no row). A row changed since is kept, and answers
+    /// false; the very row this writes answers true again.
+    pub(crate) fn import_moved(
+        &self,
+        key: &SessionKey,
+        cli: CliKind,
+        id: &str,
+        unchanged: impl Fn(Option<&ResumeRow>) -> bool,
+    ) -> Result<bool, String> {
+        let lock = lock(&self.db);
+        let Some(db) = lock.as_ref() else {
+            return Err("the resume store has no DB".into());
+        };
+        let row = db
+            .resume_get(&key.project, &key.worktree)
+            .map_err(|e| e.to_string())?;
+        let ours = |r: &ResumeRow| {
+            r.cli == cli && r.session_id.as_deref() == Some(id) && r.source == MOVED_SOURCE
+        };
+        if row.as_ref().is_some_and(ours) {
+            return Ok(true);
+        }
+        if !unchanged(row.as_ref()) {
+            return Ok(false);
+        }
+        db.resume_replace(
+            &key.project,
+            &key.worktree,
+            cli,
+            id,
+            MOVED_SOURCE,
+            (self.now_ms)(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Copy the whole store, as it is now, to a new file at `to`.
+    pub(crate) fn copy_into(&self, to: &Path) -> Result<(), String> {
+        match lock(&self.db).as_ref() {
+            Some(db) => db.copy_into(to).map_err(|e| e.to_string()),
+            None => Err("the resume store has no DB".into()),
+        }
+    }
+
     /// Forget `key`'s conversation: its id becomes the cleared one, never accepted again.
     pub(crate) fn clear(&self, key: &SessionKey) {
         self.with_db("clear", |db| db.resume_clear(&key.project, &key.worktree));
@@ -319,6 +367,31 @@ mod tests {
         assert_eq!(row.session_id.as_deref(), Some("newest-1"));
         assert_eq!(row.source, "transcript:claude");
         assert_eq!(row.observed_at, epoch_ms(at(20)));
+    }
+
+    #[test]
+    fn a_moved_conversation_replaces_only_the_row_it_saw() {
+        let r = rig();
+        let import = |id: &str, seen: Option<ResumeRow>| {
+            r.store
+                .import_moved(&key(), CliKind::Claude, id, |now| now == seen.as_ref())
+                .unwrap()
+        };
+        assert!(import("old-1", None));
+        let row = r.store.row(&key()).unwrap();
+        assert_eq!(row.session_id.as_deref(), Some("old-1"));
+        assert_eq!(row.source, "keitora:moved");
+        // Writing it again changes nothing.
+        r.now.fetch_add(5, Ordering::SeqCst);
+        assert!(import("old-1", None));
+        assert_eq!(r.store.row(&key()), Some(row.clone()));
+        // Changed since it was seen: kept.
+        r.store.replace(&key(), CliKind::Codex, "new-1").unwrap();
+        let changed = r.store.row(&key()).unwrap();
+        assert!(!import("old-2", Some(row)));
+        assert_eq!(r.store.row(&key()), Some(changed.clone()));
+        assert!(import("old-2", Some(changed)));
+        assert_eq!(r.ids(), (Some("old-2".into()), None));
     }
 
     #[test]

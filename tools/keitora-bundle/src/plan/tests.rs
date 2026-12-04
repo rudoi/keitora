@@ -117,9 +117,10 @@ fn notarizing_needs_the_whole_api_key_trio() {
         (env::APPLE_API_KEY, "KEYID"),
         (env::APPLE_API_ISSUER, "issuer"),
         (env::APPLE_API_KEY_PATH, "/tmp/notary/AuthKey.p8"),
+        (env::MAC_TEAM_ID, "ABCDE12345"),
     ];
     assert!(signing(&env_of(&all)).unwrap().notarize);
-    for skip in 1..all.len() {
+    for skip in 1..all.len() - 1 {
         let some: Vec<_> = all
             .iter()
             .enumerate()
@@ -140,6 +141,52 @@ fn notarizing_without_a_signing_identity_is_refused() {
         (env::APPLE_API_KEY_PATH, "/tmp/notary/AuthKey.p8"),
     ];
     assert!(signing(&env_of(&trio)).is_err());
+}
+
+/// Everything a notarized build needs, with `team` as the Team ID (none when `None`).
+fn notarizing_with(team: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
+    let mut v = vec![
+        (env::APPLE_SIGNING_IDENTITY, "SECRETIDENTITY"),
+        (env::APPLE_API_KEY, "SECRETKEYID"),
+        (env::APPLE_API_ISSUER, "SECRETISSUER"),
+        (env::APPLE_API_KEY_PATH, "/tmp/notary/AuthKey.p8"),
+    ];
+    v.extend(team.map(|t| (env::MAC_TEAM_ID, t)));
+    v
+}
+
+#[test]
+fn notarizing_needs_a_well_formed_team_id() {
+    let s = signing(&env_of(&notarizing_with(Some("ABCDE12345")))).unwrap();
+    assert_eq!(s.mac_team.as_deref(), Some("ABCDE12345"));
+    for bad in [
+        None,
+        Some("abcde12345"),
+        Some("ABCDE1234"),
+        Some("ABCDE123456"),
+        Some("ABCDE-1234"),
+        Some("  "),
+    ] {
+        let e = signing(&env_of(&notarizing_with(bad))).unwrap_err();
+        assert!(e.contains(env::MAC_TEAM_ID), "{bad:?}: {e}");
+        // The error names the variable, never another variable's value.
+        for secret in ["SECRETIDENTITY", "SECRETKEYID", "SECRETISSUER"] {
+            assert!(!e.contains(secret), "{e}");
+        }
+    }
+    // A build that doesn't notarize needs no team (a local or self-signed build).
+    let s = signing(&env_of(&[(env::APPLE_SIGNING_IDENTITY, "ID1")])).unwrap();
+    assert_eq!(s.mac_team, None);
+    assert!(!s.notarize);
+    assert!(is_team_id("ABCDE12345"));
+}
+
+#[test]
+fn the_debug_form_shows_whether_a_team_is_set_but_not_which() {
+    let s = signing(&env_of(&notarizing_with(Some("ABCDE12345")))).unwrap();
+    let shown = format!("{s:?}");
+    assert!(!shown.contains("ABCDE12345"), "{shown}");
+    assert!(shown.contains("mac_team: true"), "{shown}");
 }
 
 #[test]
@@ -195,13 +242,20 @@ fn the_packagers_own_apple_variables_are_cleared_unless_the_plan_notarizes() {
     assert!(on.contains(&"APPLE_ID"));
 }
 
+/// The DMG the bundle makes keeps the published name it always had.
+#[test]
+fn the_published_set_still_names_the_dmg() {
+    let made = Path::new("/o").join(crate::dmg::DMG_NAME);
+    assert_eq!(
+        publish_name(Host::MacOs, "0.6.0", "aarch64", &made).as_deref(),
+        Some("Keitora_0.6.0_aarch64.dmg")
+    );
+}
+
 #[test]
 fn each_host_makes_only_its_own_formats_and_never_an_msi() {
     assert_eq!(Host::Windows.formats(), vec![PackageFormat::Nsis]);
-    assert_eq!(
-        Host::MacOs.formats(),
-        vec![PackageFormat::App, PackageFormat::Dmg]
-    );
+    assert_eq!(Host::MacOs.formats(), vec![PackageFormat::App]);
     for h in [Host::Windows, Host::MacOs] {
         assert!(!h.formats().contains(&PackageFormat::Wix));
     }
@@ -242,6 +296,51 @@ fn the_config_carries_absolute_paths() {
         c.macos.as_ref().unwrap().minimum_system_version.as_deref(),
         Some("12.0")
     );
+}
+
+/// The binaries target the macOS that `Info.plist` asks for; Windows builds as it always did.
+#[test]
+fn the_macos_build_targets_macos_12() {
+    assert_eq!(
+        build_env(Host::MacOs),
+        [("MACOSX_DEPLOYMENT_TARGET", "12.0")]
+    );
+    assert_eq!(build_env(Host::Windows), []);
+    let c = config(Host::MacOs, "0.1.0", &paths(), &Signing::default(), None);
+    assert_eq!(
+        c.macos.unwrap().minimum_system_version.as_deref(),
+        Some(MACOS_MINIMUM)
+    );
+}
+
+#[test]
+fn a_macos_bundle_needs_the_helper() {
+    let e = require_sidecar(Host::MacOs, None).unwrap_err();
+    assert!(e.contains("--sidecar-dir"), "{e}");
+    let given = Sidecar {
+        dir: abs("sidecar"),
+        version: WANT.into(),
+    };
+    for host in [Host::MacOs, Host::Windows] {
+        assert_eq!(
+            require_sidecar(host, Some(given.clone())),
+            Ok(Some(given.clone()))
+        );
+    }
+    assert_eq!(require_sidecar(Host::Windows, None), Ok(None));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_macos_helper_must_be_runnable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mac = mac_sidecar_dir(WANT);
+    let exe = mac.path().join(Host::MacOs.sidecar_exe());
+    for (mode, ok) in [(0o755, true), (0o644, false)] {
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(mode)).unwrap();
+        let checked = sidecar(mac.path(), Host::MacOs, WANT);
+        assert_eq!(checked.is_ok(), ok, "{mode:o}: {checked:?}");
+    }
 }
 
 /// The icons the bundle packs, and the exe embeds, are the app's own: every one is in
@@ -404,6 +503,12 @@ fn mac_sidecar_dir(version: &str) -> tempfile::TempDir {
         std::fs::write(p, body).unwrap();
     };
     put("herdr/keitora-herdr", "");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let exe = tmp.path().join("herdr/keitora-herdr");
+        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     put("licenses/keitora-herdr/LICENSE", "Apache-2.0");
     put("licenses/keitora-herdr/NOTICE", "a fork");
     put("build-info.json", &format!(r#"{{"version":"{version}"}}"#));

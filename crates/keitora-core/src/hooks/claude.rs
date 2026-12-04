@@ -241,6 +241,15 @@ fn merged_hooks_settings_for(existing: Value, task_bin: &str, launch: bool) -> V
     root
 }
 
+/// Whether `bin` keeps its meaning inside the double quotes a hook's command puts it in: on
+/// Unix a shell reads `"`, `$`, a backtick and `\` there. Windows paths all pass.
+pub fn bin_is_quotable(bin: &str) -> bool {
+    cfg!(windows)
+        || !bin
+            .chars()
+            .any(|c| matches!(c, '"' | '$' | '`' | '\\') || c.is_control())
+}
+
 /// The candidate `keitora` binaries other than a worktree's own build, gathered once and
 /// handed to [`resolve_keitora_bin`]. Named fields keep the three same-typed paths from
 /// being swapped at a call site.
@@ -263,7 +272,9 @@ impl KeitoraBinSources {
     pub fn runnable(&self) -> KeitoraBinSources {
         let keep = |p: &Option<String>| {
             p.clone().filter(|p| {
-                !Path::new(p).is_absolute() || keitora_tasks::is_executable_file(Path::new(p))
+                bin_is_quotable(p)
+                    && (!Path::new(p).is_absolute()
+                        || keitora_tasks::is_executable_file(Path::new(p)))
             })
         };
         KeitoraBinSources {
@@ -280,6 +291,7 @@ impl KeitoraBinSources {
 /// we don't re-scan PATH per worktree) → the `keitora.toml [cli].path` override
 /// (`sources.override_path`) → the CLI bundled next to the running app (`sources.app_cli`)
 /// → the worktree's own fresh build.
+/// A path a hook's command can't quote ([`bin_is_quotable`]) is passed over.
 /// `None` → the caller skips install for this worktree (clean no-op). The hooks must
 /// not go through the `./keitora` wrapper's `cargo run` fallback — far too slow per turn.
 ///
@@ -302,17 +314,17 @@ impl KeitoraBinSources {
 pub fn resolve_keitora_bin(wt_path: &Path, sources: &KeitoraBinSources) -> Option<String> {
     // PATH first: the installed CLI is the safe, unsurprising choice and can never be
     // the GUI app. It wins even over an explicit `[cli].path` override.
-    if let Some(p) = &sources.on_path {
+    if let Some(p) = sources.on_path.as_ref().filter(|p| bin_is_quotable(p)) {
         return Some(p.clone());
     }
     if let Some(o) = &sources.override_path {
-        if is_exec(Path::new(o)) {
+        if bin_is_quotable(o) && is_exec(Path::new(o)) {
             return Some(o.clone());
         }
     }
     // The CLI shipped with the running app: always as new as the app itself.
     if let Some(s) = &sources.app_cli {
-        if is_exec(Path::new(s)) {
+        if bin_is_quotable(s) && is_exec(Path::new(s)) {
             return Some(s.clone());
         }
     }
@@ -330,7 +342,7 @@ pub fn resolve_keitora_bin(wt_path: &Path, sources: &KeitoraBinSources) -> Optio
         let cli = dir.join(format!("keitora{exe}"));
         let app = dir.join(format!("keitora-app{exe}"));
         // `is_file()` (not `exists()`) so a directory named `keitora-app` can't satisfy it.
-        if is_exec(&cli) && app.is_file() {
+        if bin_is_quotable(&cli.to_string_lossy()) && is_exec(&cli) && app.is_file() {
             return Some(cli.to_string_lossy().into_owned());
         }
     }
@@ -339,14 +351,15 @@ pub fn resolve_keitora_bin(wt_path: &Path, sources: &KeitoraBinSources) -> Optio
 
 /// The `keitora` CLI to embed in a file every worktree shares (the global agy
 /// hooks): on PATH, then the `[cli].path` override, then the app-bundled CLI. Never
-/// a worktree build. Only an absolute path to a runnable file counts.
+/// a worktree build. Only an absolute path to a runnable file counts, and one a hook's
+/// command can quote ([`bin_is_quotable`]).
 pub fn resolve_global_keitora_bin(sources: &KeitoraBinSources) -> Option<String> {
     [&sources.on_path, &sources.override_path, &sources.app_cli]
         .into_iter()
         .flatten()
         .find(|p| {
-            let p = Path::new(p.as_str());
-            p.is_absolute() && is_exec(p)
+            let path = Path::new(p.as_str());
+            bin_is_quotable(p) && path.is_absolute() && is_exec(path)
         })
         .cloned()
 }
@@ -989,6 +1002,66 @@ mod tests {
         assert!(first.contains("session gate --provider claude"));
         install_hooks_for(tmp.path(), "/abs/keitora");
         assert_eq!(first, std::fs::read_to_string(&file).unwrap());
+    }
+
+    /// A path the hooks' shell would expand is never embedded: the next source is used.
+    #[cfg(unix)]
+    #[test]
+    fn a_bin_a_hook_cannot_quote_is_passed_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let good = s(&mk_runnable(tmp.path(), "keitora"));
+        assert!(bin_is_quotable(
+            "/Applications/Keitora.app/Contents/MacOS/keitora-cli"
+        ));
+        assert!(bin_is_quotable("/Users/me/my tools/it's é/keitora"));
+        for name in ["a$b", "a\"b", "a`b", "a\\b", "a\nb"] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let bad = s(&mk_runnable(&dir, "keitora"));
+            assert!(!bin_is_quotable(&bad), "{bad}");
+            let all = |good: Option<String>| {
+                [
+                    KeitoraBinSources {
+                        on_path: Some(bad.clone()),
+                        app_cli: good.clone(),
+                        ..Default::default()
+                    },
+                    KeitoraBinSources {
+                        override_path: Some(bad.clone()),
+                        app_cli: good,
+                        ..Default::default()
+                    },
+                ]
+            };
+            for sources in all(Some(good.clone())) {
+                assert_eq!(
+                    resolve_keitora_bin(tmp.path(), &sources),
+                    Some(good.clone())
+                );
+                assert_eq!(resolve_global_keitora_bin(&sources), Some(good.clone()));
+                let kept = sources.runnable();
+                assert_eq!((kept.on_path, kept.override_path), (None, None));
+            }
+            for sources in all(None) {
+                assert_eq!(resolve_keitora_bin(tmp.path(), &sources), None);
+                assert_eq!(resolve_global_keitora_bin(&sources), None);
+            }
+            let app = KeitoraBinSources {
+                app_cli: Some(bad.clone()),
+                ..Default::default()
+            };
+            assert_eq!(resolve_keitora_bin(tmp.path(), &app), None);
+            // A worktree's own build in such a folder.
+            let dbg = dir.join("target").join("debug");
+            std::fs::create_dir_all(&dbg).unwrap();
+            mk_runnable(&dbg, "keitora");
+            mk_runnable(&dbg, "keitora-app");
+            assert_eq!(
+                resolve_keitora_bin(&dir, &KeitoraBinSources::default()),
+                None
+            );
+        }
     }
 
     // resolve_keitora_bin's runnability gate is exec-bit-based on unix; the Windows

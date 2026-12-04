@@ -10,11 +10,12 @@
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keitora_core::agent_updates::model::is_codex_update_screen;
 use keitora_core::agent_updates::{
     AgentUpdates, RunPlan, RunRefusal, RunTicket, UpdatePane, UPDATE_PANE_SHELLS,
+    UPDATE_PANE_SHELLS_UNIX,
 };
 use keitora_core::locks::lock;
 use keitora_surfaces::{BackendError, Event};
@@ -59,8 +60,12 @@ pub(crate) fn run(
     if updates.snapshot().checked_at.is_none() {
         updates.check(false);
     }
+    let shells: &[_] = match cfg!(unix) {
+        true => &UPDATE_PANE_SHELLS_UNIX,
+        false => &UPDATE_PANE_SHELLS,
+    };
     let ticket = updates
-        .start_run(&*pane, cli, cfg!(windows), &UPDATE_PANE_SHELLS, &|c| {
+        .start_run(&*pane, cli, cfg!(windows), shells, &|c| {
             guard.update_program(cli, c)
         })
         .map_err(map_refusal)?;
@@ -94,6 +99,12 @@ pub(crate) fn close(updates: &AgentUpdates, cell: &PaneCell) -> Result<(), Backe
 }
 
 // ── The update pane on the home's server ─────────────────────────────────────
+
+/// How long a new pane's shell may take to show itself, and how often it is looked for.
+const SHELL_WAIT: Duration = Duration::from_secs(2);
+const SHELL_POLL: Duration = Duration::from_millis(50);
+/// What a shell that never showed itself is called.
+const UNTOLD_SHELL: &str = "a shell that couldn't be told";
 
 /// How long after typing the line Enter is pressed.
 const SUBMIT_DELAY: Duration = Duration::from_millis(60);
@@ -132,6 +143,19 @@ impl AgentUpdatePane {
             env,
             slot: Mutex::default(),
         }
+    }
+
+    /// The file name of the image of `pane`'s shell, when it can be told now.
+    fn shell_of(&self, pane: &HostPane) -> Result<Option<String>, String> {
+        let procs = self.io.processes(pane).map_err(|e| e.to_string())?;
+        Ok(procs
+            .shell_pid
+            .and_then(|pid| self.io.image_of(pid))
+            .and_then(|i| {
+                Path::new(&i.image)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            }))
     }
 
     /// The pane, when its generation is `gen`.
@@ -184,20 +208,23 @@ impl UpdatePane for AgentUpdatePane {
         Ok(slot.gen)
     }
 
-    /// The file name of the pane's shell's image (`cmd.exe`).
+    /// The file name of the pane's shell's image (`cmd.exe`, `zsh`). On Unix, where shells
+    /// differ, one that can't be told in [`SHELL_WAIT`] is named as such, so nothing is typed.
     fn shell(&self) -> Result<Option<String>, String> {
         let Some(pane) = self.pane() else {
             return Ok(None);
         };
-        let procs = self.io.processes(&pane).map_err(|e| e.to_string())?;
-        Ok(procs
-            .shell_pid
-            .and_then(|pid| self.io.image_of(pid))
-            .and_then(|i| {
-                Path::new(&i.image)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            }))
+        if cfg!(unix) {
+            let until = Instant::now() + SHELL_WAIT;
+            loop {
+                match self.shell_of(&pane) {
+                    Ok(Some(name)) => return Ok(Some(name)),
+                    _ if Instant::now() >= until => return Ok(Some(UNTOLD_SHELL.into())),
+                    _ => std::thread::sleep(SHELL_POLL),
+                }
+            }
+        }
+        self.shell_of(&pane)
     }
 
     /// Type the update line once the guard passed it, holding its program's vetted handle
@@ -208,10 +235,12 @@ impl UpdatePane for AgentUpdatePane {
     /// hold forbids, so its hold ends once the line is submitted. Sharing delete instead
     /// would let a rename-then-replace swap any program while it is held, so the hold stays
     /// read-only, and only that program's last moment (Enter to `cmd` starting it) is
-    /// unpinned.
+    /// unpinned. On Unix the hold keeps nothing in place, and the program's recheck right
+    /// before the typing is all there is.
     fn type_line(&self, gen: u64, line: &str) -> Result<(), String> {
         let pane = self.pane_of(gen).ok_or("the update pane was replaced")?;
         let held = self.guard.update_line(line)?;
+        held.exe.recheck()?;
         type_and_submit(&*self.io, &pane, line, SUBMIT_DELAY).map_err(|e| e.to_string())?;
         if !held.replaces_itself {
             // A program that already exited is fine: the wait only bounds the hold.

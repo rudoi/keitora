@@ -8,6 +8,9 @@
 //! `version_skew` check offers the refresh when PATH's `keitora` is that copy and it is stale
 //! or older, and [`refresh`] replaces it.
 //!
+//! On a Mac nothing is copied and nothing goes stale: the panes' `PATH` starts with a folder
+//! in the run's own data folder that links to the shipped CLI ([`pane_cli_dir_for_data`]).
+//!
 //! The app has no managed copy ([`managed_dir`] is `None` for it): the `keitora` on its
 //! PATH belongs to the installed Keitora, and a second writer would leave that copy stale.
 //!
@@ -130,6 +133,62 @@ pub fn pane_cli_dir(base: Option<PathBuf>) -> Option<PathBuf> {
     mirror_for_panes(&dir, &bundled)
 }
 
+/// The folder in a run's data folder whose `keitora` links to the shipped CLI, on Unix.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const PANE_BIN: &str = "pane-bin";
+
+/// The folder to put first on a pane's `PATH` on Unix: `<data_dir>/pane-bin`, this user's
+/// alone, whose `keitora` is a link to `bundled` (made, or pointed again after the app moved).
+/// `None`, with the reason logged, when the folder is a link or no folder, or when its
+/// `keitora` is something other than a link: neither is touched.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn pane_cli_dir_in(data_dir: &Path, bundled: &Path) -> Option<PathBuf> {
+    match link_for_panes(data_dir, bundled) {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            eprintln!("keitora-app: the panes get no keitora CLI folder: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn link_for_panes(data_dir: &Path, bundled: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = data_dir.join(PANE_BIN);
+    let at = |e: std::io::Error| format!("{}: {e}", dir.display());
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!("{} is not a plain folder", dir.display()));
+        }
+        // Only its owner may do this.
+        Ok(_) => std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).map_err(at)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(at)?,
+        Err(e) => return Err(at(e)),
+    }
+    let link = dir.join("keitora");
+    if std::fs::read_link(&link).is_ok_and(|to| to == bundled) {
+        return Ok(dir);
+    }
+    keitora_core::hooks::cli_install::install_symlink(bundled, &link)?;
+    Ok(dir)
+}
+
+/// [`pane_cli_dir_in`] for this build's shipped CLI; `None` without one (a dev or
+/// translocated build), so the panes' `PATH` is unchanged and nothing is made.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn pane_cli_dir_for_data(data_dir: &Path) -> Option<PathBuf> {
+    pane_cli_dir_in(data_dir, &crate::hooks::shipped_cli()?)
+}
+
 /// A binary's `--version`.
 pub(crate) type VersionFn = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 /// The `keitora` on PATH, looked up again on every probe.
@@ -157,11 +216,12 @@ impl CliParts {
         let dir = managed_dir(cfg!(windows), host.managed_cli_base.clone())?;
         let bundled = crate::hooks::shipped_cli()?;
         let on_path_env = host.spawn.clone();
+        let login_shell = host.login_shell_path;
         let version_env = host.spawn.clone();
         Some(CliParts {
             dir,
             bundled,
-            on_path: Arc::new(move || crate::real::keitora_on_path(&on_path_env)),
+            on_path: Arc::new(move || crate::real::keitora_on_path(&on_path_env, login_shell)),
             version: Arc::new(move |bin| real_version(bin, &version_env)),
             spawn: |job| {
                 std::thread::spawn(job);

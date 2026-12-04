@@ -140,6 +140,7 @@ fn a_keitora_elsewhere_on_path_is_never_touched() {
 /// A running `keitora.exe` stands in as a plain temp file held open without write or
 /// delete sharing: it can be neither replaced nor moved aside, so the refresh fails and
 /// leaves the old copy, with no temp file behind.
+// Windows only: only a running exe is locked there, and the managed copy is Windows' alone.
 #[cfg(windows)]
 #[test]
 fn a_locked_copy_is_kept_and_nothing_is_left_behind() {
@@ -170,6 +171,7 @@ fn a_locked_copy_is_kept_and_nothing_is_left_behind() {
 
 /// A managed folder that is a junction is left alone: the copy, its temp file and the
 /// sweep would land in the folder it points at.
+// Windows only: only a running exe is locked there, and the managed copy is Windows' alone.
 #[cfg(windows)]
 #[test]
 fn a_managed_folder_that_is_a_junction_is_left_alone() {
@@ -397,6 +399,7 @@ fn a_failed_pane_mirror_keeps_a_copy_or_gives_no_folder() {
 
 /// A folder, or its parent, that is a junction: nothing is written where it points, and the
 /// panes get no folder.
+// Windows only: only a running exe is locked there, and the managed copy is Windows' alone.
 #[cfg(windows)]
 #[test]
 fn the_pane_mirror_refuses_a_junction() {
@@ -414,5 +417,95 @@ fn the_pane_mirror_refuses_a_junction() {
         }
         assert_eq!(mirror_for_panes(&dir, &bundled), None, "parent={parent}");
         assert!(names(&elsewhere).is_empty(), "parent={parent}");
+    }
+}
+
+// ── The panes' folder on Unix ───────────────────────────────────────────────
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        bundled: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled = shipped(tmp.path(), b"cli");
+        Fixture { tmp, bundled }
+    }
+
+    impl Fixture {
+        fn data(&self) -> PathBuf {
+            self.tmp.path().join("data")
+        }
+        fn dir(&self) -> PathBuf {
+            self.data().join("pane-bin")
+        }
+        fn link(&self) -> PathBuf {
+            self.dir().join("keitora")
+        }
+        fn made(&self) -> Option<PathBuf> {
+            pane_cli_dir_in(&self.data(), &self.bundled)
+        }
+        fn mode(&self) -> u32 {
+            std::fs::metadata(self.dir()).unwrap().permissions().mode() & 0o777
+        }
+    }
+
+    #[test]
+    fn the_panes_folder_is_private_and_links_the_shipped_cli() {
+        let f = fixture();
+        assert_eq!(f.made(), Some(f.dir()));
+        assert_eq!(std::fs::read_link(f.link()).unwrap(), f.bundled);
+        assert_eq!(f.mode(), 0o700);
+        assert_eq!(names(&f.dir()), ["keitora"]);
+        // The same again changes nothing, but the folder is private again.
+        std::fs::set_permissions(f.dir(), PermissionsExt::from_mode(0o755)).unwrap();
+        let before = std::fs::symlink_metadata(f.link()).unwrap();
+        assert_eq!(f.made(), Some(f.dir()));
+        let after = std::fs::symlink_metadata(f.link()).unwrap();
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(f.mode(), 0o700);
+    }
+
+    #[test]
+    fn a_moved_app_points_the_link_again() {
+        let mut f = fixture();
+        f.made().unwrap();
+        let moved = f.tmp.path().join("moved");
+        std::fs::rename(f.tmp.path().join("app"), &moved).unwrap();
+        f.bundled = moved.join("keitora-cli.exe");
+        assert_eq!(f.made(), Some(f.dir()));
+        assert_eq!(std::fs::read_link(f.link()).unwrap(), f.bundled);
+    }
+
+    #[test]
+    fn a_folder_or_entry_that_isn_t_ours_is_left_alone() {
+        let f = fixture();
+        std::fs::create_dir(f.data()).unwrap();
+        let other = f.tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        symlink(&other, f.dir()).unwrap();
+        assert_eq!(f.made(), None, "a link");
+        assert!(names(&other).is_empty());
+        std::fs::remove_file(f.dir()).unwrap();
+        std::fs::write(f.dir(), "x").unwrap();
+        assert_eq!(f.made(), None, "a file");
+        std::fs::remove_file(f.dir()).unwrap();
+        std::fs::create_dir(f.dir()).unwrap();
+        std::fs::write(f.link(), "mine").unwrap();
+        assert_eq!(f.made(), None, "a regular keitora");
+        assert_eq!(std::fs::read(f.link()).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn a_build_that_ships_no_cli_makes_nothing() {
+        let f = fixture();
+        assert_eq!(pane_cli_dir_for_data(&f.data()), None);
+        assert!(!f.data().exists());
     }
 }

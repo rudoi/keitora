@@ -35,7 +35,19 @@ pub(crate) type Created = (PathBuf, Vec<(String, OsString)>);
 pub(crate) type Hook = Box<dyn FnOnce() + Send>;
 
 /// The image a pane's shell reports.
-pub(crate) const CMD_IMAGE: &str = r"C:\Windows\System32\cmd.exe";
+pub(crate) const CMD_IMAGE: &str = if cfg!(unix) {
+    "/opt/homebrew/bin/node"
+} else {
+    r"C:\Windows\System32\cmd.exe"
+};
+/// A shell's pid that is no pane's own: on Unix a pane's own becomes its agent's.
+pub(crate) const BARE_SHELL: u32 = if cfg!(unix) { 900 } else { 1001 };
+/// The image of a pane's bare shell.
+const SHELL_IMAGE: &str = if cfg!(unix) {
+    "/bin/zsh"
+} else {
+    r"C:\Windows\System32\cmd.exe"
+};
 
 /// What `processes` answers.
 #[derive(Clone, Debug, Default)]
@@ -122,6 +134,8 @@ pub struct FakeHost {
     /// Every create is refused with this before anything runs (as the live gate refuses a
     /// lane another Keitora has a pane in), until cleared.
     pub(crate) refuse_create: Mutex<Option<HostError>>,
+    /// Why the panes' shell can't start an agent.
+    pub(crate) no_agent_shell: Mutex<Option<String>>,
     /// Run (once) by the next pane list read, before it answers.
     pub(crate) on_list: Mutex<Option<Hook>>,
     /// Every agent run is refused with this before anything is typed, until cleared.
@@ -139,7 +153,8 @@ pub const PID: u32 = 4242;
 /// A pane's shell pid and its agent's pid, from its id (`p3` -> 1003, 2003).
 fn pids_of(pane: &HostPane) -> (u32, u32) {
     let n: u32 = pane.pane_id.trim_start_matches('p').parse().unwrap_or(0);
-    (1000 + n, 2000 + n)
+    // On Unix an agent takes its shell's place and pid.
+    (1000 + n, if cfg!(unix) { 1000 } else { 2000 } + n)
 }
 
 impl FakeHost {
@@ -247,7 +262,7 @@ impl FakeHost {
     }
 
     /// The agent prompts sent into panes, as `(pane id, text)`.
-    #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows-only real-projects tests
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))] // used by the real-projects tests
     pub(crate) fn prompts(&self) -> Vec<(String, String)> {
         lock(&self.prompts).clone()
     }
@@ -259,7 +274,13 @@ impl FakeHost {
 
     /// Every agent it started has exited: each pane is a bare shell again.
     pub(crate) fn forget_agents(&self) {
-        lock(&self.agents).clear();
+        for id in std::mem::take(&mut *lock(&self.agents)).into_keys() {
+            let (shell, _) = pids_of(&HostPane {
+                pane_id: id,
+                terminal_id: String::new(),
+            });
+            lock(&self.images).insert(shell, SHELL_IMAGE.into());
+        }
     }
 
     /// The agent runs that reached the host (`run <pane> <exe>[ <word>…]`).
@@ -384,6 +405,10 @@ impl SessionHost for FakeHost {
         Ok(self.up())
     }
 
+    fn no_agent_shell(&self) -> Option<String> {
+        lock(&self.no_agent_shell).clone()
+    }
+
     fn create(
         &self,
         cwd: &Path,
@@ -413,7 +438,7 @@ impl SessionHost for FakeHost {
         };
         lock(&self.cwds).insert(pane.pane_id.clone(), cwd.to_path_buf());
         let (shell, _) = pids_of(&pane);
-        lock(&self.images).insert(shell, CMD_IMAGE.into());
+        lock(&self.images).insert(shell, SHELL_IMAGE.into());
         lock(&self.panes).push(pane.clone());
         Ok(pane)
     }
@@ -437,7 +462,8 @@ impl SessionHost for FakeHost {
         }
         let is_exe = exe
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            || (cfg!(unix) && !crate::sessions::pane_io::is_shim(exe));
         let image = if is_exe {
             exe.to_string_lossy().into_owned()
         } else {
@@ -476,7 +502,7 @@ impl SessionHost for FakeHost {
             .filter_map(|p| {
                 let procs = PaneIo::processes(self, p).ok()?;
                 let pid = *procs.pids.first()?;
-                let image = lock(&self.images).get(&pid).cloned()?;
+                let image = PaneIo::image_of(self, pid)?.image;
                 let name = Path::new(&image)
                     .file_stem()?
                     .to_string_lossy()
@@ -623,9 +649,11 @@ impl PaneIo for FakeHost {
     }
 
     fn image_of(&self, pid: u32) -> Option<ProcessImage> {
-        lock(&self.images).get(&pid).map(|image| ProcessImage {
-            image: image.clone(),
-        })
+        let known = lock(&self.images).get(&pid).cloned();
+        let bare = cfg!(unix) && pid == BARE_SHELL;
+        known
+            .or_else(|| bare.then(|| SHELL_IMAGE.to_string()))
+            .map(|image| ProcessImage { image })
     }
 }
 
@@ -707,9 +735,11 @@ pub fn agent_tuning(
     home: &crate::real::Home,
     tuning: super::SessionTuning,
 ) -> super::SessionTuning {
-    let bin = root.join("hook-bin").join("keitora.exe");
+    let bin = root
+        .join("hook-bin")
+        .join(format!("keitora{}", std::env::consts::EXE_SUFFIX));
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    std::fs::write(&bin, "").unwrap();
+    keitora_core::hooks::claude::write_executable(&bin, "");
     let bin = bin.display().to_string();
     let base = root.join("gemini");
     let agy = keitora_core::hooks::fill::AgyTargets {

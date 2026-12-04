@@ -1,7 +1,8 @@
 //! The macOS app menu, the platform's default menu bar (`Menu::default` with "Check for
-//! Updates…" after About): App (Check for Updates…, Services, Hide, Hide Others, Quit), File
-//! (Close Window), Edit (Undo, Redo, Cut, Copy, Paste, Select All), View (Enter Full Screen)
-//! and Window (Minimize, Zoom, Close Window). GPUI has no About panel, so there is no About.
+//! Updates…" after About): App (About, Check for Updates…, Services, Hide, Hide Others, Quit),
+//! File (Close Window), Edit (Undo, Redo, Cut, Copy, Paste, Select All), View (Enter Full
+//! Screen) and Window (Minimize, Zoom, Close Window). About opens the system's own About panel,
+//! which reads the name, version and icon from the app's Info.plist.
 //!
 //! The menu is built on every platform (so its tests run anywhere) and installed only on
 //! macOS. Quit and Close Window ask the window's close guard, so the stop-sessions question
@@ -14,6 +15,7 @@ use gpui_kit::{actions, App, Menu, MenuItem, OsAction, SystemMenuType};
 actions!(
     keitora_menu,
     [
+        About,
         CheckForUpdates,
         Hide,
         HideOthers,
@@ -29,6 +31,8 @@ actions!(
 pub fn menus(app: &str) -> Vec<Menu> {
     vec![
         Menu::new(app.to_string()).items([
+            MenuItem::action(format!("About {app}"), About),
+            MenuItem::separator(),
             MenuItem::action("Check for Updates…", CheckForUpdates),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -75,6 +79,7 @@ pub const SHORTCUTS: [(&str, &str); 6] = [
 /// handler). An action dispatched to the window in front runs while that window is being
 /// updated, so anything that updates a window is deferred until it is done.
 pub fn handle(cx: &mut App) {
+    cx.on_action(|_: &About, cx| cx.defer(|_| about_panel()));
     cx.on_action(|_: &CheckForUpdates, cx| {
         let Some(store) = crate::updates::store_opt(cx) else {
             return;
@@ -97,6 +102,14 @@ pub fn handle(cx: &mut App) {
     cx.on_action(|_: &ToggleFullScreen, cx| on_active(cx, |w| w.toggle_fullscreen()));
     cx.on_action(|_: &Minimize, cx| on_active(cx, |w| w.minimize_window()));
     cx.on_action(|_: &Zoom, cx| on_active(cx, |w| w.zoom_window()));
+}
+
+/// The system's standard About panel (macOS); nothing elsewhere.
+fn about_panel() {
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).orderFrontStandardAboutPanel(None);
+    }
 }
 
 /// Run `f` on the window in front, once the action's own update of it is done.
@@ -141,13 +154,15 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_bar_is_the_default_one_without_about() {
+    fn the_menu_bar_is_the_default_one_with_about_first() {
         let m = menus("Keitora");
         let tops: Vec<String> = m.iter().map(|m| m.name.to_string()).collect();
         assert_eq!(tops, ["Keitora", "File", "Edit", "View", "Window"]);
         assert_eq!(
             names(&m[0]),
             [
+                "About Keitora",
+                "—",
                 "Check for Updates…",
                 "—",
                 "Services",

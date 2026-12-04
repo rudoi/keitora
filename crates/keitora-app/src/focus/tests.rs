@@ -1478,6 +1478,42 @@ fn off_windows_the_clipboard_chords_reach_the_shell(cx: &mut TestAppContext) {
     assert_eq!(r.clipboard(cx).as_deref(), Some("nope"), "nothing copied");
 }
 
+// On a Mac, Cmd+C copies a selection (and never reaches the shell), Cmd+V pastes, and
+// Ctrl+C stays the interrupt.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn cmd_c_copies_and_cmd_v_pastes_on_a_mac(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.type_text(cx, "echo hi");
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    // No selection: nothing is sent and the clipboard stays.
+    let from = r.n_calls(MAIN);
+    r.press(cx, "cmd-c");
+    assert!(r.calls_since(MAIN, from).is_empty());
+    assert_eq!(r.clipboard(cx).as_deref(), Some("before"));
+    // A selection is copied, then cleared.
+    let (a, b) = (r.edge(cx, 0, 0), r.edge(cx, 9, 3));
+    r.drag_select(cx, a, b);
+    let from = r.n_calls(MAIN);
+    r.press(cx, "cmd-c");
+    assert!(r.calls_since(MAIN, from).is_empty(), "no key for the shell");
+    let copied = r.clipboard(cx).unwrap();
+    assert_ne!(copied, "before");
+    let from = r.n_calls(MAIN);
+    r.press(cx, "cmd-c");
+    assert!(r.calls_since(MAIN, from).is_empty());
+    assert_eq!(r.clipboard(cx), Some(copied), "the selection was cleared");
+    // Cmd+V pastes.
+    cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
+    let from = r.n_calls(MAIN);
+    r.press(cx, "cmd-v");
+    assert_eq!(r.pastes_since(MAIN, from), vec![block("pasted")]);
+    // Ctrl+C is still the interrupt.
+    let from = r.n_calls(MAIN);
+    r.press(cx, "ctrl-c");
+    assert_eq!(r.calls_since(MAIN, from), vec![MockCall::Bytes(vec![3])]);
+}
+
 #[gpui::test]
 fn ctrl_v_pastes_normalised_text(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
@@ -1717,7 +1753,11 @@ fn an_image_paste_saves_the_image_and_pastes_its_path(cx: &mut TestAppContext) {
     r.paste(cx);
     assert_eq!(
         r.pastes_since(MAIN, from),
-        vec![block(r#""C:\Users\x\my file.txt" D:\repos\proj\a.txt "#)]
+        vec![block(if cfg!(unix) {
+            r"'C:'\\'Users'\\'x'\\'my file.txt' 'D:'\\'repos'\\'proj'\\'a.txt' "
+        } else {
+            r#""C:\Users\x\my file.txt" D:\repos\proj\a.txt "#
+        })]
     );
 }
 
@@ -1755,7 +1795,11 @@ fn a_file_drop_pastes_quoted_paths_only_while_running(cx: &mut TestAppContext) {
     );
     assert_eq!(
         r.pastes_since(MAIN, from),
-        vec![block(r#""C:\Users\x\my game\shot.png" D:\scratch\b.txt "#)]
+        vec![block(if cfg!(unix) {
+            r"'C:'\\'Users'\\'x'\\'my game'\\'shot.png' 'D:'\\'scratch'\\'b.txt' "
+        } else {
+            r#""C:\Users\x\my game\shot.png" D:\scratch\b.txt "#
+        })]
     );
     // An ended pane takes no drop.
     r.term.exit(MAIN);

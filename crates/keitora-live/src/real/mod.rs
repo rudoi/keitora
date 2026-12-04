@@ -56,7 +56,9 @@ use serde::Serialize;
 
 use crate::diff;
 use crate::flows::drive::{self as flow_drive, NoPaneReader, PaneReader};
-use crate::flows::guard::{FlowGuard, LiveFlows, LIVE_CHILD_VARS, SYSTEM_VARS};
+use crate::flows::guard::{
+    FlowGuard, LiveFlows, LIVE_CHILD_VARS, LIVE_SYSTEM_VARS, NPM_PREFIX_VARS,
+};
 use crate::flows::{FlowParts, Holds, NoPanes};
 use crate::health::HealthParts;
 use crate::hooks::HookParts;
@@ -105,6 +107,9 @@ pub struct Home {
 pub struct HostEnv {
     /// What the app's children inherit (its `PATH`, `SystemRoot` and the names to strip).
     pub spawn: keitora_core::run::SpawnEnv,
+    /// Search the login shell's `PATH` for the `keitora` command (macOS and Linux, the
+    /// machine's own discovery only).
+    pub login_shell_path: bool,
     /// The user's home, as the Run settings name it.
     pub user_home: Option<PathBuf>,
     /// The host's Antigravity config folder (`ANTIGRAVITY_CLI_CONFIG_DIR`); never a
@@ -125,6 +130,7 @@ impl HostEnv {
         let homes = settings.homes.as_ref();
         HostEnv {
             spawn: settings.spawn_env.clone(),
+            login_shell_path: homes.is_some_and(machine_discovery),
             user_home: homes.map(|h| h.user.home.clone()),
             antigravity_config: homes.and_then(|h| h.user.antigravity_config.clone()),
             no_agent_integration: settings.knobs.no_agent_integration,
@@ -142,6 +148,7 @@ impl HostEnv {
     pub(crate) fn for_tests() -> HostEnv {
         HostEnv {
             spawn: keitora_core::run::SpawnEnv::new(std::env::vars_os().collect()),
+            login_shell_path: false,
             user_home: None,
             antigravity_config: None,
             no_agent_integration: false,
@@ -234,7 +241,7 @@ impl Home {
     }
 
     /// This home on the machine `host` describes instead (a test's other app version).
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn with_host(mut self, host: HostEnv) -> Home {
         self.host = host;
         self
@@ -314,6 +321,12 @@ impl Home {
         })
     }
 
+    /// The run's data folder.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn data_dir(&self) -> Option<&Path> {
+        self.data.root.parent()
+    }
+
     /// Where this home's settings find the agent CLIs and the user's home.
     pub(crate) fn tools(&self) -> &Tools {
         &self.tools
@@ -339,7 +352,7 @@ impl Home {
 
     /// This home with its agents' Claude transcripts observed in `dir` (a test's stand-in
     /// for a Claude home).
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn with_claude_projects(mut self, dir: PathBuf) -> Home {
         if let Some(paths) = self.sessions.as_mut() {
             paths.claude_projects = Some(dir);
@@ -350,7 +363,7 @@ impl Home {
     /// Real projects with no lane yet (a fresh install, or no worktree on disk): no terminal
     /// server runs, and a lane added now opens at the next start.
     /// The lanes of this real-projects home (`None` on every other home).
-    fn real_lanes(&self) -> Option<&[LiveLane]> {
+    pub(crate) fn real_lanes(&self) -> Option<&[LiveLane]> {
         self.sessions.as_ref().map(|s| s.lanes.as_slice())
     }
 
@@ -393,10 +406,19 @@ impl Home {
         })
     }
 
-    /// Whether this build owns the managed `keitora` CLI copy: the CLI on PATH is then this
-    /// build's own, so a task DB it migrates locks no other CLI out.
+    /// Whether the `keitora` CLI on PATH is this build's own, so a task DB it migrates locks
+    /// no other CLI out. On Windows: this build owns the managed CLI copy. Elsewhere: this
+    /// build ships a CLI, and the `keitora` the user's PATH finds is that very file (the
+    /// installed link into the app), or there is none.
     pub(crate) fn owns_cli(&self) -> bool {
-        crate::managed_cli::CliParts::production(&self.host).is_some()
+        if cfg!(windows) {
+            return crate::managed_cli::CliParts::production(&self.host).is_some();
+        }
+        let Some(shipped) = crate::hooks::shipped_cli() else {
+            return false;
+        };
+        let on_path = keitora_on_path(&self.host.spawn, self.host.login_shell_path);
+        cli_is_shipped(on_path.as_deref(), &shipped)
     }
 
     /// Where a real-projects run records the drive requests it claimed (beside its shells'
@@ -606,7 +628,11 @@ impl LiveDirs {
         LiveDirs {
             ubt_log: homes.user.ubt_log.clone(),
             user_home: Some(homes.user.home.clone()),
-            keitora_on_path: keitora_on_path(spawn),
+            keitora_on_path: crate::hooks::ours_on_path(
+                cfg!(target_os = "macos"),
+                crate::hooks::shipped_cli().as_deref(),
+                keitora_on_path(spawn, machine_discovery(homes)),
+            ),
             status_db: Some(homes.status_db()),
             claude_config_dir: Some(homes.user.claude_config.clone().into_os_string()),
             codex_home: Some(homes.user.codex_home.clone()),
@@ -620,18 +646,60 @@ impl LiveDirs {
     }
 }
 
+/// Whether a run on `homes` reads the machine itself (an installed run on the user's own
+/// home), not only what the run was given.
+fn machine_discovery(homes: &keitora_core::run::Homes) -> bool {
+    homes.agents == keitora_core::run::AgentDiscovery::Machine
+}
+
+/// Whether `on_path`, the `keitora` a PATH finds, is the shipped CLI `shipped` once links
+/// are followed; true when no `keitora` is found. A path that can't be resolved is another
+/// CLI.
+pub(crate) fn cli_is_shipped(on_path: Option<&Path>, shipped: &Path) -> bool {
+    let Some(found) = on_path else {
+        return true;
+    };
+    match (std::fs::canonicalize(found), std::fs::canonicalize(shipped)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// The `keitora` CLI on the children's `PATH` in `spawn`.
 #[cfg(windows)]
-pub(crate) fn keitora_on_path(spawn: &keitora_core::run::SpawnEnv) -> Option<PathBuf> {
+pub(crate) fn keitora_on_path(
+    spawn: &keitora_core::run::SpawnEnv,
+    _login_shell: bool,
+) -> Option<PathBuf> {
     keitora_tasks::keitora_in_path(&spawn.path()?.to_string_lossy())
 }
 
-/// The `keitora` CLI on the login shell's `PATH` (a GUI app's own `PATH` is not the user's
-/// there): a machine read, as the agents' machine discovery is.
+/// The `keitora` CLI on the login shell's `PATH` when `login_shell` (a GUI app's own `PATH`
+/// is not the user's there): a machine read, as the agents' machine discovery is. Otherwise
+/// the one on the children's `PATH` in `spawn`, so a run on a given home reads no machine.
 #[cfg(not(windows))]
 #[allow(clippy::disallowed_methods)] // the login shell's PATH, as the hook writer reads it
-pub(crate) fn keitora_on_path(_spawn: &keitora_core::run::SpawnEnv) -> Option<PathBuf> {
-    keitora_tasks::keitora_on_path().map(PathBuf::from)
+pub(crate) fn keitora_on_path(
+    spawn: &keitora_core::run::SpawnEnv,
+    login_shell: bool,
+) -> Option<PathBuf> {
+    keitora_on_path_with(spawn, login_shell, || {
+        keitora_tasks::keitora_on_path().map(PathBuf::from)
+    })
+}
+
+/// [`keitora_on_path`] with the login shell's lookup given.
+#[cfg(not(windows))]
+fn keitora_on_path_with(
+    spawn: &keitora_core::run::SpawnEnv,
+    login_shell: bool,
+    login_lookup: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if login_shell {
+        login_lookup()
+    } else {
+        keitora_tasks::keitora_in_path(&spawn.path()?.to_string_lossy())
+    }
 }
 
 /// A project's registry and its own config, from one read ([`State::config_by_key`]).
@@ -784,9 +852,11 @@ impl State {
         let app_env = parts
             .app_env
             .unwrap_or_else(|| live_app_env(&home.host.spawn));
-        let guard = Arc::new(
-            FlowGuard::new(system_env(&home.host.spawn)).with_live(home.live_flows(app_env)),
-        );
+        let login_path = sessions.as_ref().and_then(|se| se.host().login_path());
+        let live = home
+            .live_flows(app_env)
+            .map(|l| l.with_login_path(login_path, home.host.login_shell_path));
+        let guard = Arc::new(FlowGuard::new(system_env(&home.host.spawn)).with_live(live));
         Arc::new_cyclic(|me| {
             let panes: Arc<dyn PaneControl> = match (parts.panes, &sessions) {
                 (Some(p), _) => p,
@@ -1065,7 +1135,8 @@ impl State {
     /// foreground besides its shell, from one read of its processes: nothing, the
     /// worktree's agent CLI, another program, or (no answer, no shell pid, a program with no
     /// image) unknown. A lane launched through a shim runs its agent under a script host,
-    /// which counts as the agent.
+    /// which counts as the agent (on Unix any program does: a script's host and a versioned
+    /// file can have any name).
     pub(crate) fn pane_foreground(&self, key: &str, wt: &str) -> Foreground {
         const SCRIPT_HOSTS: [&str; 4] = ["node", "bun", "deno", "python"];
         let (Some(se), Some(cli)) = (&self.sessions, self.cli_of(key, wt)) else {
@@ -1081,18 +1152,23 @@ impl State {
         let Some(shell) = procs.shell_pid else {
             return Foreground::Unknown;
         };
-        let images: Vec<Option<String>> = procs
-            .pids
-            .iter()
-            .filter(|&&pid| pid != shell)
-            .map(|&pid| io.image_of(pid).map(|i| i.image))
+        let images: Vec<Option<String>> = crate::sessions::pane_io::candidate_pids(&*io, &procs)
+            .into_iter()
+            .map(|pid| io.image_of(pid).map(|i| i.image))
             .collect();
         if images.is_empty() {
-            return Foreground::Bare;
+            // On Unix the shell's own pid may be the agent: an image that can't be read
+            // leaves that open.
+            let unread = || io.image_of(shell).is_none_or(|i| i.image.is_empty());
+            return match cfg!(unix) && unread() {
+                true => Foreground::Unknown,
+                false => Foreground::Bare,
+            };
         }
         let binary = cli.spec().binary;
         let agent = |image: &str| {
             crate::sessions::pane_io::image_is_binary(image, binary)
+                || (b.via_shim && cfg!(unix))
                 || (b.via_shim
                     && SCRIPT_HOSTS
                         .iter()
@@ -1105,6 +1181,11 @@ impl State {
             Some(known) => Foreground::Other(known.into_iter().next().unwrap_or_default()),
             None => Foreground::Unknown,
         }
+    }
+
+    /// Refuses while the sessions are held ([`crate::sessions::hold`]).
+    pub(crate) fn refuse_held(&self) -> Result<(), BackendError> {
+        self.sessions.as_ref().map_or(Ok(()), |se| se.refuse_held())
     }
 
     /// The running sessions whose worktree runs `cli`, keyed by resolved name;
@@ -1529,6 +1610,10 @@ fn recovery_settled(se: &Sessions) -> bool {
     let Some(r) = se.recovery() else {
         return true;
     };
+    // Held sessions start nothing, nor do those whose server was stopped while held.
+    if se.hold_quiet() {
+        return true;
+    }
     r.seq() >= 1
         && matches!(
             r.phase(),
@@ -1699,14 +1784,18 @@ pub(crate) fn open_task_db(db: &std::path::Path) -> Result<Option<LocalStore>, S
         .map_err(|e| e.to_string())
 }
 
-mod exec;
+pub(crate) mod exec;
 mod surface;
 
 pub use exec::Exec;
 use surface::LiveDiff;
 
-/// The system's tree killer, by full path (never looked up on `PATH`).
+/// The system's tree killer, by full path (never looked up on `PATH`). There is none on
+/// Unix, where a flow ends its child's process group instead.
 pub(crate) fn taskkill(env: &keitora_core::run::SpawnEnv) -> PathBuf {
+    if cfg!(unix) {
+        return PathBuf::new();
+    }
     let system = env
         .get("SystemRoot")
         .map(OsString::from)
@@ -1728,16 +1817,17 @@ fn app_env_of<'a>(
 
 /// The app's own value in `env` of each of the system variables a spawned CLI keeps.
 pub(crate) fn system_env(env: &keitora_core::run::SpawnEnv) -> Vec<(String, OsString)> {
-    app_env_of(env, SYSTEM_VARS)
+    app_env_of(env, LIVE_SYSTEM_VARS)
 }
 
-/// The app's own `PATH`, [`LIVE_CHILD_VARS`] and `NPM_CONFIG_PREFIX` in `env`: what a live
+/// The app's own `PATH`, [`LIVE_CHILD_VARS`] and [`NPM_PREFIX_VARS`] in `env`: what a live
 /// flow's Codex takes from the app's environment, and how its npm finds its prefix.
 pub(crate) fn live_app_env(env: &keitora_core::run::SpawnEnv) -> Vec<(String, OsString)> {
     app_env_of(
         env,
-        ["PATH", "NPM_CONFIG_PREFIX"]
+        ["PATH"]
             .into_iter()
+            .chain(NPM_PREFIX_VARS)
             .chain(LIVE_CHILD_VARS),
     )
 }
@@ -1747,7 +1837,7 @@ pub(crate) fn live_app_env(env: &keitora_core::run::SpawnEnv) -> Vec<(String, Os
 /// for tests.
 pub struct Live {
     /// Every Surface but Diff.
-    exec: Arc<Exec>,
+    pub(crate) exec: Arc<Exec>,
     pub(crate) diff: Arc<LiveDiff>,
 }
 
@@ -1757,6 +1847,16 @@ impl Live {
     /// session action answers `Unavailable` with no host call. The server starts as the
     /// session worker's first job.
     pub fn open(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>) -> Live {
+        Self::open_with(home, opener, host, false)
+    }
+
+    /// [`Live::open`] with the sessions held: the server starts and nothing is resumed until
+    /// [`Exec::move_hold`]'s hold is dropped, which the caller must see to.
+    pub fn open_held(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>) -> Live {
+        Self::open_with(home, opener, host, true)
+    }
+
+    fn open_with(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>, hold: bool) -> Live {
         let mut parts = SettingsParts::production(&home.host);
         // The shell lanes are quiet: no agent-update schedule probing or fetching.
         if home.real_projects() {
@@ -1765,6 +1865,7 @@ impl Live {
         let flows = FlowParts::production(taskkill(&home.host.spawn));
         let tuning = SessionTuning {
             live_launcher: live_launcher(&home),
+            hold,
             ..SessionTuning::for_host(&home.host)
         };
         let hooks = Some(HookParts::production(&home.host));
@@ -1845,7 +1946,7 @@ impl Live {
     }
 
     /// [`Live::with_health`] whose sessions run on `host` with `tuning`.
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn with_sessions_and_health(
         home: Home,
         opener: Arc<dyn Opener>,

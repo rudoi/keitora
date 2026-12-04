@@ -602,6 +602,16 @@ Status: **Phase 0 ✅ done** · **Phase 1 ✅ done (PR #1)** · **Phase 2 ✅ do
   - Real-app smoke of the switch flow, and macOS/Linux discovery.
   - Before any dev-isolated run on a real machine, check that `KEITORA_HERDR_NO_INTEGRATION`
     reaches the app process and that `~/.gemini` has no new files afterwards.
+- **#0011 — Full macOS support for the GPUI app. ✅ done (PR #40).** On Apple silicon, the app starts,
+  adopts and stops its own terminal server through Unix sockets. It proves the server is its own by both
+  socket peers, start time, owner and program file, and it never kills on doubt. Agents start in zsh, bash
+  and fish with `exec`, from a checked line. The installed app moves the old app's sessions: it saves and
+  backs up their panes, stops the old server with its own stop call, then reopens them. After an update,
+  it retires its own earlier build's server the same way. A Mac app updates its task databases when the
+  `keitora` on PATH is its own CLI. Other fixes: Cmd+C/V and image paste, file drops, case-folded paths,
+  and the Dock `PATH`. Our own `hdiutil` step replaces `create-dmg`. Release CI signs and notarizes the
+  Mac app, and publish needs both platforms. Plan: `plans/0011-macos-support/`. Still owed: a real signed
+  release, and a VoiceOver/IME pass.
 
 - **Phase 5 — Polish & packaging. ✅ done (PR #7).** Scrollback search (xterm search addon + Cmd+F
   overlay); central keymap (`src/lib/keybindings.ts`: Cmd+↑/↓ worktree cycle, Cmd+F

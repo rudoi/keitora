@@ -90,12 +90,18 @@ pub fn quit_for_update(cx: &mut App) -> Result<(), String> {
     // macOS keeps an app without windows running, and its loop never returns to `main`: swap
     // the bundle and reopen it now that the windows have saved and gone, then quit.
     if releasing && cfg!(target_os = "macos") {
-        if let Some(q) = cx.try_global::<crate::updates::UpdateQuit>() {
-            // The reopened app must find the name free.
-            super::instance::release();
-            q.run_now();
-        }
-        cx.quit();
+        // The reopened app must find the name free.
+        let _ = crate::relaunch::release_start_quit(
+            cx,
+            super::instance::release,
+            |cx| {
+                if let Some(q) = cx.try_global::<crate::updates::UpdateQuit>() {
+                    q.run_now();
+                }
+                Ok(())
+            },
+            |cx| cx.quit(),
+        );
     }
     Ok(())
 }

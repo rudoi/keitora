@@ -248,6 +248,18 @@ impl SessionHost for LiveHost {
         })
     }
 
+    fn no_agent_shell(&self) -> Option<String> {
+        self.server
+            .home()
+            .agent_shell(None)
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    fn login_path(&self) -> Option<crate::login_env::LoginPath> {
+        self.server.home().login_path().cloned()
+    }
+
     fn create(
         &self,
         cwd: &Path,
@@ -380,8 +392,11 @@ pub fn clear_of(real_homes: Vec<PathBuf>, data: &Path) -> Vec<PathBuf> {
 /// beside the app's `exe`, its home in the run's data folder, panes only in the lanes'
 /// worktrees, every create behind the live gate (read through the registry's pinned herdr).
 /// The server starts from the environment the Run settings `settings` give the app's
-/// children, clear of the folders `live`. Windows only.
-#[cfg(windows)]
+/// children, clear of the folders `live`. Windows and macOS.
+///
+/// On a Mac it only builds the question for the login shell's `PATH` (`LoginPath`); the
+/// session worker's start asks it.
+#[cfg(any(windows, target_os = "macos"))]
 pub fn home_host(
     lanes: &crate::ServerLanes,
     pin: Option<PathBuf>,
@@ -389,18 +404,29 @@ pub fn home_host(
     settings: &keitora_core::run::RunSettings,
     exe: Option<&Path>,
 ) -> Result<LiveHost, String> {
-    use crate::server::agent::CliDir;
     use crate::server::isolation::RealLiveReads;
     use crate::server::lifecycle::{LiveGate, LiveShellSpec, RealServerOps};
     use crate::server::ServerSettings;
-    use keitora_core::herdr_bundle::bundled_or_pinned;
+    use keitora_core::herdr_bundle::{bundled_or_pinned, runnable};
     let homes = settings
         .homes
         .as_ref()
         .ok_or("a run without a home has no terminal server")?;
     let bin = bundled_or_pinned(pin, exe).ok_or("no bundled keitora-herdr beside the app")?;
+    runnable(&bin)?;
+    #[cfg(windows)]
     let vars: Vec<(OsString, OsString)> = settings.spawn_env.pairs().to_vec();
+    #[cfg(target_os = "macos")]
+    let (vars, login_path) = mac_shell(
+        homes.agents == keitora_core::run::AgentDiscovery::Machine,
+        settings.spawn_env.pairs(),
+        crate::login_env::account_shell,
+        |shell, env| crate::login_env::shell_path(shell, crate::login_env::PROBE_LIMIT, env),
+    )?;
+    #[cfg(windows)]
     let cli_base = crate::HostEnv::from_settings(settings).managed_cli_base;
+    #[cfg(target_os = "macos")]
+    let data_dir = homes.data_dir.clone();
     // Read the live machine only for a home that passes its own checks. The panes pass the
     // live gate and carry the home's Keitora variables.
     let pane_vars = lanes
@@ -426,16 +452,57 @@ pub fn home_host(
         // An agent CLI's update pane opens in the user's home.
         update_home: Some(homes.user.home.clone()),
         // Real projects' panes start their PATH with the managed keitora CLI's folder (the
-        // installed Keitora's identity only), mirrored at the first pane.
-        cli_dir: Some(CliDir::new(move || {
+        // installed Keitora's identity only), mirrored (on a Mac: linked) at the first pane.
+        #[cfg(windows)]
+        cli_dir: Some(crate::server::agent::CliDir::new(move || {
             crate::managed_cli::pane_cli_dir(cli_base.clone())
         })),
+        #[cfg(target_os = "macos")]
+        cli_dir: Some(crate::server::agent::CliDir::new(move || {
+            crate::managed_cli::pane_cli_dir_for_data(&data_dir)
+        })),
+        #[cfg(windows)]
+        login_path: None,
+        #[cfg(target_os = "macos")]
+        login_path: Some(login_path),
     };
     let server = Server::live(gate, spec, Arc::new(RealServerOps)).map_err(|e| e.to_string())?;
     Ok(LiveHost::new(server))
 }
 
-#[cfg(not(windows))]
+/// The variables and `PATH` a Mac's server starts with, from the Run settings' `pairs`. A
+/// run on the machine's own agents takes the account's shell and the `PATH` that shell sets
+/// up. Any other run (a Test home) takes its own `SHELL` and `PATH`, and asks nothing.
+#[cfg(target_os = "macos")]
+fn mac_shell(
+    machine: bool,
+    pairs: &[(OsString, OsString)],
+    account: impl FnOnce() -> Option<PathBuf>,
+    probe: impl Fn(&Path, &[(OsString, OsString)]) -> Result<OsString, String> + Send + Sync + 'static,
+) -> Result<(Vec<(OsString, OsString)>, crate::login_env::LoginPath), String> {
+    use crate::login_env::{login_shell, usable, LoginPath};
+    let var = |name: &str| {
+        pairs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    let account = if machine { account() } else { None };
+    let shell = login_shell(account, var("SHELL").as_deref(), usable)?;
+    let mut vars = pairs.to_vec();
+    vars.retain(|(k, _)| k != "SHELL");
+    vars.push(("SHELL".into(), shell.clone().into_os_string()));
+    let own = var("PATH");
+    let path = if machine {
+        let env = vars.clone();
+        LoginPath::new(move || probe(&shell, &env), own)
+    } else {
+        LoginPath::own(own)
+    };
+    Ok((vars, path))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn home_host(
     _: &crate::ServerLanes,
     _: Option<PathBuf>,
@@ -443,7 +510,7 @@ pub fn home_host(
     _: &keitora_core::run::RunSettings,
     _: Option<&Path>,
 ) -> Result<LiveHost, String> {
-    Err("the home's terminal server runs on Windows only for now".into())
+    Err("the home's terminal server runs on Windows and macOS only for now".into())
 }
 
 #[cfg(test)]

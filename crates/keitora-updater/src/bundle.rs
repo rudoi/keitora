@@ -6,9 +6,10 @@
 //! root component stripped, with every path checked to stay inside (no absolute paths, no `..`,
 //! links that only point down from their own folder, so no chain of them can climb out; no hard
 //! links or devices). The staged bundle must be
-//! **whole**: the files in [`REQUIRED`] and every file the installed bundle has in
+//! **whole**: the files in [`REQUIRED`] (the terminal helper among them) and every file the installed bundle has in
 //! `Contents/MacOS` and in the bundled server's `Contents/Resources/herdr` (so an update can never
-//! drop the server the app runs). Then the two are
+//! drop the server the app runs). The programs in it must be files that can run
+//! ([`EXECUTABLE`] and whatever the installed bundle has in `Contents/MacOS`). Then the two are
 //! swapped (`renamex_np(RENAME_SWAP)` on macOS; elsewhere, and as its fallback, two renames
 //! with the old bundle restored when the second fails) and the old one is removed.
 //!
@@ -22,10 +23,21 @@ use std::path::{Component, Path, PathBuf};
 use crate::UpdateError;
 
 /// What every app bundle holds.
-pub const REQUIRED: &[&str] = &["Contents/Info.plist", "Contents/MacOS/keitora-app"];
+pub const REQUIRED: &[&str] = &[
+    "Contents/Info.plist",
+    "Contents/MacOS/keitora-app",
+    "Contents/Resources/herdr/keitora-herdr",
+];
+/// The programs an update must be able to run.
+pub const EXECUTABLE: &[&str] = &[
+    "Contents/MacOS/keitora-app",
+    "Contents/Resources/herdr/keitora-herdr",
+];
+/// Where a bundle keeps its programs.
+const PROGRAMS_DIR: &str = "Contents/MacOS";
 /// The folders whose every installed file an update must carry: the app's executables and the
 /// bundled keitora-herdr's folder.
-const KEPT_DIRS: [&str; 2] = ["Contents/MacOS", "Contents/Resources/herdr"];
+const KEPT_DIRS: [&str; 2] = [PROGRAMS_DIR, "Contents/Resources/herdr"];
 
 /// The bundle `exe` runs from (`<X>.app/Contents/MacOS/<exe>` → `<X>.app`).
 pub fn bundle_of(exe: &Path) -> Option<PathBuf> {
@@ -190,8 +202,39 @@ fn check_whole(staged: &Path, installed: &Path) -> Result<(), UpdateError> {
             "the update has no {}",
             missing.display()
         ))),
+        None => check_executable(staged, installed),
+    }
+}
+
+/// The staged bundle's programs are files with an execute bit.
+#[cfg(unix)]
+fn check_executable(staged: &Path, installed: &Path) -> Result<(), UpdateError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut need: Vec<PathBuf> = EXECUTABLE.iter().map(PathBuf::from).collect();
+    if let Ok(dir) = fs::read_dir(installed.join(PROGRAMS_DIR)) {
+        need.extend(
+            dir.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .map(|e| Path::new(PROGRAMS_DIR).join(e.file_name())),
+        );
+    }
+    let runs = |p: &PathBuf| {
+        fs::metadata(staged.join(p))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    match need.iter().find(|p| !runs(p)) {
+        Some(p) => Err(unreadable(&format!(
+            "the update has a non-runnable {}",
+            p.display()
+        ))),
         None => Ok(()),
     }
+}
+
+/// Only Unix files have an execute bit.
+#[cfg(not(unix))]
+fn check_executable(_: &Path, _: &Path) -> Result<(), UpdateError> {
+    Ok(())
 }
 
 /// Mark the bundle changed, so Launch Services reads it afresh.
@@ -238,21 +281,27 @@ mod tests {
     /// An archive entry: (path, Some(contents)) for a file, (path, None) for a folder.
     type Entry<'a> = (&'a str, Option<&'a [u8]>);
 
-    /// A `.tar.gz` of `entries`.
+    /// A `.tar.gz` of `entries`, every one runnable.
     fn archive(dir: &Path, entries: &[Entry]) -> PathBuf {
+        let entries: Vec<_> = entries.iter().map(|(n, b)| (*n, *b, 0o755)).collect();
+        archive_with_modes(dir, &entries)
+    }
+
+    /// A `.tar.gz` of `entries`, each with its file mode.
+    fn archive_with_modes(dir: &Path, entries: &[(&str, Option<&[u8]>, u32)]) -> PathBuf {
         let path = dir.join("Keitora.app.tar.gz");
         let gz = flate2::write::GzEncoder::new(
             fs::File::create(&path).unwrap(),
             flate2::Compression::fast(),
         );
         let mut tar = tar::Builder::new(gz);
-        for (name, body) in entries {
+        for (name, body, mode) in entries {
             let mut h = tar::Header::new_gnu();
             match body {
                 Some(b) => {
                     h.set_entry_type(tar::EntryType::Regular);
                     h.set_size(b.len() as u64);
-                    h.set_mode(0o755);
+                    h.set_mode(*mode);
                     write_name(&mut h, name);
                     h.set_cksum();
                     tar.append(&h, *b).unwrap();
@@ -389,6 +438,80 @@ mod tests {
         let ar = archive(tmp.path(), &[GOOD[0], GOOD[1], GOOD[3]]);
         let e = stage(&ar, &staging_path(&app2), &app2).unwrap_err();
         assert!(e.to_string().contains("keitora-app"), "{e}");
+    }
+
+    #[test]
+    fn an_update_without_the_helper_is_refused_even_when_none_is_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = installed(tmp.path(), false);
+        let ar = archive(tmp.path(), &[GOOD[0], GOOD[1], GOOD[2]]);
+        let staged = staging_path(&app);
+        let e = stage(&ar, &staged, &app).unwrap_err();
+        assert!(e.to_string().contains("keitora-herdr"), "{e}");
+        assert!(!staged.exists());
+    }
+
+    /// Staging [`GOOD`] (and `extra`) with `path` at mode 0644 is refused, naming it, and
+    /// leaves nothing staged.
+    #[cfg(unix)]
+    fn assert_non_runnable_is_refused(app: &Path, extra: Option<&str>, path: &str) {
+        let full = |p: &str| format!("Keitora.app/{p}");
+        let extra = extra.map(full);
+        let mut entries: Vec<_> = GOOD
+            .iter()
+            .copied()
+            .chain(extra.as_deref().map(|p| (p, Some(&b"x"[..]))))
+            .map(|(n, b)| (n, b, 0o755))
+            .collect();
+        let dir = app.parent().unwrap();
+        stage(&archive_with_modes(dir, &entries), &staging_path(app), app).unwrap();
+        fs::remove_dir_all(staging_path(app)).unwrap();
+        let bad = full(path);
+        entries.iter_mut().find(|e| e.0 == bad).unwrap().2 = 0o644;
+        let e = stage(&archive_with_modes(dir, &entries), &staging_path(app), app).unwrap_err();
+        assert!(matches!(e, UpdateError::Unreadable(_)), "{e:?}");
+        assert!(
+            e.to_string().contains(&format!("non-runnable {path}")),
+            "{e}"
+        );
+        assert!(!staging_path(app).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_whose_app_cannot_run_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = installed(tmp.path(), true);
+        assert_non_runnable_is_refused(&app, None, "Contents/MacOS/keitora-app");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_whose_helper_cannot_run_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = installed(tmp.path(), false);
+        assert_non_runnable_is_refused(&app, None, "Contents/Resources/herdr/keitora-herdr");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_runnable_extra_file_in_macos_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = installed(tmp.path(), true);
+        let cli = "Contents/MacOS/keitora";
+        fs::write(app.join(cli), b"cli v1").unwrap();
+        assert_non_runnable_is_refused(&app, Some(cli), cli);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_where_a_program_belongs_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = installed(tmp.path(), true);
+        let folder = ("Keitora.app/Contents/MacOS/keitora-app/", None);
+        let ar = archive(tmp.path(), &[GOOD[0], GOOD[1], folder, GOOD[3]]);
+        let e = stage(&ar, &staging_path(&app), &app).unwrap_err();
+        assert!(e.to_string().contains("non-runnable"), "{e}");
     }
 
     #[test]

@@ -17,8 +17,8 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::server::herdr::{is_under, HerdrError};
-use crate::server::scratch::LedgerEntry;
+use crate::server::herdr::HerdrError;
+use crate::server::scratch::{granted_under, LedgerEntry};
 
 /// `pane read --source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,7 +300,7 @@ impl OwnedPanes {
                 }
             }
             HerdrCall::WorkspaceCreate { cwd } => match &i.create_root {
-                Some(root) if !is_under(cwd, &root.to_string_lossy()) => {
+                Some(root) if !granted_under(cwd, &root.to_string_lossy()) => {
                     Err(refused(format!("cwd `{cwd}` is outside the scratch root")))
                 }
                 _ => Ok(()),
@@ -656,6 +656,7 @@ pub(crate) mod tests {
         assert!(o.check(&["pane", "close", "w9:p1"]).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn create_must_stay_under_the_scratch_root_once_set() {
         let o = OwnedPanes::new();
@@ -685,6 +686,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// Elsewhere folders are told apart exactly: another case is another folder.
+    #[cfg(not(windows))]
+    #[test]
+    fn create_must_stay_under_the_exact_scratch_root_once_set() {
+        let o = owned();
+        o.set_create_root(PathBuf::from("/tmp/keitora/scratch"));
+        let create = |cwd: &str| o.check(&["workspace", "create", "--cwd", cwd]).is_ok();
+        assert!(create("/tmp/keitora/scratch/r/1"));
+        for bad in [
+            "/repos/proj",
+            "/tmp/keitora/scratch-other/1",
+            "/tmp/keitora/Scratch/r/1",
+            "/TMP/keitora/scratch/r/1",
+            "/tmp/keitora/scratch/../../repos",
+            r"\tmp\keitora\scratch\r\1",
+        ] {
+            assert!(!create(bad), "{bad}");
+        }
+    }
+
     #[test]
     fn non_utf8_and_shape_checks_without_an_owner() {
         assert!(classify_os(&["pane", "list"]).is_ok());
@@ -694,6 +715,12 @@ pub(crate) mod tests {
         {
             use std::os::windows::ffi::OsStringExt;
             let bad = std::ffi::OsString::from_wide(&[0xD800]);
+            assert!(classify_os(&[std::ffi::OsString::from("pane"), bad]).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = std::ffi::OsString::from_vec(vec![0x66, 0xFF]);
             assert!(classify_os(&[std::ffi::OsString::from("pane"), bad]).is_err());
         }
     }

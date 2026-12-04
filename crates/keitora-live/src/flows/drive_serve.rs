@@ -514,6 +514,7 @@ fn relaunch(
     let verb = if job.relaunch.wake { "wake" } else { "reset" };
     let failed = |why: &str| format!("{verb} failed: {why}");
     let running = state.session_gen(&job.key, wt).is_some();
+    sessions.refuse_held().map_err(|e| failed(e.message()))?;
     let (current, _) = state.agent_target(&job.key, wt);
     let target = job.relaunch.to.unwrap_or(current);
     live_preflight(state, job).map_err(|e| failed(&e))?;

@@ -314,7 +314,9 @@ fn main() -> ExitCode {
     if let Role::Unknown { name } = &role {
         return fail(
             EXIT_USAGE,
-            &format!("started as {name}; copy it in as codex.exe, claude.exe, agy.exe or npm.exe"),
+            &format!(
+                "started as {name}; copy it in as codex, claude, agy or npm (.exe on Windows)"
+            ),
         );
     }
     let Some(root) = test_home_root(&dir) else {

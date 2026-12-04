@@ -84,7 +84,14 @@ mod tests {
             &vars,
         );
         assert!(ok.is_ok(), "{ok:?}");
-        for bad in ["/Users/x/.keitora/h", "/Users/x/.herdr", "relative/home"] {
+        for bad in [
+            "/Users/x/.keitora/h",
+            "/Users/x/.herdr",
+            // The disk may tell no two cases apart.
+            "/Users/x/.KEITORA/h",
+            "/users/X/.Herdr",
+            "relative/home",
+        ] {
             assert!(
                 IsolatedTarget::new("/b/keitora-herdr".into(), bad.into(), &vars).is_err(),
                 "{bad}"

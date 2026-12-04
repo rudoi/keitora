@@ -4,7 +4,7 @@
 //! process's env less the variables it scrubs: no stray Keitora variable, no git variable,
 //! and no herdr variable but its own paths.
 #![allow(clippy::disallowed_methods)] // tests of a crate that is its own process: they read their environment
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ const FAKE: &str = env!("CARGO_BIN_EXE_keitora-fake-agents");
 const PROBE: &str = "KEITORA_TEST_LEAK_PROBE";
 
 /// The data folder the home lives in, and a separate Test home holding the fake as
-/// `bin\claude.exe`, standing in for the server binary.
+/// `bin\claude.exe` (`bin/claude` on a Mac), standing in for the server binary.
 fn folders(tmp: &Path) -> (PathBuf, PathBuf) {
     let data = tmp.join("data");
     std::fs::create_dir_all(tmp.join("repos")).unwrap();
@@ -30,7 +30,11 @@ fn folders(tmp: &Path) -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(stand_in.join("bin")).unwrap();
     // The fake runs only inside a Test home.
     std::fs::write(stand_in.join(keitora_test_home::MARKER), "version = 1\n").unwrap();
-    let exe = stand_in.join("bin").join("claude.exe");
+    let exe = stand_in.join("bin").join(if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    });
     std::fs::copy(FAKE, &exe).unwrap();
     (data, exe)
 }
@@ -43,7 +47,13 @@ fn a_home_s_server_inherits_the_process_env_less_its_scrubbed_variables() {
     std::env::set_var("GIT_DIR", r"D:\repos\proj\.git");
     std::env::set_var("HERDR_PANE_ID", "live-pane");
     std::env::set_var("HERDR_SOCKET_PATH", r"\\.\pipe\live-bogus");
-    let tmp = tempfile::TempDir::new().unwrap();
+    // A Mac's socket paths have little room.
+    let tmp = if cfg!(target_os = "macos") {
+        std::env::set_var("SHELL", "/bin/sh");
+        tempfile::TempDir::new_in("/private/tmp").unwrap()
+    } else {
+        tempfile::TempDir::new().unwrap()
+    };
     let (data, exe) = folders(tmp.path());
     let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let spec = LiveShellSpec {
@@ -60,9 +70,11 @@ fn a_home_s_server_inherits_the_process_env_less_its_scrubbed_variables() {
         app_dir: None,
         update_home: None,
         cli_dir: None,
+        login_path: None,
     };
     let home = ServerHome::live_shell(|| Ok(LiveGate::new(Arc::new(Unread))), spec).unwrap();
 
+    std::fs::create_dir_all(home.home()).unwrap();
     let mut cmd = home.server_command().unwrap();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let out = cmd.output().unwrap();
@@ -80,8 +92,13 @@ fn a_home_s_server_inherits_the_process_env_less_its_scrubbed_variables() {
         .collect();
     got.sort();
     // It keeps what a pane needs from the process env.
-    for k in ["SYSTEMROOT", "PATH"] {
-        assert!(got.iter().any(|g| g == k), "{k} is missing: {got:?}");
+    let kept: &[&str] = if cfg!(windows) {
+        &["SYSTEMROOT", "PATH"]
+    } else {
+        &["HOME", "PATH", "SHELL"]
+    };
+    for k in kept {
+        assert!(got.iter().any(|g| g == *k), "{k} is missing: {got:?}");
     }
     // No Keitora variable but the panes' XDG carriers the server sets itself.
     let keitora: Vec<&String> = got

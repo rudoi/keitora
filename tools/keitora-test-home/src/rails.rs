@@ -373,10 +373,15 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let th = standard(tmp.path());
         let mut registry = UserConfig::load_from(&th.registry()).unwrap();
-        let inside_bin = th.bin().join("claude.exe");
+        let inside_bin = th.bin().join(crate::layout::exe_name("claude"));
         registry.claude.path = Some(inside_bin.to_string_lossy().into_owned());
-        registry.codex.path = Some(tmp.path().join("codex.exe").to_string_lossy().into_owned());
-        registry.pty.herdr_bin = Some(tmp.path().join("herdr.exe"));
+        registry.codex.path = Some(
+            tmp.path()
+                .join(crate::layout::exe_name("codex"))
+                .to_string_lossy()
+                .into_owned(),
+        );
+        registry.pty.herdr_bin = Some(tmp.path().join(crate::layout::exe_name("herdr")));
         let before = format!("{registry:?}");
         let problems = registry_problems(th.root(), &registry);
         assert_eq!(problems.len(), 2, "{problems:?}");

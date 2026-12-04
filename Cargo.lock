@@ -4422,6 +4422,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "cargo-packager",
+ "flate2",
  "handlebars",
  "keitora-core",
  "keitora-updater",
@@ -4431,6 +4432,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -4501,6 +4503,7 @@ dependencies = [
  "keitora-tasks",
  "keitora-terminal",
  "keitora-test-home",
+ "libc",
  "serde_json",
  "tempfile",
  "windows 0.58.0",
@@ -4548,6 +4551,7 @@ dependencies = [
  "keitora-tasks",
  "keitora-terminal",
  "keitora-test-home",
+ "libc",
  "log",
  "rusqlite",
  "serde",

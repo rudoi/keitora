@@ -10,12 +10,20 @@ description = "A dev tool, never bundled: the fake agent CLIs (codex, claude, ag
 name = "keitora-fake-agents"
 path = "src/main.rs"
 
+# The fake terminal server the Mac server tests start (copied into each test's folder).
+[[bin]]
+name = "keitora-fake-herdr"
+path = "src/bin/keitora-fake-herdr.rs"
+
 # Never keitora-core, so its test doubles never unify into an app build. keitora-tasks (it
 # brings rusqlite) writes a pane launch's hook rows; never with `live-path-guard`, which the
 # fake disarms only after checking its env is its own Test home's.
 [dependencies]
 serde_json = "1"
 keitora-tasks = { path = "../../crates/keitora-tasks" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Console"] }

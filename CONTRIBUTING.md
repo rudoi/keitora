@@ -169,15 +169,21 @@ It then commits `chore(release): vX.Y.Z`, tags it and pushes `main` and the tag 
 If the push fails nothing reaches the remote, and the script undoes the local commit and tag. Only
 admins can run it: `main`'s ruleset requires pull requests from everyone else.
 
-`release.yml` runs on Windows only. Its `version` job checks the tag against the app crate, the
-`sidecar` job builds keitora-herdr from the fork `scripts/herdr-fork.json` pins,
-`windows-release` bundles and signs `Keitora_<v>_x64-setup.exe` and its updater signature
-(`.sig`), and `publish` makes the release on the repo's
-[Releases page](https://github.com/rudoi/keitora/releases). Those are the names the Tauri updater
-looks for, so installed copies of the old Tauri app update into it (see
-[packaging/README.md](packaging/README.md)). Pull requests that touch the release files run the same
-build without publishing, and a weekly scheduled run keeps the build cache warm and catches runner
-drift. macOS releases are paused until the app has a macOS release of its own.
+`release.yml` builds Windows and Mac (Apple silicon). Its `version` job checks the tag against the
+app crate. `sidecar` and `sidecar-macos` build keitora-herdr from the fork `scripts/herdr-fork.json`
+pins; the Mac one hands it on as a tar file, which keeps its "can run" permission. On a tag,
+`windows-release` bundles and signs `Keitora_<v>_x64-setup.exe` and its updater signature (`.sig`),
+and `macos-release` bundles, signs and notarizes `Keitora_<v>_aarch64.dmg`, `Keitora.app.tar.gz` and
+its `.sig`. Then `publish` checks all five files together and makes the release on the repo's
+[Releases page](https://github.com/rudoi/keitora/releases). A tag publishes only when both platforms
+built. Those are the names the Tauri updater looks for, so installed copies of the old Tauri app,
+on Windows and on Mac, update into it (see [packaging/README.md](packaging/README.md)). The
+release's notes start with `packaging/release-notes.md`, then GitHub's generated notes.
+
+Pull requests that touch the release files run `windows-build` and `macos-build`: the same build,
+unsigned, with no secrets, publishing nothing. A weekly scheduled run keeps the build cache warm
+and catches runner drift. The whole tag run takes about two hours, because the Mac job notarizes
+twice.
 
 If a tag's build fails, the tag exists but there is no release. Fix the cause and re-run the failed
 jobs on that tag; publishing replaces any assets already uploaded. Or fix forward and release a new
@@ -191,13 +197,22 @@ Tag runs use the `release` environment. It holds:
 | --- | --- | --- |
 | `TAURI_SIGNING_PRIVATE_KEY` | `release` environment secret | the updater's private key (see below) |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | `release` environment secret | its password |
+| `MACOS_CERTIFICATE_P12` | `release` environment secret | base64 of the Developer ID Application `.p12` |
+| `MACOS_CERTIFICATE_PASSWORD` | `release` environment secret | its export password |
+| `APPLE_API_KEY_P8` | `release` environment secret | the App Store Connect key's `.p8` file (see "Mac signing and notarization") |
+| `APPLE_API_KEY` | `release` environment secret | that key's Key ID |
+| `APPLE_API_ISSUER` | `release` environment secret | its Issuer ID |
+| `MACOS_SIGNING_SHA1` | `release` environment variable | the certificate's 40-character SHA-1 |
+| `MACOS_SIGNING_IDENTITY` | `release` environment variable | the identity's full name; for people, no workflow needs it |
+| `MACOS_TEAM_ID` | `release` environment variable | the 10-character Apple Team ID |
 | `WINDOWS_CERTIFICATE_PFX` | `release` environment secret | optional: base64 of an Authenticode `.pfx` |
 | `WINDOWS_CERTIFICATE_PASSWORD` | `release` environment secret | optional: its password |
 | `KEITORA_WINDOWS_SIGN_COMMAND` | repository variable | optional: a signing command, for a cloud signer |
 
 The updater secrets keep their `TAURI_*` names because the key itself must stay the one installed
 Tauri copies trust; renaming the secrets in the repo settings is optional. A tag run fails while
-the updater key is missing; Authenticode runs only when its secrets are set.
+the updater key or any Mac setting is missing; Authenticode runs only when its secrets are set.
+Variables may also be repository variables; the workflow reads either.
 
 The `release` environment must exist first, restricted to `v*` tags so no other ref can read the
 key:
@@ -208,6 +223,62 @@ gh api -X PUT repos/{owner}/{repo}/environments/release --input - <<'EOF'
 EOF
 gh api -X POST repos/{owner}/{repo}/environments/release/deployment-branch-policies -f name='v*' -f type=tag
 ```
+
+### Mac signing and notarization
+
+A Mac release is signed with a **Developer ID Application** certificate. macOS ties a Screen
+Recording grant to the app's designated requirement, which for a Developer ID signature is the
+bundle id plus the Team ID. So a renewed certificate from the same team keeps everyone's grant,
+while any other kind of signature resets it. The release job refuses any certificate that Apple's
+Developer ID authority didn't issue, and the bundle refuses an app, CLI or helper that isn't signed
+by the team in `MACOS_TEAM_ID` with the hardened runtime.
+
+`MACOS_TEAM_ID` is the 10-character Team ID. It is shown in the Apple Developer account
+(Membership details) and at the end of the certificate's name: `Developer ID Application: <name>
+(<Team ID>)`. If it is unset, the release job reads it from `MACOS_SIGNING_IDENTITY`.
+
+Upload the identity from the Mac that holds it, in your own terminal:
+
+```sh
+security find-identity -v -p codesigning           # copy the identity's 40-character SHA-1
+bash scripts/macos-signing-secrets.sh <SHA-1>
+```
+
+The script puts a random export password on the clipboard and walks you through exporting that one
+identity from Keychain Access to `~/keitora-signing-export/signing.p12`. The GUI exports only that
+identity; `security export -t identities` would export every identity in the keychain. The script
+checks that the `.p12` holds the certificate you named and uploads it with `gh secret set` over
+stdin, so neither the key nor the password is printed or passed as an argument. It sets
+`MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGNING_SHA1`,
+`MACOS_SIGNING_IDENTITY` and `MACOS_TEAM_ID` in the `release` environment, then shreds the `.p12`
+and clears the clipboard. It refuses an identity that isn't Developer ID Application.
+
+**Rotating the certificate:** when it is renewed or replaced, re-run the script with the new
+SHA-1. Keep the same team, or every user's Screen Recording grant resets.
+
+**Notarization.** Gatekeeper opens a downloaded app without the **Open Anyway** step only if Apple
+has notarized that exact build. Tag runs notarize with an App Store Connect API key: the packager
+submits and staples the app, then the bundle submits and staples the DMG and checks Gatekeeper's
+verdict. A rejected submission prints Apple's log.
+
+1. In App Store Connect, open **Users and Access → Integrations → App Store Connect API → Team
+   Keys**. The Account Holder has to request access before the first key.
+2. Generate a key with the **Developer** role. Note its **Key ID** and the **Issuer ID**, and
+   download `AuthKey_<KEYID>.p8`. Apple shows the download only once.
+3. Store it in the `release` environment, then back up the `.p8` offline and delete it:
+
+```sh
+gh secret set APPLE_API_KEY_P8 --env release < ~/Downloads/AuthKey_<KEYID>.p8
+gh secret set APPLE_API_KEY --env release --body <KEYID>
+gh secret set APPLE_API_ISSUER --env release --body <ISSUER-UUID>
+```
+
+**The signed trial.** Before the first Mac tag, prove the settings without publishing: in Actions,
+open **Release → Run workflow** and tick `signed-trial`. It runs the Mac release job in the
+`release` environment: signed, notarized and checked, at the app crate's version. Its files go only
+to the run's `keitora-macos-trial` artifact; it never tags or publishes. The environment allows only
+`v*` tags, so first add a deployment rule for the branch you run it on (for example `main`), and
+remove that rule when the trial is done.
 
 ### Updater signing
 

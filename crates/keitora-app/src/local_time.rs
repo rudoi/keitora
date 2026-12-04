@@ -48,8 +48,29 @@ pub fn local_offset_min_at(ms: i64) -> i32 {
     ticks_offset_min(ticks, local)
 }
 
-/// The local zone's offset from UTC; elsewhere UTC, until the app reads the zone there.
-#[cfg(not(windows))]
+/// The local zone's offset from UTC in minutes east at epoch `ms` (the zone's rule in force
+/// then); 0 when it can't be read.
+#[cfg(unix)]
+pub fn local_offset_min_at(ms: i64) -> i32 {
+    static TZSET: std::sync::Once = std::sync::Once::new();
+    // SAFETY: reads the zone settings once, before any `localtime_r`.
+    TZSET.call_once(|| unsafe { tzset() });
+    let secs = ms.div_euclid(1000) as libc::time_t;
+    // SAFETY: an all-zero `tm` is valid plain data.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are live for the call.
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return 0;
+    }
+    (tm.tm_gmtoff / 60) as i32
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn tzset();
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn local_offset_min_at(_ms: i64) -> i32 {
     0
 }
@@ -69,6 +90,47 @@ mod tests {
         let t = filetime_ticks(T0);
         assert_eq!(ticks_offset_min(t, t + 90 * 600_000_000), 90);
         assert_eq!(ticks_offset_min(t, t - 300 * 600_000_000), -300);
+    }
+
+    /// Prints the offsets at the dates below, for [`each_zone_has_its_own_offsets`] to run
+    /// in a child process with its own `TZ` (the test's own environment never changes).
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by each_zone_has_its_own_offsets"]
+    fn print_offsets() {
+        let july = T0 + 181 * 86_400_000;
+        let before_1970 = -86_400_000 * 365 + 1; // 1969-01-01, winter
+        println!(
+            "OFFSETS {} {} {}",
+            local_offset_min_at(T0),
+            local_offset_min_at(july),
+            local_offset_min_at(before_1970)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_zone_has_its_own_offsets() {
+        let exe = std::env::current_exe().unwrap();
+        for (tz, want) in [
+            ("America/New_York", "-300 -240 -300"),
+            ("Asia/Kolkata", "330 330 330"),
+            ("UTC", "0 0 0"),
+        ] {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", "local_time::tests::print_offsets"])
+                .args(["--ignored", "--nocapture", "--test-threads=1"])
+                .env_clear()
+                .env("TZ", tz)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let got = text
+                .lines()
+                .find_map(|l| l.split_once("OFFSETS ").map(|(_, o)| o.trim()))
+                .unwrap_or_else(|| panic!("{tz}: {text}"));
+            assert_eq!(got, want, "{tz}");
+        }
     }
 
     /// The offset is a whole number of minutes within a day either way, winter and summer.

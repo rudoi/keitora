@@ -1,6 +1,5 @@
 //! The flow guard: the transfer, switch, drive and agent update run on the home's live
-//! lanes ([`LiveFlows`], [`FlowGuard::require_flows`]), and on every OS but Windows not at
-//! all. Codex is the user's own, vetted as a live lane's agent is
+//! lanes ([`LiveFlows`], [`FlowGuard::require_flows`]), on Windows and macOS only. Codex is the user's own, vetted as a live lane's agent is
 //! ([`FlowGuard::vet_live_codex`]), run under a filtered exact environment
 //! ([`FlowGuard::live_child_env`]), with the registry written only through the narrow write
 //! ([`FlowGuard::live_transfer_home`]). An agent CLI's update types only an absolute,
@@ -8,13 +7,13 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
 use std::sync::Arc;
 
-use crate::server::agent::{agent_pane_path, is_plain_drive_dir, vet_live_agent};
+use crate::login_env::LoginPath;
+use crate::server::agent::{agent_pane_path, says_utf8, vet_live_agent};
 use crate::server::herdr::lookup;
 use keitora_core::agent_updates::model::{
-    cmd_safe, npm_global_prefix, typed_update, typed_update_kind, InstallKind, UpdateCommand,
+    cmd_safe, posix_safe, typed_update, typed_update_kind, InstallKind, UpdateCommand,
     CMD_METACHARS, SENTINEL,
 };
 use keitora_core::transfer::{ChildEnv, TransferHome, VettedExe};
@@ -25,15 +24,23 @@ use keitora_tasks::path_key;
 /// the Run settings' one list, so a flow's spawn and a pane get the same ones.
 pub use keitora_core::run::env_names::SYSTEM_VARS;
 
-/// The answer on every OS but Windows.
-pub const WINDOWS_ONLY: &str = "the live flows are Windows-only";
+/// The answer on every OS but Windows and macOS.
+pub const UNSUPPORTED_OS: &str = "the live flows run on Windows and macOS only";
+
+/// The [`SYSTEM_VARS`] a live flow's Codex must get: on Unix none, which has no such variable.
+#[cfg(not(unix))]
+pub const LIVE_SYSTEM_VARS: [&str; 5] = SYSTEM_VARS;
+/// The [`SYSTEM_VARS`] a live flow's Codex must get: on Unix none, which has no such variable.
+#[cfg(unix)]
+pub const LIVE_SYSTEM_VARS: [&str; 0] = [];
 
 /// The variables a live flow's Codex keeps from the app's own environment besides
-/// [`SYSTEM_VARS`], each only when the app has it: the user's profile, app data and temp
+/// [`LIVE_SYSTEM_VARS`], each only when the app has it: the user's profile, app data and temp
 /// folders, who and where they are, the machine's standard program folders and processor
 /// (what a node or Windows process expects to find), and `CODEX_HOME` when the user set one.
 /// `PATH` is built (the vetted Codex's folder first); nothing else (no `HERDR_*`,
 /// `KEITORA_*` or `CLAUDE_CODE_*`) is passed.
+#[cfg(not(unix))]
 pub const LIVE_CHILD_VARS: [&str; 21] = [
     "USERPROFILE",
     "APPDATA",
@@ -58,6 +65,47 @@ pub const LIVE_CHILD_VARS: [&str; 21] = [
     "PROCESSOR_ARCHITECTURE",
 ];
 
+/// The variables a live flow's Codex keeps from the app's own environment, each only when the
+/// app has it, by its exact name: the user's home (where Codex and npm find their own files),
+/// who they are, their shell, temp folder and language, the XDG folders, `CODEX_HOME`, and
+/// the standard proxy and certificate settings. `PATH` is built (the vetted Codex's folder
+/// first); nothing else (no `HERDR_*`, `KEITORA_*`, `CLAUDE_CODE_*` or token) is passed.
+#[cfg(unix)]
+pub const LIVE_CHILD_VARS: [&str; 25] = [
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "CODEX_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+];
+
+/// The variables that name npm's prefix, besides its files.
+#[cfg(not(unix))]
+pub(crate) const NPM_PREFIX_VARS: [&str; 1] = ["NPM_CONFIG_PREFIX"];
+/// The variables that name npm's prefix, besides its files.
+#[cfg(unix)]
+pub(crate) const NPM_PREFIX_VARS: [&str; 2] = ["NPM_CONFIG_PREFIX", "npm_config_prefix"];
+
 /// The programs a live agent update may type, by file stem: npm, or Claude's or
 /// Antigravity's own updater.
 pub const LIVE_UPDATE_STEMS: [&str; 3] = ["npm", "claude", "agy"];
@@ -75,11 +123,17 @@ pub struct LiveFlows {
     scratch: PathBuf,
     forbidden: Vec<PathBuf>,
     app_env: Vec<(String, OsString)>,
+    /// The terminal server's login `PATH`, which takes the place of the app's own: an app
+    /// opened from the Dock has a short one.
+    login_path: Option<LoginPath>,
+    /// Whether the run reads the machine's own login shell (never a Test home's).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    machine: bool,
 }
 
 impl LiveFlows {
     /// See the type. `app_env` holds the app's `PATH`, [`LIVE_CHILD_VARS`] and
-    /// `NPM_CONFIG_PREFIX` (others are ignored); `codex_home` is where Codex keeps its threads (`CODEX_HOME`, else
+    /// [`NPM_PREFIX_VARS`] (others are ignored); `codex_home` is where Codex keeps its threads (`CODEX_HOME`, else
     /// `~\.codex`).
     pub(crate) fn new(
         registry: PathBuf,
@@ -98,12 +152,61 @@ impl LiveFlows {
             scratch,
             forbidden,
             app_env,
+            login_path: None,
+            machine: false,
         }
     }
 
-    /// The app's own value of `name`, when it has a non-empty one.
+    /// These flows with the terminal server's `login_path` (`None`: the app's own `PATH`);
+    /// `machine`: the run reads the machine's own login shell.
+    pub(crate) fn with_login_path(self, login_path: Option<LoginPath>, machine: bool) -> LiveFlows {
+        LiveFlows {
+            login_path,
+            machine,
+            ..self
+        }
+    }
+
+    /// The `PATH` a flow's programs are found on: the terminal server's login one (the first
+    /// call may wait on the login shell), else the app's own.
+    fn path(&self) -> Option<&OsStr> {
+        match &self.login_path {
+            Some(p) => Some(p.get()).filter(|p| !p.is_empty()),
+            None => self.app_var("PATH"),
+        }
+    }
+
+    /// The `PATH` a CLI's version is asked on, on Unix; `None` where no server says it and the
+    /// run reads the machine's own login shell.
+    #[cfg(unix)]
+    pub(crate) fn probe_path(&self) -> Option<String> {
+        if self.login_path.is_none() && self.machine {
+            return None;
+        }
+        self.path().map(|p| p.to_string_lossy().into_owned())
+    }
+
+    /// The app's own value of `name` (on Unix, of exactly that name), when it has a
+    /// non-empty one.
     fn app_var(&self, name: &str) -> Option<&OsStr> {
+        if cfg!(unix) {
+            let mut vars = self.app_env.iter();
+            return vars
+                .find(|(k, v)| k == name && !v.is_empty())
+                .map(|(_, v)| v.as_os_str());
+        }
         lookup(&self.app_env, name)
+    }
+
+    /// The value of `name` a live flow's Codex gets: the app's own, but on Unix the run's
+    /// user home as `HOME`, so Codex looks where the run expects it to.
+    fn child_var(&self, name: &str) -> Option<OsString> {
+        if cfg!(unix) && name == "HOME" {
+            if let Some(home) = &self.user_home {
+                return Some(home.clone().into_os_string());
+            }
+        }
+        self.app_var(name).map(OsStr::to_os_string)
     }
 
     /// The Claude projects folder the lanes' agents keep their transcripts in (where a
@@ -123,16 +226,22 @@ impl LiveFlows {
         self.user_home.as_deref()
     }
 
-    /// The folder a live agent update's pane opens in: the user's home, when it is a plain
-    /// drive folder. The live server opens no pane in any other (a UNC profile, say), so
+    /// The folder a live agent update's pane opens in: the user's home, when it is a folder a
+    /// pane may open in (a plain drive folder on Windows). The live server opens no pane in any other (a UNC profile, say), so
     /// there the update is refused with this reason while the lanes run on.
     pub(crate) fn update_home(&self) -> Result<&Path, String> {
         let home = self
             .user_home
             .as_deref()
             .ok_or("an agent update on live lanes needs your home folder")?;
-        if is_plain_drive_dir(home) {
+        if crate::server::platform::current().is_lane(home) {
             Ok(home)
+        } else if cfg!(unix) {
+            Err(format!(
+                "your home folder {} isn't a plain absolute folder, and an agent update's pane \
+                 opens only there: update the CLI from a terminal",
+                home.display()
+            ))
         } else {
             Err(format!(
                 "your home folder {} isn't on a drive (X:\\...), and an agent update's pane opens \
@@ -142,21 +251,16 @@ impl LiveFlows {
         }
     }
 
-    /// The npm on the app's own `PATH` that updates the npm install whose `<cli>.cmd` is
+    /// The npm on the flows' `PATH` ([`LiveFlows::path`]) that updates the npm install whose `<cli>.cmd` is
     /// `exe`: the first `npm.cmd` or `npm.exe` in a drive entry (quoted or not; never a
-    /// relative one), kept only when it lies beside `exe` or installs global packages into
-    /// `exe`'s folder ([`npm_global_prefix`], as that npm reads its config). `Ok(None)`: no
-    /// npm found. An npm that would update another install is refused with the reason.
+    /// relative one), on Unix the first executable `npm` in an absolute entry; kept only when
+    /// it lies beside `exe` or installs global packages into `exe`'s folder ([`npm_installs`],
+    /// as that npm reads its config). `Ok(None)`: no npm found. An npm that would update another install is refused with the reason.
     pub(crate) fn path_npm_for(&self, exe: &Path) -> Result<Option<PathBuf>, String> {
-        let Some(path) = self.app_var("PATH") else {
+        let Some(path) = self.path() else {
             return Ok(None);
         };
-        let found = keitora_tasks::find_on_windows_path(
-            &path.to_string_lossy(),
-            &["npm.cmd", "npm.exe"],
-            true,
-            Path::is_file,
-        );
+        let found = find_npm(path);
         let (Some(npm), Some(cli_dir)) = (found, exe.parent()) else {
             return Ok(None);
         };
@@ -169,7 +273,7 @@ impl LiveFlows {
             .user_home
             .as_deref()
             .map(|h| h.to_string_lossy().into_owned());
-        let prefix = npm_global_prefix(&npm_dir.to_string_lossy(), home.as_deref(), &var, &|f| {
+        let prefix = npm_installs(&npm_dir.to_string_lossy(), home.as_deref(), &var, &|f| {
             std::fs::read_to_string(f).ok()
         });
         if path_key::same_path(Path::new(&prefix), cli_dir) {
@@ -184,7 +288,23 @@ impl LiveFlows {
         ))
     }
 
-    /// The program `program` (its text, `\`-separated) of an update with exactly `args`, as a
+    /// Whether a shell takes `program` whole when it is typed: a shell whose environment
+    /// doesn't say UTF-8 may drop a letter that isn't ASCII.
+    fn typed_whole(&self, program: &str) -> Result<(), String> {
+        let vars: Vec<(OsString, OsString)> = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .filter_map(|k| Some((k.into(), self.app_var(k)?.to_os_string())))
+            .collect();
+        if program.is_ascii() || says_utf8(&vars) {
+            return Ok(());
+        }
+        Err(format!(
+            "{program} holds a letter that isn't plain ASCII, which a shell that isn't set to \
+             UTF-8 may drop: update the CLI from a terminal"
+        ))
+    }
+
+    /// The program `program` (its text, `\`-separated on Windows) of an update with exactly `args`, as a
     /// token a live update pane may type: an absolute path vetted as a live lane's agent is
     /// ([`vet_live_agent`]: an existing `.exe`, `.cmd` or `.bat` named for one of
     /// [`LIVE_UPDATE_STEMS`], outside every folder no agent may lie in), whose stem
@@ -212,11 +332,39 @@ impl LiveFlows {
     }
 }
 
+/// The npm on the app's own `PATH`.
+#[cfg(not(unix))]
+fn find_npm(path: &OsStr) -> Option<PathBuf> {
+    keitora_tasks::find_on_windows_path(
+        &path.to_string_lossy(),
+        &["npm.cmd", "npm.exe"],
+        true,
+        Path::is_file,
+    )
+}
+
+/// The npm on the app's own `PATH`.
+#[cfg(unix)]
+fn find_npm(path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("npm"))
+        .find(|npm| keitora_tasks::is_executable_file(npm))
+}
+
+/// Where the npm in a folder puts a global package's commands.
+#[cfg(unix)]
+use keitora_core::agent_updates::model::npm_global_bin_unix as npm_installs;
+/// Where the npm in a folder puts a global package's commands.
+#[cfg(not(unix))]
+use keitora_core::agent_updates::model::npm_global_prefix as npm_installs;
+
 /// An update line's program, vetted and held (see [`FlowGuard::update_line`]).
 #[derive(Debug)]
 pub(crate) struct UpdateHold {
     /// The program, held open with only reads shared, so nothing renames, replaces or
-    /// deletes it between its vet and the pane starting it.
+    /// deletes it between its vet and the pane starting it. On Unix nothing can be kept from
+    /// doing so: its recheck says when it changed.
     pub(crate) exe: VettedExe,
     /// The program is a CLI's own updater (`claude update`, `agy update`), which renames or
     /// replaces its own file as it runs: the hold must end as soon as the line is submitted,
@@ -226,7 +374,7 @@ pub(crate) struct UpdateHold {
 
 /// Everything a flow may touch, decided once from the home.
 pub struct FlowGuard {
-    /// [`SYSTEM_VARS`] as the app has them; `Err(name)` names the first one missing.
+    /// [`LIVE_SYSTEM_VARS`] as the app has them; `Err(name)` names the first one missing.
     system: Result<Vec<(String, OsString)>, String>,
     /// What the home's live flows may touch; `None` on a home without them.
     live: Option<LiveFlows>,
@@ -234,9 +382,9 @@ pub struct FlowGuard {
 
 impl FlowGuard {
     /// The guard of a home with no live flows yet; `system` is the app's own value of each
-    /// of [`SYSTEM_VARS`] it has.
+    /// of [`LIVE_SYSTEM_VARS`] it has.
     pub(crate) fn new(system: Vec<(String, OsString)>) -> FlowGuard {
-        let system = SYSTEM_VARS
+        let system = LIVE_SYSTEM_VARS
             .iter()
             .map(|name| {
                 lookup(&system, name)
@@ -253,10 +401,10 @@ impl FlowGuard {
     }
 
     /// The live flows `flow` (the call's own noun) runs with; `Unavailable` naming it on a
-    /// home without them, and on every OS but Windows.
+    /// home without them, and on every OS but Windows and macOS.
     pub(crate) fn require_flows(&self, flow: &str) -> Result<&LiveFlows, BackendError> {
-        if !cfg!(windows) {
-            return Err(BackendError::Unavailable(WINDOWS_ONLY.into()));
+        if !cfg!(any(windows, target_os = "macos")) {
+            return Err(BackendError::Unavailable(UNSUPPORTED_OS.into()));
         }
         self.live.as_ref().ok_or_else(|| {
             BackendError::Unavailable(format!("{flow} runs only on the home's live lanes"))
@@ -285,8 +433,8 @@ impl FlowGuard {
         hold_live(exe).map_err(BackendError::Unavailable)
     }
 
-    /// The exact environment a live flow's Codex at `exe` gets: [`SYSTEM_VARS`] from the
-    /// app, `PATH` with `exe`'s folder first and then the app's own entries, and the app's
+    /// The exact environment a live flow's Codex at `exe` gets: [`LIVE_SYSTEM_VARS`] from the
+    /// app, `PATH` with `exe`'s folder first and then the flows' own entries, and the app's
     /// [`LIVE_CHILD_VARS`] it has. Nothing else.
     pub(crate) fn live_child_env(&self, exe: Option<&Path>) -> Result<ChildEnv, BackendError> {
         let live = self.live("running Codex")?;
@@ -298,12 +446,12 @@ impl FlowGuard {
             .and_then(Path::parent)
             .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let path = agent_pane_path(&dir, live.app_var("PATH"));
+        let path = agent_pane_path(&dir, live.path());
         vars.push(("PATH".to_string(), OsString::from(path)));
         vars.extend(
             LIVE_CHILD_VARS
                 .iter()
-                .filter_map(|k| Some((k.to_string(), live.app_var(k)?.to_os_string()))),
+                .filter_map(|k| Some((k.to_string(), live.child_var(k)?))),
         );
         Ok(ChildEnv::Exact(vars))
     }
@@ -389,8 +537,8 @@ impl FlowGuard {
 
     /// The run guard of `cli`'s agent update, in order: the program is a path (never a
     /// name looked up on `PATH`), the user's own, vetted for the update `cli` runs
-    /// ([`LiveFlows::vet_update`]); and the command can be typed into `cmd.exe` as is. The
-    /// vetted token is dropped here; the pane vets again when it types.
+    /// ([`LiveFlows::vet_update`]); and the command can be typed into `cmd.exe` (on Unix,
+    /// a POSIX shell or fish) as is. The vetted token is dropped here; the pane vets again when it types.
     /// A bare `npm` or `claude` would let `cmd` run one found in the pane's folder first; a live
     /// update only ever types an absolute, vetted program, and its pane sets
     /// `NoDefaultCurrentDirectoryInExePath=1` too.
@@ -408,7 +556,10 @@ impl FlowGuard {
                 cmd.display()
             ));
         }
-        let program = cmd.program.replace('/', "\\");
+        let program = match cfg!(unix) {
+            true => cmd.program.clone(),
+            false => cmd.program.replace('/', "\\"),
+        };
         // The update `cli` installed as the command's kind types, run as `program`.
         let kind_of = |stem: &str| {
             typed_update(cli, cmd.kind)
@@ -416,6 +567,12 @@ impl FlowGuard {
                 .map(|t| t.kind)
         };
         drop(live.vet_update(&program, cmd.args, kind_of)?);
+        if cfg!(unix) {
+            if !posix_safe(cmd) {
+                return Err("the update command can't be typed into a shell".into());
+            }
+            return live.typed_whole(&program);
+        }
         if !cmd_safe(cmd) {
             return Err("the update command can't be typed into cmd.exe".into());
         }
@@ -426,11 +583,18 @@ impl FlowGuard {
     /// exactly `"<prog>"( <args>)? & call echo <sentinel>%^ERRORLEVEL%`, neither the program
     /// nor the arguments holding a cmd metacharacter or a control character, the program the
     /// user's own (its handle held by the returned token) and the arguments exactly an
-    /// update's ([`LiveFlows::vet_update`]).
+    /// update's ([`LiveFlows::vet_update`]). On Unix the line is exactly
+    /// `'<prog>'( <args>)?; echo "<sentinel>$?"`, or `$status` for fish.
     pub(crate) fn update_line(&self, line: &str) -> Result<UpdateHold, String> {
         let live = self
             .require_flows("running an agent update")
             .map_err(|e| e.message().to_string())?;
+        if cfg!(unix) {
+            let (program, args) = unix_update_parts(line)
+                .ok_or_else(|| "the update line can't be typed into a shell".to_string())?;
+            live.typed_whole(program)?;
+            return live.vet_update(program, args, |stem| typed_update_kind(stem, args));
+        }
         let refused = || "the update line can't be typed into cmd.exe".to_string();
         let tail = format!(" & call echo {SENTINEL}%^ERRORLEVEL%");
         let (program, rest) = line
@@ -455,6 +619,23 @@ impl FlowGuard {
     }
 }
 
+/// The program and arguments of a Unix update line ([`FlowGuard::update_line`]); `None` for
+/// anything else. A program holding a `'` ends there, so what follows no longer matches.
+fn unix_update_parts(line: &str) -> Option<(&str, &str)> {
+    let exits = ["$?", "$status"];
+    let line = exits
+        .iter()
+        .find_map(|exit| line.strip_suffix(&format!("; echo \"{SENTINEL}{exit}\"")))?;
+    let (program, rest) = line.strip_prefix('\'')?.split_once('\'')?;
+    let args = match rest.strip_prefix(' ') {
+        None if rest.is_empty() => "",
+        Some(args) if !args.is_empty() => args,
+        _ => return None,
+    };
+    let plain = |s: &str| !s.contains(['\'', '\\']) && !s.chars().any(char::is_control);
+    (!program.is_empty() && plain(program) && plain(args)).then_some((program, args))
+}
+
 /// `exe` (already vetted) held open for reading, with only reads shared, as a launch token.
 #[cfg(windows)]
 fn hold_live(exe: &Path) -> Result<VettedExe, String> {
@@ -471,9 +652,29 @@ fn hold_live(exe: &Path) -> Result<VettedExe, String> {
     Ok(token.with_hold(Arc::new(file)))
 }
 
-#[cfg(not(windows))]
-fn hold_live(_: &Path) -> Result<VettedExe, String> {
-    Err(WINDOWS_ONLY.into())
+/// `exe` (already vetted) held open for reading, as a launch token. Unix has no lock on a
+/// running program, so the hold keeps nothing from replacing it: the token's recheck, asked
+/// right before it is run, says when `exe` no longer names the very file held, unchanged.
+#[cfg(unix)]
+fn hold_live(exe: &Path) -> Result<VettedExe, String> {
+    use std::os::unix::fs::MetadataExt;
+    type Identity = (u64, u64, u64, i64, i64);
+    fn identity(m: &std::fs::Metadata) -> Identity {
+        (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+    }
+    let opened = |e| format!("{} can't be opened: {e}", exe.display());
+    let file = std::fs::File::open(exe).map_err(opened)?;
+    let held = identity(&file.metadata().map_err(opened)?);
+    let path = exe.to_path_buf();
+    // A live flow's launch token: the user's Codex, vetted as a live lane's agent and held.
+    #[allow(clippy::disallowed_methods)]
+    let token = VettedExe::host_trusted(path.clone());
+    Ok(token
+        .with_hold(Arc::new(file))
+        .with_recheck(Arc::new(move || match std::fs::metadata(&path) {
+            Ok(now) if identity(&now) == held => Ok(()),
+            _ => Err(format!("{} changed after it was checked", path.display())),
+        })))
 }
 
 #[cfg(test)]
@@ -486,7 +687,6 @@ mod tests {
     struct Fixture {
         _tmp: tempfile::TempDir,
         root: PathBuf,
-        #[cfg_attr(not(windows), allow(dead_code))]
         outside: PathBuf,
     }
 
@@ -520,10 +720,10 @@ mod tests {
     fn a_home_without_live_flows_refuses_every_flow_by_name() {
         let f = fixture();
         let none = FlowGuard::new(system());
-        let want = if cfg!(windows) {
+        let want = if cfg!(any(windows, target_os = "macos")) {
             "transferring a session runs only on the home's live lanes"
         } else {
-            WINDOWS_ONLY
+            UNSUPPORTED_OS
         };
         assert_eq!(
             unavailable(none.require_flows("transferring a session")),
@@ -544,6 +744,402 @@ mod tests {
             .is_err());
     }
 
+    /// Without a lock on the file, a held program that is replaced, changed, re-pointed or
+    /// deleted is found out before it runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_program_that_changed_fails_its_recheck() {
+        use std::os::unix::fs::symlink;
+        let f = fixture();
+        let exe = f.outside.join("codex");
+        let write = |p: &Path, text: &str| std::fs::write(p, text).unwrap();
+        let held = |p: &Path| {
+            let token = hold_live(p).unwrap();
+            assert!(token.is_held());
+            assert_eq!(token.recheck(), Ok(()));
+            token
+        };
+        let changed = |token: &VettedExe| {
+            let why = token.recheck().unwrap_err();
+            let want = format!("{} changed after it was checked", token.path().display());
+            assert_eq!(why, want);
+        };
+        write(&exe, "one");
+        let token = held(&exe);
+        let other = f.outside.join("other");
+        write(&other, "one");
+        std::fs::rename(&other, &exe).unwrap();
+        changed(&token);
+
+        let token = held(&exe);
+        write(&exe, "one two");
+        changed(&token);
+
+        let link = f.outside.join("link");
+        symlink(&exe, &link).unwrap();
+        let token = held(&link);
+        write(&other, "one two");
+        std::fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        changed(&token);
+
+        let token = held(&exe);
+        std::fs::remove_file(&exe).unwrap();
+        changed(&token);
+        let why = hold_live(&exe).unwrap_err();
+        assert!(why.contains("can't be opened"), "{why}");
+    }
+
+    /// The Mac's own rules; `mod windows` has the same on Windows.
+    #[cfg(target_os = "macos")]
+    mod mac {
+        use super::*;
+        use keitora_core::agent_updates::model::{render_run_line, ShellFamily};
+        use keitora_core::hooks::claude::write_executable;
+        use keitora_tasks::CliKind::{Antigravity, Claude, Codex};
+
+        const CLAUDE_NPM: &str = "install -g @anthropic-ai/claude-code@latest";
+        const CODEX_NPM: &str = "install -g @openai/codex@latest";
+        const SHELLS: [ShellFamily; 2] = [ShellFamily::Posix, ShellFamily::Fish];
+
+        /// Live flows over `f.outside` as the user's machine, with the app's own `app_env`.
+        fn flows(f: &Fixture, app_env: &[(&str, &str)]) -> LiveFlows {
+            let user = f.outside.join("user");
+            let projects = user.join(".claude").join("projects");
+            std::fs::create_dir_all(&projects).unwrap();
+            let env = app_env.iter().map(|(k, v)| (k.to_string(), v.into()));
+            LiveFlows::new(
+                f.outside.join("keitora.toml"),
+                Some(projects),
+                Some(user.clone()),
+                Some(user.join(".codex")),
+                f.outside.join("data").join("transfer"),
+                vec![f.root.clone()],
+                env.collect(),
+            )
+        }
+
+        fn guard(f: &Fixture, app_env: &[(&str, &str)]) -> FlowGuard {
+            FlowGuard::new(system()).with_live(Some(flows(f, app_env)))
+        }
+
+        /// An executable `name` in `dir` (made when missing).
+        fn program(dir: &Path, name: &str) -> PathBuf {
+            std::fs::create_dir_all(dir).unwrap();
+            let p = dir.join(name);
+            write_executable(&p, "#!/bin/sh\n");
+            p
+        }
+
+        fn vars(g: &FlowGuard, exe: &Path) -> Vec<(String, OsString)> {
+            match g.live_child_env(Some(exe)).unwrap() {
+                ChildEnv::Exact(vars) => vars,
+                ChildEnv::Inherit => panic!("exact"),
+            }
+        }
+
+        fn cmd(program: &Path, args: &'static str) -> UpdateCommand {
+            UpdateCommand {
+                program: program.to_string_lossy().into_owned(),
+                program_is_path: true,
+                args,
+                kind: match args {
+                    "update" => InstallKind::Native,
+                    _ => InstallKind::Npm,
+                },
+            }
+        }
+
+        #[test]
+        fn a_live_guard_runs_only_the_vetted_codex_and_pins_its_home() {
+            let f = fixture();
+            let g = guard(&f, &[("PATH", "/t/tools:rel::/t/tools")]);
+            assert!(g.require_flows("transferring a session").is_ok());
+
+            let bin = f.outside.join("bin");
+            let codex = program(&bin, "codex");
+            let vetted = g.vet_live_codex(&codex).unwrap();
+            assert!(vetted.is_held());
+            assert_eq!(vetted.recheck(), Ok(()));
+            program(&bin, "codex");
+            std::fs::write(&codex, "another").unwrap();
+            assert!(vetted.recheck().is_err(), "it changed");
+            let inside = program(&f.root.join("bin"), "codex");
+            let m = unavailable(g.vet_live_codex(&inside));
+            assert!(m.contains("which holds no user CLI"), "{m}");
+            unavailable(g.vet_live_codex(&program(&bin, "claude")));
+
+            let vars = vars(&g, &codex);
+            let path = vars.iter().find(|(k, _)| k == "PATH").unwrap();
+            assert_eq!(
+                path.1,
+                OsString::from(format!("{}:/t/tools", bin.display()))
+            );
+            let home = f.outside.join("user").into_os_string();
+            assert!(vars.contains(&("HOME".into(), home)), "{vars:?}");
+            assert_eq!(vars.len(), 2, "{vars:?}");
+
+            let home = g.live_transfer_home(&codex).unwrap();
+            assert_eq!(
+                home.registry_write(),
+                keitora_core::transfer::RegistryWrite::Narrow
+            );
+            let codex_home = f.outside.join("user").join(".codex");
+            std::fs::create_dir_all(&codex_home).unwrap();
+            assert_eq!(home.contain(&codex_home), Ok(()));
+            assert!(home.contain(&f.outside.join("elsewhere")).is_err());
+
+            let wt = f.outside.join("wt");
+            std::fs::create_dir_all(&wt).unwrap();
+            assert!(g.live_paths(&wt, None).is_ok());
+            unavailable(g.live_paths(&f.root.join("tmp"), None));
+            unavailable(g.live_paths(&wt, Some(&f.outside.join("x.jsonl"))));
+        }
+
+        #[test]
+        fn a_live_child_env_holds_the_listed_variables_the_app_has_and_nothing_else() {
+            let f = fixture();
+            let mut app: Vec<(&str, &str)> = LIVE_CHILD_VARS.iter().map(|k| (*k, "v")).collect();
+            app.extend([
+                ("PATH", "/t/tools"),
+                ("HERDR_SOCKET_PATH", "/t/bogus.sock"),
+                ("KEITORA_HOME", "/t/home"),
+                ("CLAUDE_CODE_SESSION_ID", "bogus"),
+                ("SSH_AUTH_SOCK", "/t/ssh"),
+                ("OPENAI_API_KEY", "bogus"),
+                ("NPM_CONFIG_PREFIX", "/t/npm"),
+                ("lang", "wrong case"),
+            ]);
+            let codex = program(&f.outside.join("bin"), "codex");
+            let got = vars(&guard(&f, &app), &codex);
+            let names: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+            let mut want = vec!["PATH"];
+            want.extend(LIVE_CHILD_VARS);
+            assert_eq!(names, want);
+            // A name in another case is another variable; an empty one is none.
+            let got = vars(
+                &guard(&f, &[("lang", "x"), ("Http_Proxy", "x"), ("TMPDIR", "")]),
+                &codex,
+            );
+            let names: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(names, ["PATH", "HOME"]);
+        }
+
+        #[test]
+        fn an_update_pane_opens_only_in_a_plain_home() {
+            let at = |home: Option<&str>| {
+                let live = LiveFlows::new(
+                    "/t/keitora.toml".into(),
+                    None,
+                    home.map(PathBuf::from),
+                    None,
+                    "/t/scratch".into(),
+                    vec![],
+                    vec![],
+                );
+                live.update_home().map(Path::to_path_buf)
+            };
+            assert_eq!(at(Some("/Users/me")), Ok(PathBuf::from("/Users/me")));
+            for bad in ["me", "~/me", "/Users/../me", "/Users/m\ne"] {
+                let why = at(Some(bad)).unwrap_err();
+                assert!(why.contains("isn't a plain absolute folder"), "{why}");
+            }
+            assert!(at(None).is_err());
+        }
+
+        /// An app opened from the Dock has a short `PATH`: the server's login one is used,
+        /// and the login shell is asked once.
+        #[test]
+        fn the_flows_find_programs_on_the_servers_login_path() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let f = fixture();
+            let bin = f.outside.join("node").join("bin");
+            let (npm, codex) = (program(&bin, "npm"), program(&bin, "codex"));
+            let asked = Arc::new(AtomicUsize::new(0));
+            let (n, login) = (asked.clone(), bin.clone().into_os_string());
+            let path = LoginPath::new(
+                move || {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    Ok(login.clone())
+                },
+                Some("/t/short".into()),
+            );
+            let live = flows(&f, &[("PATH", "/t/short")]).with_login_path(Some(path), true);
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "asked when first needed");
+            assert_eq!(live.path_npm_for(&codex), Ok(Some(npm)));
+            let want = format!("{}:/t/short", bin.display());
+            assert_eq!(live.probe_path().as_deref(), Some(want.as_str()));
+            let g = FlowGuard::new(system()).with_live(Some(live));
+            let vars = vars(&g, &codex);
+            let got = vars.iter().find(|(k, _)| k == "PATH").unwrap();
+            assert_eq!(got.1, OsString::from(want));
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn a_run_on_a_given_home_never_asks_the_login_shell() {
+            let f = fixture();
+            let own = || flows(&f, &[("PATH", "/t/own")]);
+            assert_eq!(own().probe_path().as_deref(), Some("/t/own"));
+            let path = LoginPath::own(Some("/t/server".into()));
+            let home = own().with_login_path(Some(path), false);
+            assert_eq!(home.probe_path().as_deref(), Some("/t/server"));
+            // The machine's own run, its server not built: the shell is asked as before.
+            assert_eq!(own().with_login_path(None, true).probe_path(), None);
+        }
+
+        /// The Mac twin of `mod windows`' test of the same name.
+        #[test]
+        fn a_live_update_types_only_an_absolute_vetted_program_with_an_update_s_args() {
+            let f = fixture();
+            let g = guard(&f, &[]);
+            let node = f.outside.join("my $node `x`");
+            for name in ["npm", "claude", "codex", "agy"] {
+                program(&node, name);
+            }
+            for (cli, name, args) in [
+                (Claude, "npm", CLAUDE_NPM),
+                (Codex, "npm", CODEX_NPM),
+                (Claude, "claude", "update"),
+                (Antigravity, "agy", "update"),
+            ] {
+                let c = cmd(&node.join(name), args);
+                g.update_program(cli, &c).unwrap();
+                for family in SHELLS {
+                    let held = g.update_line(&render_run_line(&c, family, false)).unwrap();
+                    assert!(held.exe.is_held(), "{name} {args}");
+                    assert_eq!(held.exe.recheck(), Ok(()));
+                    assert_eq!(held.exe.path(), node.join(name).as_path());
+                    assert_eq!(held.replaces_itself, name != "npm");
+                }
+            }
+            let line = |c: &UpdateCommand| render_run_line(c, ShellFamily::Posix, false);
+            let bare = UpdateCommand {
+                program: "npm".into(),
+                program_is_path: false,
+                args: CODEX_NPM,
+                kind: InstallKind::Npm,
+            };
+            let m = g.update_program(Codex, &bare).unwrap_err();
+            assert!(
+                m.contains("a live update runs only a program named by its path"),
+                "{m}"
+            );
+            assert!(g.update_line(&line(&bare)).is_err());
+            let refused = |cli, c: UpdateCommand| {
+                let run = g.update_program(cli, &c).unwrap_err();
+                let typed = g.update_line(&line(&c)).unwrap_err();
+                format!("{run} / {typed}")
+            };
+            let forbidden = program(&f.root.join("bin").join("npm"), "npm");
+            let m = refused(Codex, cmd(&forbidden, CODEX_NPM));
+            assert!(m.contains("which holds no user CLI"), "{m}");
+            for (cli, name, args) in [
+                (Codex, "codex", "update"),
+                (Claude, "claude", CLAUDE_NPM),
+                (Claude, "npm", "update"),
+                (Antigravity, "agy", "update now"),
+                (Antigravity, "agy", CODEX_NPM),
+                (Codex, "npm", "install -g @openai/codex@latest --prefix /x"),
+                (Codex, "npm", "install -g @openai/codex@latest; x"),
+                (Codex, "npm", "install -g some-other-package"),
+                (Codex, "npm", "install"),
+            ] {
+                refused(cli, cmd(&node.join(name), args));
+            }
+            assert!(g
+                .update_program(Claude, &cmd(&node.join("npm"), CODEX_NPM))
+                .is_err());
+            refused(Codex, cmd(Path::new("node/npm"), CODEX_NPM));
+            refused(Codex, cmd(&f.outside.join("gone").join("npm"), CODEX_NPM));
+            let dull = node.join("dull");
+            std::fs::create_dir(&dull).unwrap();
+            std::fs::write(dull.join("npm"), "").unwrap();
+            let m = refused(Codex, cmd(&dull.join("npm"), CODEX_NPM));
+            assert!(m.contains("is not executable"), "{m}");
+            for dir in ["it's", "a\\b"] {
+                refused(Codex, cmd(&program(&f.outside.join(dir), "npm"), CODEX_NPM));
+            }
+            // A line not exactly in the typed shape.
+            let ok = line(&cmd(&node.join("npm"), CODEX_NPM));
+            g.update_line(&ok).unwrap();
+            let (run, report) = ok.split_once("; ").unwrap();
+            for bad in [
+                format!("{ok}; x"),
+                format!("{ok} "),
+                format!(" {ok}"),
+                format!("{ok}\n"),
+                format!("x; {ok}"),
+                run.to_string(),
+                format!("{run} ; {report}"),
+                format!("{run};{report}"),
+                format!("{run}  ; {report}"),
+                ok.replace("$?", "$?x"),
+                ok.replace("$?", "0"),
+                ok.replacen('\'', "", 1),
+                ok.replace('\'', "\""),
+                ok.replace("' install", "'install"),
+                ok.replace("' install", "'  install"),
+                String::new(),
+                "'".into(),
+                "''".into(),
+            ] {
+                assert!(g.update_line(&bad).is_err(), "{bad:?}");
+            }
+        }
+
+        #[test]
+        fn a_program_a_shell_could_read_wrong_without_utf8_is_refused() {
+            let f = fixture();
+            let npm = program(&f.outside.join("é"), "npm");
+            let c = cmd(&npm, CODEX_NPM);
+            let line = render_run_line(&c, ShellFamily::Posix, false);
+            let none = guard(&f, &[("LANG", "C")]);
+            let m = none.update_program(Codex, &c).unwrap_err();
+            assert!(m.contains("isn't plain ASCII"), "{m}");
+            assert!(none.update_line(&line).is_err());
+            let utf8 = guard(&f, &[("LANG", "en_US.UTF-8")]);
+            utf8.update_program(Codex, &c).unwrap();
+            utf8.update_line(&line).unwrap();
+        }
+
+        #[test]
+        fn the_npm_that_updates_a_cli_is_the_one_that_installs_where_it_lies() {
+            let f = fixture();
+            let cli = program(&f.outside.join("cli").join("bin"), "codex");
+            let beside = cli.with_file_name("npm");
+            let other = program(&f.outside.join("node").join("bin"), "npm");
+            let dir = |p: &Path| p.parent().unwrap().to_string_lossy().into_owned();
+            let find = |env: &[(&str, &str)]| flows(&f, env).path_npm_for(&cli);
+            assert_eq!(find(&[]), Ok(None), "no PATH");
+            assert_eq!(find(&[("PATH", "")]), Ok(None));
+            assert_eq!(find(&[("PATH", "/t/nowhere:bin")]), Ok(None));
+            // One that installs elsewhere.
+            let path = format!("bin:/t/nowhere:{}", dir(&other));
+            let why = find(&[("PATH", &path)]).unwrap_err();
+            for part in [&other, &cli] {
+                assert!(why.contains(&part.display().to_string()), "{why}");
+            }
+            // Its prefix is the CLI's, by variable or by the user's file.
+            let prefix = f.outside.join("cli").to_string_lossy().into_owned();
+            for name in ["NPM_CONFIG_PREFIX", "npm_config_prefix"] {
+                let env = [("PATH", path.as_str()), (name, prefix.as_str())];
+                assert_eq!(find(&env), Ok(Some(other.clone())), "{name}");
+            }
+            let rc = f.outside.join("user").join(".npmrc");
+            std::fs::write(&rc, format!("prefix={prefix}\n")).unwrap();
+            assert_eq!(find(&[("PATH", &path)]), Ok(Some(other.clone())));
+            std::fs::remove_file(&rc).unwrap();
+            // Beside the CLI; a file that isn't executable is no npm.
+            let both = format!("{}:{}", dir(&cli), dir(&other));
+            std::fs::write(&beside, "").unwrap();
+            assert!(find(&[("PATH", &both)]).is_err(), "the other one is first");
+            write_executable(&beside, "#!/bin/sh\n");
+            assert_eq!(find(&[("PATH", &both)]), Ok(Some(beside)));
+        }
+    }
+
+    // Windows only: drive paths and `cmd.exe`'s line; `mod mac` has the twins.
     #[cfg(windows)]
     mod windows {
         use super::*;
@@ -768,6 +1364,7 @@ mod tests {
 
         /// An update whose program `cmd.exe` would misread (a metacharacter in its path) is
         /// refused, though it is the user's own npm with an update's arguments.
+        // Windows only: cmd metacharacters.
         #[test]
         fn an_update_cmd_exe_would_misread_is_refused() {
             let f = fixture();

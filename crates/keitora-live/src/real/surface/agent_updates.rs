@@ -37,6 +37,9 @@ impl keitora_surfaces::AgentUpdates for Exec {
 
     /// On a home, once the update pane is wired in, through the flow guard.
     fn agent_update_run(&self, cli: CliKind) -> BackendFuture<RunPlan> {
+        if let Err(e) = self.refuse_held() {
+            return future::ready(Err(e)).boxed();
+        }
         self.settings.agent_update_run(cli)
     }
 
@@ -62,6 +65,9 @@ impl keitora_surfaces::AgentUpdates for Exec {
             Ok(c) => c,
             Err(e) => return future::ready(Err(e)).boxed(),
         };
+        if let Err(e) = self.refuse_held() {
+            return future::ready(Err(e)).boxed();
+        }
         let updates = self.settings.updates();
         let stop = move |se: Option<&Arc<Sessions>>, s: &State| {
             s.require_update_home(tasks_cli, "stopping sessions for an update")?;

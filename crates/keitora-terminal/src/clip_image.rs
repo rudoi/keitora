@@ -345,7 +345,11 @@ mod tests {
         };
         assert_eq!(
             paste_plan(files),
-            PastePlan::Text(r#""C:\Users\x\my file.txt" D:\a.txt "#.into())
+            PastePlan::Text(if cfg!(unix) {
+                r"'C:'\\'Users'\\'x'\\'my file.txt' 'D:'\\'a.txt' ".into()
+            } else {
+                r#""C:\Users\x\my file.txt" D:\a.txt "#.into()
+            })
         );
         assert_eq!(paste_plan(ClipboardContent::default()), PastePlan::Nothing);
     }

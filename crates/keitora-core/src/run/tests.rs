@@ -545,6 +545,72 @@ fn real_homes_cover_the_profile_config_and_app_data_folders() {
     assert!(!with_override.iter().any(|h| h.starts_with(abs("t"))));
 }
 
+#[test]
+fn a_data_folder_under_the_home_state_dir_is_a_real_home() {
+    let homes = real_homes(&os(), &env_of(profile_env()));
+    for name in [
+        "com.keitora.dispatch",
+        "com.keitora.gpui-preview",
+        "keitora-gpui-poc",
+    ] {
+        let dir = abs("Users/x/.local/state").join(name);
+        assert!(homes.contains(&dir), "{name}");
+    }
+}
+
+#[test]
+fn an_xdg_state_home_names_real_homes() {
+    let with = |value: OsString| {
+        let mut v = profile_env();
+        v.push((env_names::XDG_STATE_HOME, value));
+        real_homes(&os(), &env_of(v))
+    };
+    let dir = abs("s/state/com.keitora.dispatch");
+    assert!(with(abs("s/state").into_os_string()).contains(&dir));
+    let plain = real_homes(&os(), &env_of(profile_env()));
+    for unusable in ["", "  "] {
+        assert_eq!(with(unusable.into()), plain, "{unusable:?}");
+    }
+}
+
+#[test]
+fn an_armed_guard_refuses_the_default_mac_data_folder() {
+    let data_dir = abs("Users/x/.local/state/com.keitora.dispatch");
+    let a = RunArgs {
+        installed: true,
+        keitora_home: Some(abs("t/k")),
+        config_home: Some(abs("t/c")),
+        user_home: Some(abs("t/u")),
+        herdr_home: Some(abs("t/h")),
+        data_dir: Some(data_dir.clone()),
+        ..args()
+    };
+    let err = resolve_with(&a, &env_of(profile_env()), &os(), &real(), Guard::Armed).unwrap_err();
+    let RunError::RealHome { path, .. } = err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(path, data_dir);
+}
+
+#[test]
+fn the_old_app_s_mac_folders_are_listed() {
+    let folders = guard::mac_app_folders(&abs("Users/x"));
+    let library = abs("Users/x/Library");
+    for tail in [
+        "Logs/com.keitora.dispatch",
+        "Caches/com.keitora.dispatch",
+        "WebKit/com.keitora.dispatch",
+        "Saved Application State/com.keitora.dispatch.savedState",
+    ] {
+        assert!(folders.contains(&library.join(tail)), "{tail}");
+    }
+    let listed = real_homes(&os(), &env_of(profile_env()));
+    assert_eq!(
+        folders.iter().all(|f| listed.contains(f)),
+        cfg!(target_os = "macos")
+    );
+}
+
 fn real() -> Vec<PathBuf> {
     real_homes(&os(), &env_of(profile_env()))
 }

@@ -9,18 +9,32 @@ fn os_vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
+#[cfg(windows)]
 const PROFILE: &str = r"C:\Users\x";
+#[cfg(windows)]
 const HOME: &str = concat!(
     r"C:\Users\x\AppData\Local\Temp\keitora-perf\",
     "kgp-a1b2c3d4"
 );
+#[cfg(windows)]
 const BIN: &str = r"D:\scratch\herdr-target\release\herdr.exe";
 /// The fork's release binary, as the isolated side may run it.
+#[cfg(windows)]
 const FORK_BIN: &str = r"D:\scratch\herdr-build\target-stream\release\keitora-herdr.exe";
+#[cfg(windows)]
 const LIVE_EXE: &str =
     r"C:\Users\x\.herdr\packages\standalone\releases\0.9.5-x86_64-pc-windows-msvc\herdr.exe";
+#[cfg(not(windows))]
+const PROFILE: &str = "/Users/x";
+#[cfg(not(windows))]
+const HOME: &str = "/private/tmp/keitora-perf/kgp-a1b2c3d4";
+#[cfg(not(windows))]
+const BIN: &str = "/opt/keitora-test/keitora-herdr";
+/// The variable that names the profile.
+const PROFILE_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 const CHILD_PID: u32 = 7000;
 
+#[cfg(windows)]
 fn kh() -> PathBuf {
     PathBuf::from(PROFILE).join(".keitora")
 }
@@ -30,12 +44,7 @@ fn target() -> IsolatedTarget {
 }
 
 fn target_for(bin: &str) -> IsolatedTarget {
-    IsolatedTarget::new(
-        bin.into(),
-        HOME.into(),
-        &os_vars(&[("USERPROFILE", PROFILE)]),
-    )
-    .unwrap()
+    IsolatedTarget::new(bin.into(), HOME.into(), &os_vars(&[(PROFILE_VAR, PROFILE)])).unwrap()
 }
 
 fn iso_env() -> HerdrEnv {
@@ -46,7 +55,7 @@ fn iso_env_for(target: &IsolatedTarget) -> HerdrEnv {
     isolated_env(
         target,
         &os_vars(&[
-            ("USERPROFILE", PROFILE),
+            (PROFILE_VAR, PROFILE),
             (
                 "HERDR_SOCKET_PATH",
                 r"C:\Users\x\.keitora\herdr\config\herdr\herdr.sock",
@@ -85,6 +94,7 @@ fn marker_parsing() {
     }
 }
 
+// A Mac's endpoints are the socket paths themselves.
 #[cfg(windows)]
 #[test]
 fn pipe_names_mirror_herdr() {
@@ -121,6 +131,8 @@ fn pipe_names_mirror_herdr() {
     assert!(same_pipe(r"\\.\pipe\C:\A", r"\\.\PIPE\c:\a"));
 }
 
+// Windows image paths; a Mac server is named by its whole path and file.
+#[cfg(windows)]
 #[test]
 fn herdr_image_names() {
     assert!(is_herdr_image(LIVE_EXE));

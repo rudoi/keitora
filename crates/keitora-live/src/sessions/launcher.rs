@@ -142,26 +142,28 @@ impl LiveAgentLauncher for RealCliLauncher {
 #[derive(Debug, Default)]
 pub struct FakeLauncher {
     dir: PathBuf,
-    /// The executables' extension (`exe`, or `cmd` for npm-style shims).
+    /// What the executables' names end in (`.exe`, or `.cmd` for npm-style shims; nothing on
+    /// Unix).
     ext: &'static str,
     asked: std::sync::Mutex<Vec<(CliKind, LiveLane)>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl FakeLauncher {
-    /// A launcher answering `<dir>\<cli>.exe`.
+    /// A launcher answering `<dir>\<cli>.exe`, on Unix `<dir>/<cli>`.
     pub fn new(dir: PathBuf) -> FakeLauncher {
         FakeLauncher {
             dir,
-            ext: "exe",
+            ext: std::env::consts::EXE_SUFFIX,
             asked: std::sync::Mutex::default(),
         }
     }
 
-    /// A launcher answering `<dir>\<cli>.cmd` (a batch shim, as npm installs a CLI).
+    /// A launcher answering `<dir>\<cli>.cmd` (a batch shim, as npm installs a CLI); on Unix the
+    /// same as [`FakeLauncher::new`].
     pub fn with_cmd_shims(dir: PathBuf) -> FakeLauncher {
         FakeLauncher {
-            ext: "cmd",
+            ext: if cfg!(unix) { "" } else { ".cmd" },
             ..FakeLauncher::new(dir)
         }
     }
@@ -185,7 +187,7 @@ impl LiveAgentLauncher for FakeLauncher {
         _configured: Option<&str>,
     ) -> Result<PathBuf, BackendError> {
         keitora_core::locks::lock(&self.asked).push((cli, lane.clone()));
-        Ok(self.dir.join(format!("{}.{}", cli.spec().binary, self.ext)))
+        Ok(self.dir.join(format!("{}{}", cli.spec().binary, self.ext)))
     }
 }
 
@@ -219,11 +221,14 @@ mod tests {
 
     #[test]
     fn the_test_launcher_answers_a_fake_exe_per_cli_and_records_the_lane() {
-        let bin = PathBuf::from(r"D:\scratch\live-bin");
+        let bin = PathBuf::from("live-bin");
         let l = FakeLauncher::new(bin.clone());
         assert!(l.can_launch());
         let exe = l.exe_for(CliKind::Codex, &lane(), None).unwrap();
-        assert_eq!(exe, bin.join("codex.exe"));
+        assert_eq!(
+            exe,
+            bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX))
+        );
         assert_eq!(l.asked(), [(CliKind::Codex, lane())]);
     }
 
@@ -231,12 +236,13 @@ mod tests {
     /// `codex.cmd`, `codex.bat`, `agy.exe` and `agy.cmd`, and files no launch takes: an
     /// extensionless npm shim `claude` or `agy` and a `claude.ps1` or `agy.ps1`), and
     /// `data\` (the run's own folder, with them too).
-    // Only the Windows tests (a live agent's path is a Windows drive path) use it.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     struct Tree {
         tmp: tempfile::TempDir,
     }
 
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     impl Tree {
         fn new() -> Tree {
@@ -270,6 +276,7 @@ mod tests {
 
         /// A launcher whose discovery answers `found\<cli>` (`.exe` for Claude and
         /// Antigravity, `.cmd` for Codex), with `data\` forbidden.
+        // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
         #[cfg(windows)]
         fn launcher(&self) -> RealCliLauncher {
             let found = self.at("found");
@@ -293,7 +300,7 @@ mod tests {
         }
     }
 
-    // A live agent's path is a Windows drive path.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     #[test]
     fn a_saved_absolute_path_wins_over_discovery() {
@@ -312,7 +319,7 @@ mod tests {
         );
     }
 
-    // A live agent's path is a Windows drive path.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     #[test]
     fn a_blank_bare_or_relative_saved_path_falls_back_to_discovery() {
@@ -334,7 +341,7 @@ mod tests {
         }
     }
 
-    // A live agent's path is a Windows drive path.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     #[test]
     fn a_cmd_shim_is_accepted() {
@@ -352,6 +359,7 @@ mod tests {
     }
 
     /// A `.bat` shim is a shim too, saved or found.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     #[test]
     fn a_bat_shim_is_accepted() {
@@ -372,6 +380,7 @@ mod tests {
     /// A saved path that fails the vet falls back to discovery: an extensionless npm shim, a
     /// `.ps1`, a missing file, a file in a forbidden folder. With nothing found, or nothing
     /// that passes, the saved path's own refusal is the answer.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     #[test]
     fn a_saved_path_that_fails_the_vet_falls_back_to_discovery() {
@@ -411,6 +420,7 @@ mod tests {
     }
 
     /// A launcher that finds nothing, forbidding `forbidden`.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     fn finding_nothing(forbidden: Vec<PathBuf>) -> RealCliLauncher {
         RealCliLauncher::new(Arc::new(|_| None), forbidden)
@@ -419,6 +429,7 @@ mod tests {
     /// Every path the terminal server would refuse as an agent path is refused here first,
     /// in the launcher's words, though the file exists and is named for the CLI: a verbatim
     /// `\\?\` path, and a folder holding a character cmd would read.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     #[test]
     fn a_path_the_server_would_refuse_is_refused_by_the_launcher_first() {
@@ -441,6 +452,7 @@ mod tests {
     /// A forbidden folder is no way in under another spelling: through a junction to it,
     /// a path to the agent is refused, and so is the agent's own path when the junction is
     /// what is forbidden; a change of case is the same folder too.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     #[test]
     fn a_forbidden_folder_is_refused_however_it_is_spelled() {
@@ -466,6 +478,7 @@ mod tests {
 
     /// Antigravity launches on a live lane like the others: the saved path when it passes
     /// the vet, else discovery's; a `.cmd` shim is taken too.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     #[test]
     fn antigravity_launches_from_a_saved_or_found_path() {
@@ -490,6 +503,7 @@ mod tests {
     /// CLI's file, an extensionless shim, a `.ps1`, a missing file, one in a forbidden
     /// folder. Discovery that finds a bad one is refused the same way, and finding nothing
     /// names `agy` too.
+    // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     #[test]
     fn a_bad_antigravity_exe_is_refused() {
@@ -520,5 +534,177 @@ mod tests {
         );
         let m = refused(nothing.exe_for(CliKind::Antigravity, &lane(), None));
         assert_eq!(m, "agy wasn't found: set its path in Settings");
+    }
+
+    /// The Mac's twins: an executable named for its CLI, with no extension.
+    #[cfg(target_os = "macos")]
+    mod mac {
+        use super::*;
+        use keitora_core::hooks::claude::write_executable;
+
+        struct Tree {
+            tmp: tempfile::TempDir,
+        }
+
+        impl Tree {
+            fn new() -> Tree {
+                let tmp = tempfile::TempDir::new().unwrap();
+                for dir in ["saved", "found", "data"] {
+                    std::fs::create_dir(tmp.path().join(dir)).unwrap();
+                    for f in ["claude", "codex", "agy", "claude.ps1"] {
+                        write_executable(&tmp.path().join(dir).join(f), "#!/bin/sh\n");
+                    }
+                }
+                std::fs::create_dir(tmp.path().join("dull")).unwrap();
+                std::fs::write(tmp.path().join("dull/claude"), "").unwrap();
+                Tree { tmp }
+            }
+
+            fn at(&self, rel: &str) -> PathBuf {
+                self.tmp.path().join(rel)
+            }
+
+            fn s(&self, rel: &str) -> String {
+                self.at(rel).display().to_string()
+            }
+
+            /// A launcher whose discovery answers `found/<cli>`, with `data/` forbidden.
+            fn launcher(&self) -> RealCliLauncher {
+                let found = self.at("found");
+                RealCliLauncher::new(
+                    Arc::new(move |cli| Some(found.join(cli.spec().binary))),
+                    vec![self.at("data")],
+                )
+            }
+
+            /// One that finds nothing.
+            fn nothing(&self) -> RealCliLauncher {
+                RealCliLauncher::new(Arc::new(|_| None), vec![self.at("data")])
+            }
+        }
+
+        #[test]
+        fn a_saved_absolute_path_wins_over_discovery_for_every_cli() {
+            let t = Tree::new();
+            let l = t.launcher();
+            for cli in [CliKind::Claude, CliKind::Codex, CliKind::Antigravity] {
+                let name = cli.spec().binary;
+                let saved = t.s(&format!("saved/{name}"));
+                assert_eq!(
+                    l.exe_for(cli, &lane(), Some(&saved)).unwrap(),
+                    PathBuf::from(&saved)
+                );
+                assert_eq!(
+                    l.exe_for(cli, &lane(), None).unwrap(),
+                    t.at("found").join(name),
+                    "nothing saved: discovery"
+                );
+            }
+        }
+
+        #[test]
+        fn a_blank_bare_or_relative_saved_path_falls_back_to_discovery() {
+            let t = Tree::new();
+            for saved in ["", "  ", "claude", "tools/claude", "./claude", "~/claude"] {
+                assert_eq!(
+                    t.launcher()
+                        .exe_for(CliKind::Claude, &lane(), Some(saved))
+                        .unwrap(),
+                    t.at("found/claude"),
+                    "{saved:?}"
+                );
+            }
+        }
+
+        /// As on Windows, the saved path's own refusal is the answer when nothing found
+        /// passes.
+        #[test]
+        fn a_saved_path_that_fails_the_vet_falls_back_to_discovery() {
+            let t = Tree::new();
+            for (rel, why) in [
+                ("dull/claude", "is not executable"),
+                ("saved/claude.ps1", "is not claude"),
+                ("saved/gone/claude", "is not a file"),
+                ("data/claude", "holds no user CLI"),
+            ] {
+                let saved = t.s(rel);
+                assert_eq!(
+                    t.launcher()
+                        .exe_for(CliKind::Claude, &lane(), Some(&saved))
+                        .unwrap(),
+                    t.at("found/claude"),
+                    "{rel}"
+                );
+                let m = refused(t.nothing().exe_for(CliKind::Claude, &lane(), Some(&saved)));
+                assert!(m.starts_with("claude can't launch: "), "{rel}: {m}");
+                assert!(m.contains(&saved) && m.contains(why), "{rel}: {m}");
+                let dull = t.at("dull/claude");
+                let bad_find =
+                    RealCliLauncher::new(Arc::new(move |_| Some(dull.clone())), vec![t.at("data")]);
+                let m2 = refused(bad_find.exe_for(CliKind::Claude, &lane(), Some(&saved)));
+                assert_eq!(m2, m, "{rel}: the saved path's refusal, not discovery's");
+            }
+        }
+
+        /// What no launch line can hold is refused here first, though the file runs.
+        #[test]
+        fn a_path_the_server_would_refuse_is_refused_by_the_launcher_first() {
+            let t = Tree::new();
+            for dir in ["it's", "a\\b", "a:b", "a\nb"] {
+                std::fs::create_dir(t.at(dir)).unwrap();
+                let exe = t.at(dir).join("claude");
+                write_executable(&exe, "#!/bin/sh\n");
+                let saved = exe.display().to_string();
+                let m = refused(t.nothing().exe_for(CliKind::Claude, &lane(), Some(&saved)));
+                assert!(m.starts_with("claude can't launch: "), "{m}");
+            }
+            std::fs::create_dir(t.at("a $b `c` é")).unwrap();
+            let odd = t.at("a $b `c` é").join("claude");
+            write_executable(&odd, "#!/bin/sh\n");
+            let saved = odd.display().to_string();
+            assert_eq!(
+                t.nothing().exe_for(CliKind::Claude, &lane(), Some(&saved)),
+                Ok(odd)
+            );
+        }
+
+        #[test]
+        fn a_forbidden_folder_is_refused_however_it_is_spelled() {
+            let t = Tree::new();
+            let link = t.at("link");
+            std::os::unix::fs::symlink(t.at("data"), &link).unwrap();
+            let through = link.join("claude").display().to_string();
+            let m = refused(
+                t.nothing()
+                    .exe_for(CliKind::Claude, &lane(), Some(&through)),
+            );
+            assert!(m.contains("holds no user CLI"), "{m}");
+            let finding_nothing = |f| RealCliLauncher::new(Arc::new(|_| None), vec![f]);
+            let direct = t.s("data/claude");
+            let upper = t.at("data").parent().unwrap().join("DATA");
+            for forbidden in [link, upper] {
+                let l = finding_nothing(forbidden);
+                let m = refused(l.exe_for(CliKind::Claude, &lane(), Some(&direct)));
+                assert!(m.contains("holds no user CLI"), "{m}");
+            }
+        }
+
+        #[test]
+        fn another_clis_file_is_refused_naming_the_one_wanted() {
+            let t = Tree::new();
+            let other = t.s("saved/claude");
+            let l = t.nothing();
+            let m = refused(l.exe_for(CliKind::Antigravity, &lane(), Some(&other)));
+            assert!(
+                m.starts_with("agy can't launch: ") && m.ends_with("is not agy"),
+                "{m}"
+            );
+            let wrong = t.at("found/claude");
+            let l = RealCliLauncher::new(Arc::new(move |_| Some(wrong.clone())), vec![]);
+            let m = refused(l.exe_for(CliKind::Antigravity, &lane(), None));
+            assert!(m.ends_with("is not agy"), "{m}");
+            let m = refused(t.nothing().exe_for(CliKind::Antigravity, &lane(), None));
+            assert_eq!(m, "agy wasn't found: set its path in Settings");
+        }
     }
 }

@@ -20,6 +20,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use keitora_core::agent_updates::model::ShellFamily;
 use keitora_core::session::SessionKey;
 use keitora_core::transfer::{PaneControl, PaneError, ResumeRecord};
 use keitora_tasks::CliKind;
@@ -29,6 +30,7 @@ use super::map::Binding;
 use super::Sessions;
 use crate::flows::drive::PaneReader;
 use crate::real::State;
+use crate::server::agent::Flavor;
 
 /// The most text one line typed into a pane may carry, in bytes, and the most lines a pane
 /// read may ask for: the server's own limits.
@@ -119,15 +121,64 @@ impl HostParts {
     }
 }
 
-/// The per-CLI program a worktree on `cli` runs from `bin`: `<bin>\<binary>.exe`.
-#[cfg(all(test, windows))]
+/// The per-CLI program a worktree on `cli` runs from `bin`: `<binary>.exe`, on Unix `<binary>`.
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn cli_exe(bin: &Path, cli: CliKind) -> std::path::PathBuf {
-    bin.join(format!("{}.exe", cli.spec().binary))
+    bin.join(format!(
+        "{}{}",
+        cli.spec().binary,
+        std::env::consts::EXE_SUFFIX
+    ))
 }
 
-/// Whether one of `procs`' foreground processes runs `exe` (canonical paths compared).
+/// Whether `image` is a shell's program, judged by its file name.
+fn is_shell_image(image: &str) -> bool {
+    const OTHERS: [&str; 6] = ["csh", "tcsh", "nu", "elvish", "xonsh", "login"];
+    let name = image.rsplit(['\\', '/']).next().unwrap_or(image);
+    ShellFamily::classify(name).is_some() || OTHERS.contains(&name.to_lowercase().as_str())
+}
+
+/// The pids of `procs` that may be the pane's agent, in order, once each: on Windows the
+/// foreground pids less the pane's shell. On Unix the agent takes the shell's place (`exec`),
+/// keeping its pid, so the shell's pid counts too once its image is known not to be a shell;
+/// a foreground pid whose image is a shell never counts.
+pub(crate) fn candidate_pids(io: &dyn PaneIo, procs: &PaneProcesses) -> Vec<u32> {
+    candidate_pids_in(Flavor::host(), io, procs)
+}
+
+fn candidate_pids_in(flavor: Flavor, io: &dyn PaneIo, procs: &PaneProcesses) -> Vec<u32> {
+    let shell = procs.shell_pid;
+    if flavor == Flavor::Windows {
+        return procs
+            .pids
+            .iter()
+            .copied()
+            .filter(|&pid| Some(pid) != shell)
+            .collect();
+    }
+    let mut out: Vec<u32> = Vec::new();
+    for pid in procs.pids.iter().copied().chain(shell) {
+        let image = io.image_of(pid).map(|i| i.image);
+        // A program replaced or deleted while it runs (a CLI that updated itself) has none.
+        let counts = match image.as_deref() {
+            Some(image) if !image.is_empty() => !is_shell_image(image),
+            _ => Some(pid) != shell,
+        };
+        if counts && !out.contains(&pid) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// Whether one of `procs`' processes that may be the agent runs `exe` (canonical paths
+/// compared).
 fn names_image(io: &dyn PaneIo, procs: &PaneProcesses, exe: &Path) -> bool {
-    procs.pids.iter().any(|&pid| {
+    let pids = match Flavor::host() {
+        Flavor::Windows => procs.pids.clone(),
+        Flavor::Unix => candidate_pids(io, procs),
+    };
+    pids.iter().any(|&pid| {
         io.image_of(pid)
             .is_some_and(|i| keitora_tasks::path_key::same_path(Path::new(&i.image), exe))
     })
@@ -141,7 +192,7 @@ fn names_image(io: &dyn PaneIo, procs: &PaneProcesses, exe: &Path) -> bool {
 ///   interpreter (`node.exe`), never as its own image, so this weaker check can't tell it
 ///   from another program the shell started.
 /// - Any other pane: one of its foreground processes, other than the shell, runs `cli`'s
-///   own program, an image whose file name is `<binary>.exe` (or `<binary>` off Windows),
+///   own program (on Unix the shell's own pid too, once the agent took its place), an image whose file name is `<binary>.exe` (or `<binary>` off Windows),
 ///   case aside, wherever it was installed. The user's own agent CLI isn't a file this
 ///   build can vet, so the name is the rule; a shell, an interpreter (`node.exe` running a
 ///   script) or any other program is not the agent.
@@ -154,17 +205,13 @@ pub(crate) fn runs_agent_cli(
     via_shim: bool,
 ) -> bool {
     if via_shim {
-        return runs_besides_shell(procs);
+        return runs_besides_shell(io, procs);
     }
     let binary = cli.spec().binary;
-    procs
-        .pids
-        .iter()
-        .filter(|&&pid| Some(pid) != procs.shell_pid)
-        .any(|&pid| {
-            io.image_of(pid)
-                .is_some_and(|i| image_is_binary(&i.image, binary))
-        })
+    candidate_pids(io, procs).iter().any(|&pid| {
+        io.image_of(pid)
+            .is_some_and(|i| image_is_binary(&i.image, binary))
+    })
 }
 
 /// Whether `image` (a process's executable path) is the program named `binary`.
@@ -200,18 +247,35 @@ pub(crate) fn unlisted(host: &dyn SessionHost, pane: &HostPane) -> bool {
         .is_ok_and(|panes| !panes.iter().any(|p| p.pane_id == pane.pane_id))
 }
 
-/// Whether `exe` is a batch shim (`.cmd` or `.bat`), as npm installs an agent CLI.
+/// Whether `exe` is a batch shim (`.cmd` or `.bat`), as npm installs an agent CLI. On Unix
+/// also a script (`#!`) and a link to a file of another name: neither runs as a process
+/// named for the CLI.
 pub(crate) fn is_shim(exe: &Path) -> bool {
-    exe.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    let batch = exe
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    batch || is_script_or_renamed(exe)
 }
 
-/// Whether one of `procs`' foreground processes is not the pane's shell. With no shell pid
-/// none can be told from it: `false`.
-fn runs_besides_shell(procs: &PaneProcesses) -> bool {
-    procs
-        .shell_pid
-        .is_some_and(|shell| procs.pids.iter().any(|&pid| pid != shell))
+#[cfg(unix)]
+fn is_script_or_renamed(exe: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0u8; 2];
+    let script = std::fs::File::open(exe)
+        .and_then(|mut f| f.read_exact(&mut start))
+        .is_ok_and(|()| &start == b"#!");
+    script || std::fs::canonicalize(exe).is_ok_and(|real| real.file_name() != exe.file_name())
+}
+
+#[cfg(not(unix))]
+fn is_script_or_renamed(_: &Path) -> bool {
+    false
+}
+
+/// Whether one of `procs`' processes may be the agent ([`candidate_pids`]). With no shell pid
+/// none can be told from the shell: `false`.
+fn runs_besides_shell(io: &dyn PaneIo, procs: &PaneProcesses) -> bool {
+    procs.shell_pid.is_some() && !candidate_pids(io, procs).is_empty()
 }
 
 /// What `pane`'s process list says of `exe`, from one fetch of the list. An `.exe` runs as
@@ -223,7 +287,7 @@ fn seen(io: &dyn PaneIo, pane: &HostPane, exe: &Path) -> Seen {
     match io.processes(pane) {
         Err(_) => Seen::NoPids,
         Ok(p) if p.pids.is_empty() => Seen::NoPids,
-        Ok(p) if is_shim(exe) && runs_besides_shell(&p) => Seen::Runs,
+        Ok(p) if is_shim(exe) && runs_besides_shell(io, &p) => Seen::Runs,
         Ok(p) if names_image(io, &p, exe) => Seen::Runs,
         Ok(_) => Seen::Others,
     }
@@ -630,7 +694,17 @@ mod tests {
             shell_pid: Some(7),
             pids: vec![7],
         };
+        // On Unix a shell's pid that runs the agent's program is the agent
+        // (`an_agent_that_took_its_panes_shells_place_is_seen`).
+        // Windows only: there the shell's own pid is never the agent.
+        #[cfg(windows)]
         assert!(!runs_agent_cli(&io, &shell_only, CliKind::Codex, false));
+        #[cfg(unix)]
+        {
+            let io = host_of(&[(7, "/bin/zsh")]);
+            assert!(!runs_agent_cli(&io, &shell_only, CliKind::Codex, false));
+            assert!(!runs_agent_cli(&io, &shell_only, CliKind::Codex, true));
+        }
         let empty = PaneProcesses {
             shell_pid: Some(1),
             pids: vec![],
@@ -645,6 +719,116 @@ mod tests {
             !runs_agent_cli(&io, &agent, CliKind::Claude, false),
             "another CLI's"
         );
+    }
+
+    /// A host whose processes are `images`, by pid.
+    fn host_of(images: &[(u32, &str)]) -> FakeHost {
+        let io = FakeHost::default();
+        for (pid, image) in images {
+            io.images.lock().unwrap().insert(*pid, (*image).into());
+        }
+        io
+    }
+
+    fn procs(shell_pid: Option<u32>, pids: &[u32]) -> PaneProcesses {
+        PaneProcesses {
+            shell_pid,
+            pids: pids.to_vec(),
+        }
+    }
+
+    #[test]
+    fn on_unix_the_shells_pid_is_the_agent_once_it_took_the_shells_place() {
+        let all = |images: &[(u32, &str)], p: &PaneProcesses| {
+            candidate_pids_in(Flavor::Unix, &host_of(images), p)
+        };
+        let claude = (7, "/Users/me/bin/claude");
+        assert_eq!(all(&[claude], &procs(Some(7), &[7])), [7]);
+        assert_eq!(all(&[claude], &procs(Some(7), &[])), [7], "unlisted");
+        for shell in [
+            "/bin/zsh",
+            "/bin/bash",
+            "/opt/homebrew/bin/fish",
+            "/bin/sh",
+            "/bin/tcsh",
+            "/opt/homebrew/bin/nu",
+            "-zsh",
+            "",
+        ] {
+            let none = all(&[(7, shell)], &procs(Some(7), &[7]));
+            assert!(none.is_empty(), "{shell:?}: {none:?}");
+        }
+        assert!(all(&[], &procs(Some(7), &[7])).is_empty(), "unknown image");
+        // A shell's own child shell (its startup files') is no agent; a program is.
+        let zsh = (7, "/bin/zsh");
+        let node = (9, "/opt/homebrew/bin/node");
+        assert!(all(&[zsh, (8, "/bin/zsh")], &procs(Some(7), &[8, 7])).is_empty());
+        assert_eq!(all(&[zsh, node], &procs(Some(7), &[7, 9])), [9]);
+        assert_eq!(all(&[zsh], &procs(Some(7), &[9])), [9], "as before");
+        assert_eq!(all(&[zsh, (9, "")], &procs(Some(7), &[9])), [9]);
+        assert_eq!(all(&[claude, node], &procs(Some(7), &[9, 7])), [9, 7]);
+    }
+
+    #[test]
+    fn on_windows_the_shells_pid_is_never_the_agent() {
+        let io = host_of(&[(7, r"C:\x\claude.exe"), (8, r"C:\x\cmd.exe")]);
+        let of = |p: &PaneProcesses| candidate_pids_in(Flavor::Windows, &io, p);
+        assert!(of(&procs(Some(7), &[7])).is_empty());
+        assert_eq!(of(&procs(Some(7), &[7, 8, 9])), [8, 9]);
+        assert_eq!(of(&procs(None, &[7])), [7]);
+    }
+
+    /// The agent took the shell's place: seen, and it counts as running.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_agent_that_took_its_panes_shells_place_is_seen() {
+        use crate::sessions::fake::Procs;
+        let io = host_of(&[(7, "/Users/me/bin/claude")]);
+        let p = procs(Some(7), &[7]);
+        assert!(runs_agent_cli(&io, &p, CliKind::Claude, false));
+        assert!(!runs_agent_cli(&io, &p, CliKind::Codex, false));
+        io.start().unwrap();
+        let pane = io.create(Path::new("/t/wt"), &[], None).unwrap();
+        *io.procs.lock().unwrap() = Procs::Fixed(Ok(p));
+        let exe = Path::new("/Users/me/bin/claude");
+        assert_eq!(seen(&io, &pane, exe), Seen::Runs);
+        io.images.lock().unwrap().insert(7, "/bin/zsh".into());
+        assert_eq!(seen(&io, &pane, exe), Seen::Others, "still the shell");
+        // A script runs as its interpreter: only a launch through one counts it.
+        let io = host_of(&[(7, "/opt/homebrew/bin/node")]);
+        let p = procs(Some(7), &[7]);
+        assert!(runs_agent_cli(&io, &p, CliKind::Codex, true));
+        assert!(!runs_agent_cli(&io, &p, CliKind::Codex, false));
+        let io = host_of(&[(7, "/bin/zsh")]);
+        assert!(!runs_agent_cli(
+            &io,
+            &procs(Some(7), &[7]),
+            CliKind::Codex,
+            true
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_or_a_link_to_another_name_is_a_shim() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |p: &str| tmp.path().join(p);
+        for dir in ["bin", "versions", "other"] {
+            std::fs::create_dir(at(dir)).unwrap();
+        }
+        std::fs::write(at("bin/codex"), "#!/usr/bin/env node\n").unwrap();
+        assert!(is_shim(&at("bin/codex")));
+        std::fs::write(at("bin/agy"), b"\xcf\xfa\xed\xfe").unwrap();
+        assert!(!is_shim(&at("bin/agy")));
+        std::fs::write(at("bin/empty"), "").unwrap();
+        assert!(!is_shim(&at("bin/empty")));
+        std::fs::write(at("versions/2.1.139"), b"\xcf\xfa\xed\xfe").unwrap();
+        symlink(at("versions/2.1.139"), at("bin/claude")).unwrap();
+        assert!(is_shim(&at("bin/claude")));
+        symlink(at("bin/agy"), at("other/agy")).unwrap();
+        assert!(!is_shim(&at("other/agy")));
+        assert!(!is_shim(&at("bin/gone")));
     }
 
     /// A `.cmd` or a `.bat` is a shim, whatever its case; nothing else is.

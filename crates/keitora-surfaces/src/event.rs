@@ -81,6 +81,14 @@ pub enum Event {
         outcome: ResumeOutcome,
         fell_back: bool,
     },
+    /// A worktree opened a plain shell instead of its agent, because the panes' shell can't
+    /// start one; `why` says so and what to do (resolved project name). Emitted after the
+    /// launch's `SessionsChanged` and `WorktreesChanged`.
+    PlainShellNotice {
+        project: String,
+        worktree: String,
+        why: String,
+    },
     /// `drive://swap`: a driver asked to swap a worktree's agent; the app confirms with the
     /// human and answers with [`Sessions::drive_swap_report`](crate::Sessions::drive_swap_report).
     DriveSwap(DriveSwapAsk),

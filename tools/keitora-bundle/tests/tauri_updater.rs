@@ -16,6 +16,10 @@
 //!
 //! The app's own updater (`keitora_updater::latest`) must reach the same verdict
 //! on the same answer, so a GPUI Keitora keeps finding the releases a Tauri one finds.
+//!
+//! The published files here hold fake contents, so these tests prove the names and the
+//! signatures only. That a real update unpacks and starts is the hands-on checklist's
+//! "update from v0.5.2" item.
 
 #[allow(dead_code)]
 #[path = "fixtures/tauri_updater/release.rs"]
@@ -359,74 +363,85 @@ fn release_job_files(names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The release as the release workflow makes it: Windows only, from the app's bundle (the
-/// bundle's own signature). An installed Tauri Windows copy finds and verifies its
-/// update on that latest release, and so does the app's own main channel. macOS releases are
-/// paused, so an installed Tauri macOS copy is told the release has no installer for it rather
-/// than being offered something it can't install.
-#[test]
-fn the_release_job_s_mixed_release_serves_both_platforms() {
-    let version = "0.6.0";
-    let (secret, public) = throwaway_key(PW).unwrap();
-    let sk = SigningKey::open(&secret, PW).unwrap();
-    let check = check_key(Some(&public)).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let exe = publish_name(
-        Host::Windows,
-        version,
-        "x86_64",
-        Path::new("/o/keitora-app_0.6.0_x64-setup.exe"),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join(&exe), b"gpui installer").unwrap();
-    let mut names = vec![exe.clone()];
-    for sig in sign_published(
-        plan::PRODUCT_NAME,
-        dir.path(),
-        &names.clone(),
-        version,
-        &sk,
-        &check,
-        1,
-    )
-    .unwrap()
-    {
-        names.push(sig.file_name().unwrap().to_string_lossy().into_owned());
-    }
-
-    // What the publish job uploads, as GitHub then lists it.
-    let uploaded = release_job_files(&names);
-    assert_eq!(uploaded.len(), 2);
+/// `p` as GitHub lists it with only the files `keep` names uploaded.
+fn listing(p: Published, version: &str, keep: &[String]) -> Published {
     let latest_json = json!({
         "tag_name": format!("v{version}"),
         "body": "What changed.",
         "published_at": "2026-12-01T10:00:00Z",
         "html_url": format!("https://github.com/rudoi/keitora/releases/tag/v{version}"),
-        "assets": uploaded.iter().map(|n| json!({
+        "assets": keep.iter().map(|n| json!({
             "name": n,
             "browser_download_url": format!("{REPO_DL}/v{version}/{n}"),
         })).collect::<Vec<_>>(),
     })
     .to_string();
-    let p = Published {
-        dir,
-        names: uploaded,
-        public,
+    Published {
+        names: keep.to_vec(),
         latest_json,
-    };
+        ..p
+    }
+}
+
+/// The release as the release workflow makes it: the five files its publish job uploads, from
+/// the bundle's own signatures. An installed Tauri copy on Windows and on a Mac each finds and
+/// verifies its update on that latest release, and so does the app's own main channel.
+#[test]
+fn the_release_job_s_mixed_release_serves_both_platforms() {
+    let version = "0.6.0";
+    let p = publish(version, version);
+    let mut all = p.names.clone();
+    all.sort();
+
+    // What the publish job uploads, as GitHub then lists it: exactly the five files.
+    let uploaded = release_job_files(&p.names);
+    assert_eq!(uploaded.len(), 5);
+    let mut sorted = uploaded.clone();
+    sorted.sort();
+    assert_eq!(sorted, all);
+    let p = listing(p, version, &uploaded);
+
+    let exe = format!("Keitora_{version}_x64-setup.exe");
     assert_eq!(
         tauri_installs(&p, tauri_release::Platform::WindowsX64).unwrap(),
         format!("{REPO_DL}/v{version}/{exe}")
     );
-    let gpui = keitora_updater::latest::assess(
-        p.latest_json.as_bytes(),
-        &v("0.5.2"),
-        keitora_updater::manifest::Platform::WindowsX64,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(gpui.name, exe);
-    // macOS is told, not broken.
+    assert_eq!(
+        tauri_installs(&p, tauri_release::Platform::MacArm64).unwrap(),
+        format!("{REPO_DL}/v{version}/Keitora.app.tar.gz")
+    );
+    for (platform, name) in [
+        (
+            keitora_updater::manifest::Platform::WindowsX64,
+            exe.as_str(),
+        ),
+        (
+            keitora_updater::manifest::Platform::MacArm64,
+            "Keitora.app.tar.gz",
+        ),
+    ] {
+        let gpui = keitora_updater::latest::assess(p.latest_json.as_bytes(), &v("0.5.2"), platform)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gpui.name, name);
+    }
+}
+
+/// Why publishing needs both platforms: a release with only the Windows files leaves an
+/// installed Mac copy with an update error, not "up to date".
+#[test]
+fn a_windows_only_release_is_refused_for_mac_users_not_called_up_to_date() {
+    let version = "0.6.0";
+    let p = publish(version, version);
+    let windows: Vec<String> = p
+        .names
+        .iter()
+        .filter(|n| n.contains("x64-setup.exe"))
+        .cloned()
+        .collect();
+    assert_eq!(windows.len(), 2);
+    let p = listing(p, version, &windows);
+    assert!(tauri_installs(&p, tauri_release::Platform::WindowsX64).is_ok());
     let e = tauri_installs(&p, tauri_release::Platform::MacArm64).unwrap_err();
     assert!(e.contains("release has no macOS arm64 installer"), "{e}");
 }

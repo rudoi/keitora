@@ -113,12 +113,18 @@ pub(crate) fn keitora_home_var(vars: &[(OsString, OsString)]) -> Option<&OsStr> 
     lookup(vars, "KEITORA_HOME").filter(|v| is_absolute_home(Path::new(v)))
 }
 
-/// The Keitora home: `%KEITORA_HOME%` when usable, else `%USERPROFILE%\.keitora`.
+/// The Keitora home: `%KEITORA_HOME%` when usable, else `%USERPROFILE%\.keitora` (on Unix
+/// also `$HOME/.keitora`).
 pub fn keitora_home(vars: &[(OsString, OsString)]) -> Option<PathBuf> {
     if let Some(home) = keitora_home_var(vars) {
         return Some(PathBuf::from(home));
     }
-    lookup(vars, "USERPROFILE").map(|p| PathBuf::from(p).join(".keitora"))
+    lookup_profile(vars).map(|p| PathBuf::from(p).join(".keitora"))
+}
+
+/// The user's home folder: `%USERPROFILE%`, then on Unix `$HOME`.
+fn lookup_profile(vars: &[(OsString, OsString)]) -> Option<&OsStr> {
+    lookup(vars, "USERPROFILE").or_else(|| lookup(vars, "HOME").filter(|_| cfg!(unix)))
 }
 
 /// The prefix of the private server's perf switches (`KEITORA_PERF_*`).
@@ -245,11 +251,36 @@ impl HerdrEnv {
     /// server is ever built here.
     pub fn command<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Command, HerdrError> {
         check_argv(args)?;
+        Ok(self.build(args, None))
+    }
+
+    /// The move's call to the old app's server ([`crate::migrate::client`]), the only one
+    /// that may stop it: its environment only `vars` (none of this process's own) with this
+    /// env's changes.
+    pub(crate) fn migration_command(
+        &self,
+        call: &crate::migrate::client::MigrationCall,
+        vars: &[(OsString, OsString)],
+    ) -> Command {
+        self.build(call.argv(), Some(vars))
+    }
+
+    /// The one place a herdr command is built: `exe` with `args`, the inherited
+    /// environment (or with `from`, only those variables) with this env's changes.
+    fn build<S: AsRef<OsStr>>(&self, args: &[S], from: Option<&[(OsString, OsString)]>) -> Command {
         let mut cmd = Command::new(&self.exe);
         cmd.args(args);
+        if let Some(vars) = from {
+            cmd.env_clear();
+            for (k, v) in vars {
+                if k.to_str().is_some_and(|k| !is_stripped_var(k)) {
+                    cmd.env(k, v);
+                }
+            }
+        }
         self.apply(&mut cmd);
         configure_command(&mut cmd);
-        Ok(cmd)
+        cmd
     }
 }
 
@@ -371,7 +402,7 @@ impl DiscoveryInputs<'static> {
         Self {
             env_override: lookup(vars, HERDR_BIN_ENV).map(PathBuf::from),
             path: lookup(vars, "PATH").map(OsStr::to_os_string),
-            releases_root: lookup(vars, "USERPROFILE").map(|p| {
+            releases_root: lookup_profile(vars).map(|p| {
                 PathBuf::from(p)
                     .join(".herdr")
                     .join("packages")

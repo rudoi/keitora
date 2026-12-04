@@ -136,6 +136,7 @@ impl Proc {
             alive: code == STILL_ACTIVE as u32,
             image,
             start_time: (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime),
+            uid: None,
         })
     }
 }

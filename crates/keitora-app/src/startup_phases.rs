@@ -124,7 +124,7 @@ mod tests {
     use std::time::Duration;
 
     /// Whether a stamp taken now is recorded: only where the process's age can be read
-    /// (Windows); elsewhere a stamp is skipped, as in [`stamp_at`].
+    /// (Windows and a Mac); elsewhere a stamp is skipped, as in [`stamp_at`].
     fn clock_reads() -> bool {
         crate::proc_stats::since_start().is_some()
     }

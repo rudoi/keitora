@@ -26,12 +26,13 @@ const THREAD: &str = "live-thread-1";
 
 /// A live backend on real projects over a Test home's registry, and what a test reads.
 struct Rig {
+    // First, so it stops before the folders it reads are deleted.
+    b: Live,
     tmp: tempfile::TempDir,
     th: keitora_test_home::TempHome,
     host: Arc<FakeHost>,
     lanes: Arc<LaneLauncher>,
     codex: Arc<CodexFake>,
-    b: Live,
 }
 
 /// How a test's [`Rig`] is built.
@@ -67,7 +68,24 @@ fn default_launcher(_: &Path) -> Option<Arc<dyn LiveAgentLauncher>> {
 }
 
 fn default_path(_: &Path) -> String {
-    r"D:\tools\bin;C:\Windows\System32".into()
+    APP_PATH.into()
+}
+
+/// The app's own `PATH`.
+const APP_PATH: &str = if cfg!(unix) {
+    "/t/tools/bin:/usr/bin"
+} else {
+    r"D:\tools\bin;C:\Windows\System32"
+};
+
+/// An npm install's file for `name`: `<name>.cmd`, on Unix a script.
+fn shim(name: &str) -> String {
+    format!("{name}{}", if cfg!(unix) { "" } else { ".cmd" })
+}
+
+/// What a [`shim`] holds, executable.
+fn write_shim(path: &Path) {
+    keitora_core::hooks::claude::write_executable(path, "#!/usr/bin/env node\n");
 }
 
 impl Default for Opts<'_> {
@@ -113,8 +131,8 @@ impl Rig {
         std::fs::create_dir_all(&projects).unwrap();
         let bin = tmp.path().join("live-bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for f in ["claude.exe", "codex.exe", "agy.exe"] {
-            std::fs::write(bin.join(f), "").unwrap();
+        for f in ["claude", "codex", "agy"].map(keitora_test_home::exe_name) {
+            keitora_core::hooks::claude::write_executable(&bin.join(f), "");
         }
         let data = tmp.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -136,7 +154,7 @@ impl Rig {
         .unwrap();
         let keitora = hook_bin(tmp.path());
         std::fs::create_dir_all(keitora.parent().unwrap()).unwrap();
-        std::fs::write(&keitora, "").unwrap();
+        keitora_core::hooks::claude::write_executable(&keitora, "");
         let keitora = keitora.display().to_string();
         let agy = agy_targets(tmp.path());
         let hook_live: crate::sessions::HookLive = Arc::new(move || crate::hooks::LivePaths {
@@ -167,6 +185,12 @@ impl Rig {
             ("ProgramFiles(x86)".into(), r"C:\Program Files (x86)".into()),
             ("USERDOMAIN".into(), "WORKGROUP".into()),
             ("NUMBER_OF_PROCESSORS".into(), "8".into()),
+            // A Mac's own.
+            ("HOME".into(), user.clone().into()),
+            ("USER".into(), "me".into()),
+            ("TMPDIR".into(), user.join("tmp").into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("HTTPS_PROXY".into(), "http://proxy.example.com".into()),
             // Never passed on.
             ("HERDR_SOCKET_PATH".into(), r"\\.\pipe\x".into()),
             ("KEITORA_HOME".into(), r"D:\scratch\k".into()),
@@ -291,7 +315,8 @@ fn agy_targets(tmp: &Path) -> keitora_core::hooks::fill::AgyTargets {
 
 /// The `keitora` a live launch's hooks name: `<tmp>\hook-bin\keitora.exe`.
 fn hook_bin(tmp: &Path) -> PathBuf {
-    tmp.join("hook-bin").join("keitora.exe")
+    tmp.join("hook-bin")
+        .join(keitora_test_home::exe_name("keitora"))
 }
 
 /// `W` set to `cli` in the test registry, with an explicit worktree list (as a desktop
@@ -429,7 +454,7 @@ fn a_live_round_trip_runs_the_vetted_codex_and_types_only_its_own_summary() {
             panic!("an exact env: {:?}", h.env);
         };
         let names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).collect();
-        for name in [
+        const PASSED: &[&str] = &[
             "PATH",
             "USERPROFILE",
             "APPDATA",
@@ -440,8 +465,18 @@ fn a_live_round_trip_runs_the_vetted_codex_and_types_only_its_own_summary() {
             "ProgramFiles(x86)",
             "USERDOMAIN",
             "NUMBER_OF_PROCESSORS",
-        ] {
-            assert!(names.contains(&name), "{names:?}");
+        ];
+        const PASSED_ON_UNIX: &[&str] = &[
+            "PATH",
+            "HOME",
+            "USER",
+            "TMPDIR",
+            "LANG",
+            "HTTPS_PROXY",
+            "CODEX_HOME",
+        ];
+        for name in if cfg!(unix) { PASSED_ON_UNIX } else { PASSED } {
+            assert!(names.contains(name), "{names:?}");
         }
         for name in &names {
             assert!(
@@ -451,7 +486,7 @@ fn a_live_round_trip_runs_the_vetted_codex_and_types_only_its_own_summary() {
                 "{names:?}"
             );
             assert!(
-                crate::flows::guard::SYSTEM_VARS.contains(name)
+                crate::flows::guard::LIVE_SYSTEM_VARS.contains(name)
                     || crate::flows::guard::LIVE_CHILD_VARS.contains(name)
                     || *name == "PATH",
                 "{name}"
@@ -461,8 +496,9 @@ fn a_live_round_trip_runs_the_vetted_codex_and_types_only_its_own_summary() {
         assert_eq!(
             path.to_string_lossy(),
             format!(
-                r"{};D:\tools\bin;C:\Windows\System32",
-                codex.parent().unwrap().display()
+                "{}{}{APP_PATH}",
+                codex.parent().unwrap().display(),
+                if cfg!(unix) { ':' } else { ';' }
             )
         );
     }
@@ -741,8 +777,8 @@ fn a_codex_in_a_forbidden_folder_never_runs() {
     let l = Rig::with(&|tmp| {
         let bin = tmp.join("data").join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for f in ["claude.exe", "codex.exe"] {
-            std::fs::write(bin.join(f), "").unwrap();
+        for f in ["claude", "codex"].map(keitora_test_home::exe_name) {
+            keitora_core::hooks::claude::write_executable(&bin.join(f), "");
         }
         Some(Arc::new(LaneLauncher::new(bin)))
     });
@@ -776,8 +812,8 @@ fn npm_live() -> Rig {
         launcher: &|tmp| {
             let dir = tmp.join("nodejs");
             std::fs::create_dir_all(&dir).unwrap();
-            for f in ["codex.cmd", "claude.cmd", "npm.cmd"] {
-                std::fs::write(dir.join(f), "").unwrap();
+            for f in ["codex", "claude", "npm"].map(shim) {
+                write_shim(&dir.join(f));
             }
             Some(Arc::new(LaneLauncher::with_cmd_shims(dir)))
         },
@@ -787,8 +823,14 @@ fn npm_live() -> Rig {
     })
 }
 
-/// The line a live `cmd` update pane is typed for `program` and `args`.
+/// The line a live `cmd` update pane (on Unix, a `zsh` one) is typed for `program` and `args`.
 fn update_line(program: &Path, args: &str) -> String {
+    if cfg!(unix) {
+        return format!(
+            "'{}' {args}; echo \"__KEITORA_AGENT_UPDATE_DONE:$?\"",
+            program.display()
+        );
+    }
     format!(
         "\"{}\" {args} & call echo __KEITORA_AGENT_UPDATE_DONE:%^ERRORLEVEL%",
         program.display()
@@ -845,7 +887,7 @@ fn a_live_update_runs_the_lane_s_own_npm_in_the_home_and_restarts_the_lane() {
     assert_eq!(cwd, user);
     let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(names, ["KEITORA_PANE"], "the lanes' own pane variables");
-    let npm = l.tmp.path().join("nodejs").join("npm.cmd");
+    let npm = l.tmp.path().join("nodejs").join(shim("npm"));
     assert_eq!(typed(&l), [update_line(&npm, CODEX_NPM_LINE)]);
     until_run_ends(&l);
     assert_eq!(
@@ -853,7 +895,7 @@ fn a_live_update_runs_the_lane_s_own_npm_in_the_home_and_restarts_the_lane() {
         std::slice::from_ref(&key)
     );
     block_on(l.b.session_restart(P, W, false)).unwrap();
-    let codex = l.tmp.path().join("nodejs").join("codex.cmd");
+    let codex = l.tmp.path().join("nodejs").join(shim("codex"));
     let run = last_run(&l.host);
     assert!(run.starts_with(&codex.display().to_string()), "{run}");
 }
@@ -865,7 +907,10 @@ fn a_live_claude_update_runs_the_lane_s_own_install() {
         launcher: &|tmp| {
             let dir = tmp.join("user").join(".local").join("bin");
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("claude.exe"), "").unwrap();
+            keitora_core::hooks::claude::write_executable(
+                &dir.join(keitora_test_home::exe_name("claude")),
+                "",
+            );
             Some(Arc::new(LaneLauncher::new(dir)))
         },
         app_path: &no_path,
@@ -879,7 +924,7 @@ fn a_live_claude_update_runs_the_lane_s_own_install() {
         .join("user")
         .join(".local")
         .join("bin")
-        .join("claude.exe");
+        .join(keitora_test_home::exe_name("claude"));
     assert_eq!(typed(&l), [update_line(&claude, "update")]);
     block_on(l.b.agent_update_close()).unwrap();
 }
@@ -887,14 +932,17 @@ fn a_live_claude_update_runs_the_lane_s_own_install() {
 /// Claude's own updater renames or replaces its own file as it runs: once its line is
 /// submitted the update no longer holds that file (the pane never reports it running here,
 /// so a hold until it is seen would last [`SEEN_CAP`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_live_claude_update_lets_go_of_the_program_once_submitted() {
     let l = Rig::build(Opts {
         launcher: &|tmp| {
             let dir = tmp.join("user").join(".local").join("bin");
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("claude.exe"), "").unwrap();
+            keitora_core::hooks::claude::write_executable(
+                &dir.join(keitora_test_home::exe_name("claude")),
+                "",
+            );
             Some(Arc::new(LaneLauncher::new(dir)))
         },
         app_path: &no_path,
@@ -902,7 +950,10 @@ fn a_live_claude_update_lets_go_of_the_program_once_submitted() {
         ..Opts::default()
     });
     let claude = l.tmp.path().join("user").join(".local").join("bin");
-    let (exe, old) = (claude.join("claude.exe"), claude.join("claude.old.exe"));
+    let (exe, old) = (
+        claude.join(keitora_test_home::exe_name("claude")),
+        claude.join("claude.old.exe"),
+    );
     let started = std::time::Instant::now();
     let renamed = std::thread::scope(|s| {
         let watcher = s.spawn(|| {
@@ -943,6 +994,15 @@ enum PathNpm {
     OtherPrefix,
 }
 
+/// Where an npm whose prefix is `prefix` puts a CLI (and lies itself): `<prefix>`, on Unix
+/// `<prefix>/bin`.
+fn npm_bin(prefix: &Path) -> PathBuf {
+    match cfg!(unix) {
+        true => prefix.join("bin"),
+        false => prefix.to_path_buf(),
+    }
+}
+
 /// With no npm beside the install, the npm on the app's `PATH` (a quoted entry too; never a
 /// relative one) runs by its path, but only when it installs where the lanes' install is:
 /// one that would update another install is refused with the reason, and with none found
@@ -953,21 +1013,37 @@ fn a_live_update_runs_a_path_npm_only_for_the_lanes_own_install() {
         let l = Rig::build(Opts {
             launcher: &|tmp| {
                 // `APPDATA` is `<tmp>\user\roaming` in the app's env.
-                let dir = tmp.join("user").join("roaming").join("npm");
+                let prefix = tmp.join("user").join("roaming").join("npm");
+                let dir = npm_bin(&prefix);
                 std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join("codex.cmd"), "").unwrap();
+                write_shim(&dir.join(shim("codex")));
                 let node = tmp.join("nodejs");
-                let builtin = node.join("node_modules").join("npm");
+                let modules = match cfg!(unix) {
+                    true => node.join("lib").join("node_modules"),
+                    false => node.join("node_modules"),
+                };
+                let builtin = modules.join("npm");
                 std::fs::create_dir_all(&builtin).unwrap();
+                std::fs::create_dir_all(npm_bin(&node)).unwrap();
                 if npm != PathNpm::Missing {
-                    std::fs::write(node.join("npm.cmd"), "").unwrap();
+                    write_shim(&npm_bin(&node).join(shim("npm")));
                 }
                 if npm == PathNpm::Installer {
-                    std::fs::write(builtin.join("npmrc"), "prefix=${APPDATA}\\npm\n").unwrap();
+                    let rc = match cfg!(unix) {
+                        true => "prefix=${HOME}/roaming/npm\n",
+                        false => "prefix=${APPDATA}\\npm\n",
+                    };
+                    std::fs::write(builtin.join("npmrc"), rc).unwrap();
                 }
                 Some(Arc::new(LaneLauncher::with_cmd_shims(dir)))
             },
-            app_path: &|tmp| format!(".;\"{}\"", tmp.join("nodejs").display()),
+            app_path: &|tmp| {
+                let npm = npm_bin(&tmp.join("nodejs"));
+                match cfg!(unix) {
+                    true => format!(".:{}", npm.display()),
+                    false => format!(".;\"{}\"", npm.display()),
+                }
+            },
             status: true,
             ..Opts::default()
         });
@@ -976,7 +1052,7 @@ fn a_live_update_runs_a_path_npm_only_for_the_lanes_own_install() {
         match npm {
             PathNpm::Installer => {
                 run.unwrap();
-                let npm = l.tmp.path().join("nodejs").join("npm.cmd");
+                let npm = npm_bin(&l.tmp.path().join("nodejs")).join(shim("npm"));
                 assert_eq!(typed(&l), [update_line(&npm, CODEX_NPM_LINE)]);
                 block_on(l.b.agent_update_close()).unwrap();
                 continue;
@@ -1001,12 +1077,16 @@ fn a_live_update_runs_a_path_npm_only_for_the_lanes_own_install() {
     }
 }
 
-/// A user home off any drive (a UNC profile) costs only the agent update: the lanes still
+/// A user home off any drive (a UNC profile; on Unix one that isn't a plain path) costs only the agent update: the lanes still
 /// launch their agents, and the update and its stop refuse with the reason; no pane opens.
 #[test]
 fn a_unc_user_home_keeps_the_lanes_and_refuses_only_the_update() {
+    let (home, why) = match cfg!(unix) {
+        true => ("/srv/share/../x", "isn't a plain absolute folder"),
+        false => (r"\\srv\share\x", "isn't on a drive"),
+    };
     let l = Rig::build(Opts {
-        user_home: UserHome::At(r"\\srv\share\x"),
+        user_home: UserHome::At(home),
         status: true,
         ..Opts::default()
     });
@@ -1017,10 +1097,7 @@ fn a_unc_user_home_keeps_the_lanes_and_refuses_only_the_update() {
         refused(block_on(l.b.agent_update_run(CliKind::Codex)).map(drop)),
         refused(block_on(l.b.agent_update_stop(CliKind::Codex)).map(drop)),
     ] {
-        assert!(
-            m.contains(r"\\srv\share\x") && m.contains("isn't on a drive"),
-            "{m}"
-        );
+        assert!(m.contains(home) && m.contains(why), "{m}");
     }
     assert!(typed(&l).is_empty());
 }
@@ -1033,24 +1110,27 @@ fn a_unc_user_home_keeps_the_lanes_and_refuses_only_the_update() {
 fn a_live_antigravity_update_runs_the_lane_s_own_agy_and_restarts_the_lane() {
     // Antigravity's own installer's folder under the user's home.
     let agy_dir = |tmp: &Path| {
-        tmp.join("user")
-            .join("AppData")
-            .join("Local")
-            .join("agy")
-            .join("bin")
+        let user = tmp.join("user");
+        match cfg!(unix) {
+            true => user.join(".local").join("bin"),
+            false => user.join("AppData").join("Local").join("agy").join("bin"),
+        }
     };
     let l = Rig::build(Opts {
         launcher: &|tmp| {
             let dir = agy_dir(tmp);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("agy.exe"), "").unwrap();
+            keitora_core::hooks::claude::write_executable(
+                &dir.join(keitora_test_home::exe_name("agy")),
+                "",
+            );
             Some(Arc::new(LaneLauncher::new(dir)))
         },
         app_path: &no_path,
         status: true,
         ..Opts::default()
     });
-    let agy = agy_dir(l.tmp.path()).join("agy.exe");
+    let agy = agy_dir(l.tmp.path()).join(keitora_test_home::exe_name("agy"));
     seed(&l, TasksCli::Antigravity);
     block_on(l.b.session_launch(P, W, false)).unwrap();
     assert!(last_run(&l.host).starts_with(&agy.display().to_string()));
@@ -1117,7 +1197,7 @@ impl LiveAgentLauncher for PerLane {
         Ok(self
             .tmp
             .join(dir)
-            .join(format!("{}.exe", cli.spec().binary)))
+            .join(keitora_test_home::exe_name(cli.spec().binary)))
     }
 }
 
@@ -1156,7 +1236,11 @@ fn a_live_update_targets_the_install_the_lanes_running_it_share() {
     let l = build();
     seed(&l, TasksCli::Codex);
     let snap = block_on(l.b.agent_updates_check(true)).unwrap();
-    let alpha = l.tmp.path().join(format!("{W}-bin")).join("codex.exe");
+    let alpha = l
+        .tmp
+        .path()
+        .join(format!("{W}-bin"))
+        .join(keitora_test_home::exe_name("codex"));
     assert_eq!(
         snap.agents[&CliKind::Codex].exe.as_deref(),
         Some(alpha.display().to_string().as_str())
@@ -1427,7 +1511,7 @@ impl LiveAgentLauncher for NoCodex {
         _configured: Option<&str>,
     ) -> Result<PathBuf, BackendError> {
         match cli {
-            TasksCli::Claude => Ok(self.0.join("claude.exe")),
+            TasksCli::Claude => Ok(self.0.join(keitora_test_home::exe_name("claude"))),
             _ => Err(BackendError::Unavailable(
                 "codex wasn't found: set its path in Settings".into(),
             )),
@@ -1493,7 +1577,7 @@ fn a_live_swap_to_a_bare_shell_waits_unclaimed() {
     let l = drive_live();
     l.agent(TasksCli::Claude);
     *keitora_core::locks::lock(&l.host.procs) = fake::Procs::Fixed(Ok(pane_io::PaneProcesses {
-        shell_pid: Some(1001),
+        shell_pid: Some(fake::BARE_SHELL),
         pids: vec![],
     }));
     let id = file_kind(&*l.th, "swap", serde_json::json!({ "to": "codex" }));
@@ -1543,7 +1627,7 @@ const POLL: Duration = Duration::from_millis(20);
 /// The pane's foreground: its shell and one program `image` beside it.
 fn pane_runs(l: &Rig, image: &str) {
     *keitora_core::locks::lock(&l.host.procs) = fake::Procs::Fixed(Ok(pane_io::PaneProcesses {
-        shell_pid: Some(1001),
+        shell_pid: Some(fake::BARE_SHELL),
         pids: vec![2002],
     }));
     keitora_core::locks::lock(&l.host.images).insert(2002, image.to_string());
@@ -1593,7 +1677,11 @@ fn a_live_wake_of_a_running_agent_is_already_awake() {
 fn a_live_wake_starts_over_a_bare_shell_and_leaves_any_other_program_alone() {
     let l = drive_live();
     l.agent(TasksCli::Claude);
-    pane_runs(&l, r"C:\tools\cargo.exe");
+    let cargo = match cfg!(unix) {
+        true => "/t/tools/cargo",
+        false => r"C:\tools\cargo.exe",
+    };
+    pane_runs(&l, cargo);
     let before = l.host.runs().len();
     let busy = file_kind(&*l.th, "wake", serde_json::json!({}));
     let row = l.served(busy, resolved);

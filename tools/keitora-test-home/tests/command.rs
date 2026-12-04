@@ -37,7 +37,10 @@ fn create_env_check_and_reset_a_test_home() {
     ]));
     assert!(out.contains("Test home"), "{out}");
     assert!(root.join(keitora_test_home::MARKER).is_file());
-    assert!(root.join("bin").join("claude.exe").is_file());
+    assert!(root
+        .join("bin")
+        .join(keitora_test_home::exe_name("claude"))
+        .is_file());
 
     let env: serde_json::Value = serde_json::from_str(&ok(&run(&["env".as_ref(), dir]))).unwrap();
     let json_root = Path::new(env["root"].as_str().unwrap());

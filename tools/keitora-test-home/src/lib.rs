@@ -24,7 +24,7 @@ pub use cli::{built_keitora_cli, keitora_cli_not_built, CliSource};
 pub use home::{TempHome, TestHome};
 pub use launch::HOME_FLAG;
 pub use layout::{
-    default_root, DEFAULT_DIR, FAKE_AGENTS_EXE, FAKE_AGENT_BANNER, FAKE_NAMES, KEITORA_CLI_EXE,
-    MARKER,
+    default_root, exe_name, DEFAULT_DIR, FAKE_AGENTS_EXE, FAKE_AGENT_BANNER, FAKE_NAMES,
+    KEITORA_CLI_EXE, MARKER,
 };
 pub use rails::{registry_problems, LiveHomes};

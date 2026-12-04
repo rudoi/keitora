@@ -28,6 +28,21 @@ pub fn spawn_after_this() -> std::io::Result<()> {
     })
 }
 
+/// Start another copy from inside the app and quit, in the one safe order: let go of the
+/// single-instance name first (so the new copy finds it free), then start the copy, then
+/// quit. A copy that fails to start still quits this one; the error comes back.
+pub fn release_start_quit<C>(
+    cx: &mut C,
+    release: impl FnOnce(),
+    start: impl FnOnce(&mut C) -> std::io::Result<()>,
+    quit: impl FnOnce(&mut C),
+) -> Result<(), String> {
+    release();
+    let started = start(cx).map_err(|e| e.to_string());
+    quit(cx);
+    started
+}
+
 /// Wait up to `timeout` for process `pid` to exit; `true` once it has (or is already gone).
 /// Elsewhere than Windows the single-instance name is let go before exit, so nothing waits.
 #[cfg(windows)]
@@ -56,6 +71,37 @@ pub fn wait_for_exit(_: u32, _: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    #[test]
+    fn the_name_is_let_go_then_the_copy_starts_then_the_app_quits() {
+        let calls = RefCell::new(Vec::new());
+        let mut cx = ();
+        let r = super::release_start_quit(
+            &mut cx,
+            || calls.borrow_mut().push("release"),
+            |_| {
+                calls.borrow_mut().push("start");
+                Ok(())
+            },
+            |_| calls.borrow_mut().push("quit"),
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(*calls.borrow(), ["release", "start", "quit"]);
+    }
+
+    #[test]
+    fn a_copy_that_fails_to_start_still_quits() {
+        let calls = RefCell::new(Vec::new());
+        let r = super::release_start_quit(
+            &mut (),
+            || calls.borrow_mut().push("release"),
+            |_| Err(std::io::Error::other("no such program")),
+            |_| calls.borrow_mut().push("quit"),
+        );
+        assert_eq!(r, Err("no such program".to_string()));
+        assert_eq!(*calls.borrow(), ["release", "quit"]);
+    }
     #[cfg(windows)]
     use super::*;
     use keitora_core::run::parse_after_pid;

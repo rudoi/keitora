@@ -14,7 +14,7 @@ pub mod pane;
 pub mod probe;
 pub mod version;
 
-pub use pane::{RunRefusal, UpdatePane, HOST_SHELLS, UPDATE_PANE_SHELLS};
+pub use pane::{RunRefusal, UpdatePane, HOST_SHELLS, UPDATE_PANE_SHELLS, UPDATE_PANE_SHELLS_UNIX};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};

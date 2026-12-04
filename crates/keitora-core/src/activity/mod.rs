@@ -36,7 +36,7 @@ pub(crate) use crate::locks::lock;
 /// A path in the form a tool prints it, with `\` a separator on every host, for matching
 /// worktree paths against a build log read as text.
 pub fn normalize_either_separator(path: &str) -> String {
-    keitora_tasks::path_key::normalize_path(path, true, cfg!(windows))
+    keitora_tasks::path_key::normalize_path(path, true, keitora_tasks::path_key::FOLD_CASE)
 }
 
 /// Re-enumerate the all-projects worktree set at most this often (each enumeration re-reads
@@ -605,6 +605,13 @@ mod tests {
             std::sync::Arc::new(progress::procs::UnavailableProbe::default()),
         );
         ActivityEngine::new(ubt, std::sync::Arc::default())
+    }
+
+    #[test]
+    fn normalize_either_separator_folds_case_where_paths_do() {
+        let same = normalize_either_separator("/Users/me/Proj")
+            == normalize_either_separator("/users/me/proj");
+        assert_eq!(same, keitora_tasks::path_key::FOLD_CASE);
     }
 
     #[test]

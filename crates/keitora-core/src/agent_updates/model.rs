@@ -422,6 +422,15 @@ pub fn cmd_safe(cmd: &UpdateCommand) -> bool {
     safe(&cmd.program) && safe(cmd.args)
 }
 
+/// Whether `cmd` can be typed into a POSIX shell or fish, its program single-quoted: the
+/// program holds no `'`, `\` or control character and the arguments no control character.
+pub fn posix_safe(cmd: &UpdateCommand) -> bool {
+    !cmd.program
+        .chars()
+        .any(|c| matches!(c, '\'' | '\\') || c.is_control())
+        && !cmd.args.chars().any(char::is_control)
+}
+
 /// Where the npm that owns an npm-installed CLI may be, most likely first, each
 /// `/`-separated (the caller keeps the first that exists): beside the executable as
 /// found (an nvm or Node `bin` directory, or the Windows Node directory), beside the
@@ -516,6 +525,39 @@ pub fn npm_global_prefix(
         .map(|p| fill_vars(&p, var))
         .unwrap_or_else(|| npm_dir.to_string());
     prefix.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+/// Where npm on Unix puts a global package's commands (`<prefix>/bin`), for the npm in
+/// `npm_dir`, as npm resolves its prefix from what it reads first: `NPM_CONFIG_PREFIX` in
+/// either case (`var`), the user's `~/.npmrc` (`user_home`), the `etc/npmrc` and then npm's
+/// own builtin `lib/node_modules/npm/npmrc` beside `npm_dir`, else `npm_dir`'s parent. `read`
+/// reads a file's text; a leading `~/` is the user's home and `${VAR}` is filled from `var`
+/// (an unknown one stays as written, and so matches no folder). No trailing `/`.
+pub fn npm_global_bin_unix(
+    npm_dir: &str,
+    user_home: Option<&str>,
+    var: &dyn Fn(&str) -> Option<String>,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let parent = npm_dir
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent);
+    let set = |v: String| Some(v.trim().to_string()).filter(|v| !v.is_empty());
+    let from_rc = |file: String| read(&file).as_deref().and_then(npmrc_prefix).and_then(set);
+    let prefix = var("npm_config_prefix")
+        .and_then(set)
+        .or_else(|| var("NPM_CONFIG_PREFIX").and_then(set))
+        .or_else(|| user_home.and_then(|h| from_rc(format!("{h}/.npmrc"))))
+        .or_else(|| from_rc(format!("{parent}/etc/npmrc")))
+        .or_else(|| from_rc(format!("{parent}/lib/node_modules/npm/npmrc")))
+        .map(|p| fill_vars(&p, var))
+        .map(|p| match (p.strip_prefix("~/"), user_home) {
+            (Some(rest), Some(home)) => format!("{home}/{rest}"),
+            _ => p,
+        })
+        .unwrap_or_else(|| parent.to_string());
+    format!("{}/bin", prefix.trim_end_matches('/'))
 }
 
 /// The `prefix` an npmrc's `text` sets, unquoted; the last one wins, as npm reads it.
@@ -1939,6 +1981,75 @@ __KEITORA_AGENT_UPDATE_DONE:3
         for name in ["cmd", "cmd.exe", r"C:\Windows\System32\cmd.exe"] {
             assert_eq!(ShellFamily::classify(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn posix_safe_refuses_what_a_single_quoted_path_cannot_hold() {
+        assert!(posix_safe(&path(
+            "/Users/me/a b/$x `y` é/npm",
+            "install -g x"
+        )));
+        for program in ["/a'b/npm", "/a\\b/npm", "/a\nb/npm", "/a\u{1b}/npm"] {
+            assert!(!posix_safe(&path(program, "update")), "{program:?}");
+        }
+        assert!(!posix_safe(&path("/a/npm", "install\nx")));
+        // What it lets through is typed inside single quotes, in both shells.
+        let cmd = path("/Users/me/a b/$x/claude", "update");
+        for (family, exit) in [(ShellFamily::Posix, "$?"), (ShellFamily::Fish, "$status")] {
+            assert_eq!(
+                render_run_line(&cmd, family, false),
+                format!("'/Users/me/a b/$x/claude' update; echo \"{SENTINEL}{exit}\"")
+            );
+        }
+    }
+
+    #[test]
+    fn npm_on_unix_installs_where_its_config_says() {
+        let home = "/Users/me";
+        type Vars<'a> = &'a [(&'a str, &'a str)];
+        let at = |npm_dir: &str, vars: Vars, files: Vars| {
+            let get = |list: Vars, k: &str| {
+                let hit = list.iter().find(|(n, _)| *n == k);
+                hit.map(|(_, v)| v.to_string())
+            };
+            npm_global_bin_unix(npm_dir, Some(home), &|k| get(vars, k), &|f| get(files, f))
+        };
+        let brew = "/opt/homebrew/bin";
+        assert_eq!(at(brew, &[], &[]), brew);
+        assert_eq!(at("/opt/homebrew/bin/", &[], &[]), brew);
+        let nvm = "/Users/me/.nvm/versions/node/v22.1.0/bin";
+        assert_eq!(at(nvm, &[], &[]), nvm);
+        for name in ["NPM_CONFIG_PREFIX", "npm_config_prefix"] {
+            let global = [(name, "/Users/me/.npm-global/")];
+            assert_eq!(at(brew, &global, &[]), "/Users/me/.npm-global/bin");
+            assert_eq!(at(brew, &[(name, " ")], &[]), brew, "blank");
+        }
+        let rc = "/Users/me/.npmrc";
+        let homes = [("HOME", home)];
+        for text in [
+            "prefix=~/.npm-global",
+            "x=1\nprefix = \"${HOME}/.npm-global\"\n",
+        ] {
+            assert_eq!(
+                at(brew, &homes, &[(rc, text)]),
+                "/Users/me/.npm-global/bin",
+                "{text}"
+            );
+        }
+        assert_eq!(at(brew, &homes, &[(rc, "prefix=\n")]), brew, "blank");
+        assert_eq!(
+            at(brew, &[], &[(rc, "prefix=${NOPE}/g")]),
+            "${NOPE}/g/bin",
+            "matches no folder"
+        );
+        let builtin = ("/opt/homebrew/lib/node_modules/npm/npmrc", "prefix=/built");
+        let global = ("/opt/homebrew/etc/npmrc", "prefix=/global");
+        assert_eq!(at(brew, &[], &[builtin]), "/built/bin");
+        assert_eq!(at(brew, &[], &[builtin, global]), "/global/bin");
+        assert_eq!(
+            at(brew, &[], &[builtin, global, (rc, "prefix=/mine")]),
+            "/mine/bin"
+        );
     }
 
     #[test]

@@ -185,11 +185,27 @@ impl MachineVersions {
     }
 }
 
+/// The `PATH` a version is asked on, and its separator.
+#[cfg(unix)]
+fn version_base_path(guard: &FlowGuard) -> (Option<String>, char) {
+    match guard.live_flows().and_then(|l| l.probe_path()) {
+        Some(path) => (Some(path), ':'),
+        None => base_spawn_path(),
+    }
+}
+
+/// The `PATH` a version is asked on, and its separator.
+#[cfg(not(unix))]
+fn version_base_path(_: &FlowGuard) -> (Option<String>, char) {
+    base_spawn_path()
+}
+
 impl Versions for MachineVersions {
-    /// The CLI through [`probe_cli_version`], on the app's own `PATH`.
+    /// The CLI through [`probe_cli_version`], on the app's own `PATH` (on Unix the live
+    /// flows': a run on a given home never asks the machine's login shell).
     fn installed(
         &self,
-        _guard: &FlowGuard,
+        guard: &FlowGuard,
         cli: keitora_tasks::CliKind,
         exe: &str,
     ) -> Option<String> {
@@ -197,7 +213,7 @@ impl Versions for MachineVersions {
             keitora_tasks::CliKind::Codex => parse_codex_version_output,
             _ => update_model::parse_first_semver,
         };
-        let (base, sep) = base_spawn_path();
+        let (base, sep) = version_base_path(guard);
         let path = path_for_exe(exe, base.as_deref(), sep);
         cached_version_with(
             self.cache(cli),

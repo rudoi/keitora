@@ -153,10 +153,17 @@ through the same launch path as real ones. Only test code knows a home is a Test
 
 A home has one herdr server: `keitora_live::server` (`lifecycle.rs`). By default it is detached
 (`ServerLife::Detached`): it outlives the app, and the next run adopts it after checking it owns
-it (the pipe's process runs the bundled build, its markers name it). A server that fails a check
-is never adopted. A test launcher can ask for `KillOnClose` instead, which never adopts and ends
+it (the process at its endpoint runs the bundled build; on Windows its markers name it too). A
+server that fails a check is never adopted. A test launcher can ask for `KillOnClose` instead, which never adopts and ends
 with the run. The installer stops the home's server before it replaces the bundled herdr
 (`server/installed.rs`, the app's `--stop-managed-server`).
+
+On a Mac the endpoints are two sockets in the server's private home (`server/mac/`). A server is
+the home's own only when both sockets lead to one process of this user that runs the bundled build,
+by its path and by the very file. That process is named by its PID and start time together, and
+both are read again before it is stopped or ended. The start record (`server-start.json`) can only
+refuse a start; it never proves ownership. Anything that can't be read counts as a refusal, and
+Keitora never deletes a socket file or signals a process group.
 
 Every call to the server is typed and allowlisted (`server/herdr.rs`, `owned.rs`), and the gate
 (`server/gate.rs`) checks a lane's pane before it is made. A **Session** is linked to its Pane by
@@ -191,15 +198,18 @@ There is one identity: app id `com.keitora.dispatch`, named "Keitora", installed
 the uninstall key carry over.
 
 - `yarn release` bumps `crates/keitora-app/Cargo.toml`, commits, tags `v<version>` and pushes.
-- The tag runs `.github/workflows/release.yml` (Windows only): it builds keitora-herdr from the
-  pinned fork, bundles with `keitora-bundle`, signs, and publishes `Keitora_<v>_x64-setup.exe`
-  and its `.sig`.
+- The tag runs `.github/workflows/release.yml` on Windows and on Mac (Apple silicon). It builds
+  keitora-herdr from the pinned fork for each (`sidecar`, `sidecar-macos`), bundles with
+  `keitora-bundle` and signs (`windows-release`, `macos-release`; the Mac app is also notarized).
+  It publishes five files: `Keitora_<v>_x64-setup.exe` and its `.sig`, `Keitora_<v>_aarch64.dmg`,
+  and `Keitora.app.tar.gz` and its `.sig`. It publishes only when both platforms built.
+- Runs that aren't a tag build both platforms unsigned (`windows-build`, `macos-build`) and
+  publish nothing.
 - The updater (`keitora-updater`) reads GitHub's latest `v*` release of `rudoi/keitora`
   (`LATEST_RELEASE_URL`) and verifies against the committed updater key.
 - Installed Tauri copies find and install the same release. That is proved by the frozen oracle
   in `tools/keitora-bundle/tests/tauri_updater.rs` (ADR 0002).
-- macOS releases are paused until the app has a macOS release of its own. macOS and Linux CI still
-  compile and run the unit tests.
+- Linux CI compiles and runs the unit tests; there is no Linux release.
 
 `pwsh scripts/bundle.ps1` builds the installer locally (into `target/keitora-bundle/<version>/`);
 [packaging/README.md](../packaging/README.md) has the details.

@@ -1,5 +1,5 @@
 //! One bundle, end to end: build the app, check the exe, package it with cargo-packager,
-//! notarize the DMG, sign the updater payloads, and publish the set under the identity's
+//! make and notarize the DMG, sign the updater payloads, and publish the set under the identity's
 //! names with a summary. What runs is decided by `plan` first.
 
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ pub struct Options {
     /// Bundle the release build that's already there.
     pub skip_build: bool,
     /// The keitora-herdr sidecar folder `scripts/herdr-fork-build.py` wrote, to ship in the
-    /// install's `herdr\` folder.
+    /// install's `herdr\` folder. A macOS bundle needs one.
     pub sidecar_dir: Option<PathBuf>,
     /// Check the updater signatures against this public key instead of the app's embedded
     /// one (a dry run signing with a throwaway key; a release never passes it).
@@ -98,6 +98,21 @@ pub fn run(o: &Options) -> Result<Summary, String> {
     let signing = plan::signing(&|k| std::env::var(k).ok())?;
     step(format!("{} {version}: {signing:?}", plan::PRODUCT_NAME));
 
+    // First: a bundle that can't ship is refused before anything is built.
+    let sidecar_dir = o
+        .sidecar_dir
+        .clone()
+        .or_else(|| std::env::var_os(plan::env::SIDECAR_DIR).map(PathBuf::from));
+    let sidecar = match sidecar_dir {
+        Some(dir) => {
+            let pin = std::fs::read_to_string(paths.repo.join("scripts/herdr-fork.json"))
+                .map_err(|e| format!("read the herdr fork pin: {e}"))?;
+            Some(plan::sidecar(&dir, host, &plan::pinned_version(&pin)?)?)
+        }
+        None => None,
+    };
+    let sidecar = plan::require_sidecar(host, sidecar)?;
+
     if !o.skip_build {
         step("building the release app");
         let mut build = Command::new("cargo");
@@ -112,6 +127,7 @@ pub fn run(o: &Options) -> Result<Summary, String> {
             "-j",
             &o.jobs.max(1).to_string(),
         ]);
+        build.envs(plan::build_env(host));
         cmd::run(&mut build)?;
     }
     let built = paths.built_exe(host);
@@ -150,18 +166,6 @@ pub fn run(o: &Options) -> Result<Summary, String> {
         crate::authenticode::sign_file(auth, &signing.timestamp_url, &staged_cli)?;
     }
 
-    let sidecar_dir = o
-        .sidecar_dir
-        .clone()
-        .or_else(|| std::env::var_os(plan::env::SIDECAR_DIR).map(PathBuf::from));
-    let sidecar = match sidecar_dir {
-        Some(dir) => {
-            let pin = std::fs::read_to_string(paths.repo.join("scripts/herdr-fork.json"))
-                .map_err(|e| format!("read the herdr fork pin: {e}"))?;
-            Some(plan::sidecar(&dir, host, &plan::pinned_version(&pin)?)?)
-        }
-        None => None,
-    };
     // The bundled keitora-herdr ships from a copy, signed with the app's own settings
     // (cargo-packager signs only the app, the installer and the uninstaller).
     let sidecar = match sidecar {
@@ -190,25 +194,27 @@ pub fn run(o: &Options) -> Result<Summary, String> {
     let config = plan::config(host, &version, &paths, &signing, sidecar.as_ref());
     step(format!("packaging {:?}", host.formats()));
     let outputs = cargo_packager::package(&config).map_err(|e| format!("package: {e}"))?;
-
-    // The DMG is stapled before anything is signed for the updater or checked.
-    let dmg = first_of(&outputs, PackageFormat::Dmg, |p| {
-        p.extension().is_some_and(|e| e == "dmg")
-    });
-    if let (Some(dmg), true) = (&dmg, signing.notarize) {
-        step("notarizing the DMG");
-        crate::mac::notarize_dmg(dmg)?;
-    }
-    let mut published = updater_payloads(&outputs, &signing)?;
+    // The DMG is made from the checked (and signed) app, and stapled before anything is
+    // signed for the updater or checked.
+    let dmg = if host == Host::MacOs {
+        let app = packaged_app(&outputs)?;
+        step("checking the packaged app's parts and macOS target");
+        crate::mac::check_layout(&app)?;
+        step("making the DMG");
+        let identity = signing.mac_identity.as_deref();
+        let dmg = crate::dmg::make(&app, &paths.icns(), &paths.out_dir(), identity)?;
+        if signing.notarize {
+            step("notarizing the DMG");
+            crate::mac::notarize_dmg(&dmg)?;
+        }
+        Some(dmg)
+    } else {
+        None
+    };
+    let mut published = updater_payloads(&outputs, &signing, dmg.as_slice())?;
     published.sort();
-    if host == Host::MacOs && signing.mac_identity.is_some() {
-        mac_checks(
-            &paths,
-            &outputs,
-            dmg.as_deref(),
-            &published,
-            signing.notarize,
-        )?;
+    if let Some(dmg) = &dmg {
+        mac_checks(&paths, &outputs, dmg, &published, &signing)?;
     }
     publish(
         host,
@@ -235,14 +241,19 @@ fn first_of(
         .cloned()
 }
 
-/// The files to publish: the installer or the DMG, and, with the updater key, the app archived
+/// The files to publish: the installer and `made` (the DMG), and, with the updater key, the app archived
 /// to `.app.tar.gz` (cargo-packager makes the archive only while signing; its `.sig` is left
 /// out, since `publish` signs the published copies). The DMG is never an updater file.
-fn updater_payloads(outputs: &[PackageOutput], signing: &Signing) -> Result<Vec<PathBuf>, String> {
+fn updater_payloads(
+    outputs: &[PackageOutput],
+    signing: &Signing,
+    made: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
     let mut files: Vec<PathBuf> = outputs
         .iter()
-        .filter(|o| matches!(o.format, PackageFormat::Nsis | PackageFormat::Dmg))
+        .filter(|o| o.format == PackageFormat::Nsis)
         .flat_map(|o| o.paths.clone())
+        .chain(made.iter().cloned())
         .collect();
     let Some(key) = &signing.updater else {
         return Ok(files);
@@ -349,29 +360,48 @@ fn publish(
     Ok(s)
 }
 
-/// On macOS, with the app signed: the app as packaged, the copy inside the (stapled) DMG and
-/// the copy inside the updater archive, each with a stable designated requirement, and
-/// Gatekeeper's verdict when notarized.
+/// The app the packager made.
+fn packaged_app(outputs: &[PackageOutput]) -> Result<PathBuf, String> {
+    first_of(outputs, PackageFormat::App, |p| p.is_dir())
+        .ok_or_else(|| "the packager made no app".into())
+}
+
+/// On macOS: the copies of the app inside the DMG and the updater archive are whole. With the app signed,
+/// also the app as packaged, the copy inside the (stapled) DMG and the archive's, each with a
+/// stable designated requirement, and Gatekeeper's verdict when notarized.
 fn mac_checks(
     paths: &Paths,
     outputs: &[PackageOutput],
-    dmg: Option<&Path>,
+    dmg: &Path,
     published: &[PathBuf],
-    notarized: bool,
+    signing: &Signing,
 ) -> Result<(), String> {
-    let app =
-        first_of(outputs, PackageFormat::App, |p| p.is_dir()).ok_or("the packager made no app")?;
-    let dmg = dmg.ok_or("the packager made no DMG")?;
+    let app = packaged_app(outputs)?;
     let scratch = paths.out_dir().join("checks");
     fresh_dir(&scratch)?;
-    step("verifying the app, the DMG's app and the updater archive's app");
-    crate::mac::verify_app(&app, notarized)?;
-    crate::mac::verify_dmg_app(dmg, &scratch, notarized)?;
-    if let Some(tarball) = published
+    let archived = published
         .iter()
         .find(|p| p.to_string_lossy().ends_with(".app.tar.gz"))
-    {
-        crate::mac::verify_tarball_app(tarball, &scratch, notarized)?;
+        .map(|tarball| crate::mac::extract_tarball_app(tarball, &scratch))
+        .transpose()?;
+    step("checking the DMG's app and the updater archive's app");
+    crate::mac::with_dmg_app(dmg, crate::mac::check_whole)?;
+    if let Some(archived) = &archived {
+        crate::mac::check_whole(archived)?;
+    }
+    if signing.mac_identity.is_some() {
+        step("verifying the app, the DMG's app and the updater archive's app");
+        // Only a notarized build (a release) must be signed by the team's Developer ID; a
+        // local build signed with its own certificate keeps the checks above.
+        let check = crate::mac::Check {
+            notarized: signing.notarize,
+            team: signing.mac_team.clone().filter(|_| signing.notarize),
+        };
+        crate::mac::verify_app(&app, &check)?;
+        crate::mac::with_dmg_app(dmg, |app| crate::mac::verify_app(app, &check))?;
+        if let Some(archived) = &archived {
+            crate::mac::verify_app(archived, &check)?;
+        }
     }
     Ok(())
 }

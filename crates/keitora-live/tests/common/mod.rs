@@ -40,6 +40,9 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Enter as the fake agent reads it: a Unix terminal in line mode turns its `\r` into `\n`.
+pub const ENTER: &[u8] = if cfg!(unix) { b"\n" } else { b"\r" };
+
 /// The bytes a hex log holds (one line per read, two lower-case digits per byte).
 pub fn unhex(log: &str) -> Vec<u8> {
     log.split_whitespace()
@@ -68,7 +71,21 @@ pub fn idle_by_itself(sb: &TestHome, wt: &str) -> bool {
 /// The server is the home's, on its lanes and pane variables, behind a gate over a live
 /// herdr with no panes.
 pub fn start(bin: PathBuf, th: &TestHome) -> (Arc<Server>, StopOnDrop, Live) {
-    let vars = th.launch_env().expect("the Test home's launch env");
+    #[allow(unused_mut)] // only a Mac adds to it
+    let mut vars = th.launch_env().expect("the Test home's launch env");
+    // A Mac's server needs a shell and an exact `PATH`; no login shell is asked for either.
+    #[cfg(not(windows))]
+    let login_path = {
+        if !vars.iter().any(|(k, _)| k == "SHELL") {
+            vars.push(("SHELL".into(), "/bin/zsh".into()));
+        }
+        let path = vars.iter().find(|(k, _)| k == "PATH");
+        Some(keitora_live::login_env::LoginPath::own(
+            path.map(|(_, v)| v.clone()),
+        ))
+    };
+    #[cfg(windows)]
+    let login_path = None;
     let settings = th.run_settings().expect("the Test home's Run settings");
     let lanes = keitora_live::Home::new(&settings)
         .expect("the Test home's home")
@@ -95,6 +112,7 @@ pub fn start(bin: PathBuf, th: &TestHome) -> (Arc<Server>, StopOnDrop, Live) {
         app_dir: None,
         update_home: None,
         cli_dir: None,
+        login_path,
     };
     let gate = || Ok(LiveGate::new(Arc::new(FakeLive::with_panes(Vec::new()))));
     let server = Arc::new(
