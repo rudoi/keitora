@@ -1,0 +1,31 @@
+# cargo-nextest configuration. The `ci` profile is what .github/workflows/ci.yml runs.
+# Local `cargo nextest run` uses [profile.default] and is entirely optional: `cargo test` still works.
+
+[profile.ci]
+# Report every failure, don't stop at the first (matches the old `--no-fail-fast`).
+fail-fast = false
+# One combined failure summary at the end, plus immediate output as failures happen.
+failure-output = "immediate-final"
+# No retries: a flaky test must stay visible, not be papered over. If the nextest rollout surfaces a
+# cross-binary collision (see the test-groups note below), serialize those tests rather than retry.
+retries = 0
+# Flag a test that runs longer than 60s (it shows in the log), but only hard-kill one still going
+# after 10 periods (10 min). cargo test had no timeout at all; the slowest test here runs a few
+# seconds, so 10 min is far beyond any legitimate test while still failing a genuine hang/deadlock
+# cleanly instead of letting it eat the whole GitHub job timeout.
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[profile.ci.junit]
+# Written under target/nextest/ci/junit.xml; uploaded as a CI artifact for per-test timings.
+path = "junit.xml"
+
+# No test here needs serializing across processes: every test lock is in-process only and tests use
+# per-test temp paths. If a Windows flake ever surfaces from a shared fixed-path resource, serialize
+# just those tests with a group, e.g.:
+#
+#   [test-groups]
+#   serial-fs = { max-threads = 1 }
+#
+#   [[profile.ci.overrides]]
+#   filter = 'test(/some_fixed_path_test/)'
+#   test-group = 'serial-fs'

@@ -10,14 +10,16 @@ runs:
     - id: yarn-dir
       run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
       shell: bash
+    # No restore-keys: an exact key miss (a yarn.lock change) starts from an empty cache and saves a
+    # small entry with only the current deps, instead of restoring the previous whole cache and
+    # re-saving it ever larger. The exact key still hits on an unchanged lockfile, so nothing is
+    # re-downloaded then. This bounds the yarn cache against the repo's ~10 GB Actions quota.
     - name: Restore yarn cache
       id: yarn-cache
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.yarn-dir.outputs.dir }}
         key: yarn-${{ runner.os }}-${{ hashFiles('yarn.lock') }}
-        restore-keys: |
-          yarn-${{ runner.os }}-
     - run: yarn install --frozen-lockfile
       shell: bash
     # Only main saves, so PR runs never churn the repo's cache quota (same rule as the cargo cache).
