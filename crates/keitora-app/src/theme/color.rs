@@ -63,6 +63,12 @@ impl Rgba {
         Rgba::new(f(r), f(g), f(b), f(a))
     }
 
+    /// This colour at alpha `a`: a fade's transparent end, which shares the opaque end's
+    /// hue so the blend between them never passes through black.
+    pub const fn with_alpha(self, a: f32) -> Self {
+        Rgba { a, ..self }
+    }
+
     /// This colour with each channel clipped into `0..=1`.
     pub fn clamped(self) -> Self {
         let c = |v: f32| v.clamp(0.0, 1.0);
@@ -183,6 +189,12 @@ mod tests {
     use super::*;
 
     const TOL: f64 = 1e-3;
+
+    #[test]
+    fn with_alpha_keeps_the_hue() {
+        let c = Rgba::new(0.2, 0.4, 0.6, 1.0);
+        assert_eq!(c.with_alpha(0.0), Rgba::new(0.2, 0.4, 0.6, 0.0));
+    }
 
     fn close3(got: [f64; 3], want: [f64; 3]) {
         for i in 0..3 {

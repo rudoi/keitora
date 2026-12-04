@@ -133,6 +133,13 @@ pub fn header_pins(cards: &[PinCard], view_top: f32) -> Vec<Option<f32>> {
         .collect()
 }
 
+/// The list's scrolled distance `view_top`, held to what the list can scroll: `0` to its
+/// content less its view. GPUI's wheel adds its delta unclamped and clamps only at the next
+/// layout, so the pins (worked out before it) would otherwise see a frame past the end.
+pub fn clamp_view_top(view_top: f32, content_h: f32, view_h: f32) -> f32 {
+    view_top.clamp(0.0, (content_h - view_h).max(0.0))
+}
+
 /// Where the list's view should start to show the span `top..bottom` (list px), with
 /// `scroll-padding-top` `pad_top` kept clear above it for the pinned header
 /// (`scrollIntoView({ block: "nearest" })`): a span above the view (or under the header)
@@ -464,6 +471,20 @@ mod tests {
         // The first card has scrolled fully past: its header rides at its bottom.
         assert_eq!(header_pins(&cards, 300.0), [Some(200.0), Some(70.0), None]);
         assert_eq!(header_pins(&cards, 0.0), [None, None, None]);
+    }
+
+    // ── clamp_view_top ───────────────────────────────────────────────────────
+
+    #[test]
+    fn the_view_top_is_held_inside_the_scrollable_range() {
+        assert_eq!(clamp_view_top(120.0, 1000.0, 400.0), 120.0);
+        assert_eq!(clamp_view_top(0.0, 1000.0, 400.0), 0.0);
+        assert_eq!(clamp_view_top(600.0, 1000.0, 400.0), 600.0);
+        // Past either end: back to the end.
+        assert_eq!(clamp_view_top(-30.0, 1000.0, 400.0), 0.0);
+        assert_eq!(clamp_view_top(750.0, 1000.0, 400.0), 600.0);
+        // Content shorter than the view never scrolls.
+        assert_eq!(clamp_view_top(50.0, 300.0, 400.0), 0.0);
     }
 
     // ── reveal_target ────────────────────────────────────────────────────────

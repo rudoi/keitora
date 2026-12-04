@@ -1803,6 +1803,16 @@ impl RailStore {
         header_pins(&cards, view_top)
     }
 
+    /// The list's full height in px (its padding, cards and the gaps between them), from
+    /// the model's heights; `None` with no groups, whose placeholder the model doesn't size.
+    pub fn content_height(&self) -> Option<f32> {
+        let n = self.props.len();
+        (n > 0).then(|| {
+            let cards: f32 = self.props.iter().map(|p| p.height).sum();
+            2.0 * LIST_PAD + cards + (n - 1) as f32 * self.metrics().group_gap
+        })
+    }
+
     /// Each group's card top in list px, from the model's heights, with its props.
     fn card_tops(&self) -> impl Iterator<Item = (f32, &GroupProps)> {
         let gap = self.metrics().group_gap;
@@ -2093,6 +2103,18 @@ mod tests {
 
     fn keys(store: &RailStore) -> Vec<&str> {
         store.props().iter().map(|p| p.group.key.as_str()).collect()
+    }
+
+    #[test]
+    fn the_content_height_is_the_padded_cards_and_the_gaps_between_them() {
+        let empty = RailStore::new(Arc::new(FixedClock::new(0)), None);
+        assert_eq!(empty.content_height(), None);
+        let m = mock("normal");
+        let (store, _) = loaded(&m);
+        assert!(store.props().len() > 1);
+        // The last card's bottom plus the bottom padding: no trailing gap.
+        let (top, last) = store.card_tops().last().unwrap();
+        assert_eq!(store.content_height(), Some(top + last.height + LIST_PAD));
     }
 
     #[test]

@@ -52,9 +52,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     anchored, deferred, div, linear_color_stop, linear_gradient, point, px, relative, svg,
-    AnyElement, App, BoxShadow, Context, DismissEvent, Div, ElementId, Entity, FocusHandle,
-    Focusable, FontWeight, Hsla, IntoElement, MouseButton, Render, Role, SharedString, Stateful,
-    Subscription, Svg, TestSupportExt, TimedTransformation, Transformation, WeakEntity, Window,
+    AnyElement, App, Background, BoxShadow, Context, DismissEvent, Div, ElementId, Entity,
+    FocusHandle, Focusable, FontWeight, Hsla, IntoElement, MouseButton, Render, Role, SharedString,
+    Stateful, Subscription, Svg, TestSupportExt, TimedTransformation, Transformation, WeakEntity,
+    Window,
 };
 use keitora_surfaces::{BuildProgress, BuildState, CliKind, WorkflowState, WorktreeStatus};
 use keitora_terminal::themes::ThemeKey;
@@ -1496,6 +1497,16 @@ fn actions_shown(menu_open: bool, dragging: bool, header_focused: bool) -> bool 
     menu_open || dragging || header_focused
 }
 
+/// The fade under the header actions, so the title runs out beneath them: clear to the
+/// header's colour. Starting from transparent black would blend through grey.
+fn head_fade(head_bg: Rgba) -> Background {
+    linear_gradient(
+        90.,
+        linear_color_stop(hsla(head_bg.with_alpha(0.0)), 0.),
+        linear_color_stop(hsla(head_bg), 0.15),
+    )
+}
+
 fn head_actions(
     p: &GroupProps,
     c: &Ctx<'_>,
@@ -1515,11 +1526,7 @@ fn head_actions(
         .items_center()
         .gap(px(2.))
         .pl(px(14.))
-        .bg(linear_gradient(
-            90.,
-            linear_color_stop(hsla(TRANSPARENT), 0.),
-            linear_color_stop(hsla(head_bg), 0.15),
-        ))
+        .bg(head_fade(head_bg))
         .when(
             !actions_shown(menu_open, p.dragging, focus.header_focused),
             |d| d.opacity(0.),

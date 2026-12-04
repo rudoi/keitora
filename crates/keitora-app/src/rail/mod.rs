@@ -48,7 +48,7 @@ use crate::rail::drive_badge::DriveMenuItem;
 use crate::rail::drive_badge::PaneDrive;
 use crate::rail::drop::VSpan;
 use crate::rail::expand::{collapse_others, expand_all, toggle};
-use crate::rail::group_view::reveal_target;
+use crate::rail::group_view::{clamp_view_top, reveal_target};
 use crate::rail::menus::{MenuRow, ProjectMenuItem};
 use crate::rail::modifier_hint::{hint_reducer, HintAction, HintState, HINT_DELAY};
 use crate::rail_controller::{Done, RailController, RailIntent, Settled};
@@ -1051,6 +1051,23 @@ impl RailView {
         }));
     }
 
+    /// Hold the list's offset inside what it can scroll before anything reads it this
+    /// frame, so a wheel past an end stops there instead of carrying a pinned header past
+    /// it for a frame. From the model's height, as the pins are; skipped before the first
+    /// layout and with no groups.
+    fn clamp_scroll(&mut self) {
+        let view_h = f32::from(self.scroll.bounds().size.height);
+        let Some(content_h) = self.store.content_height().filter(|_| view_h > 0.0) else {
+            return;
+        };
+        let view_top = -self.scroll_y();
+        let held = clamp_view_top(view_top, content_h, view_h);
+        if held != view_top {
+            let x = self.scroll.offset().x;
+            self.scroll.set_offset(point(x, px(-held)));
+        }
+    }
+
     /// Pin each open group's header at the top of the list's view while its card scrolls
     /// past (the sticky header). Worked out from the model's heights and this frame's
     /// scroll offset, before the groups lay out, so a pin is never a frame late; only a
@@ -1115,6 +1132,8 @@ impl RailView {
         if self.store.drag().is_none() {
             return;
         }
+        // A wheel since the last frame may have left the offset past an end.
+        self.clamp_scroll();
         let view = self.list_view();
         if self.store.drag_to(Some(pointer_y), self.scroll_y(), view) {
             cx.notify();
@@ -2053,6 +2072,7 @@ impl Render for RailView {
             |v| v.store.drag().is_some_and(|d| !d.keyboard),
             Self::cancel_drag,
         );
+        self.clamp_scroll();
         self.pin_headers(cx);
         // Uncached only when a reused view would drop its nodes (`crate::a11y::uncached`).
         let a11y = crate::a11y::uncached(window, cx);
