@@ -1,0 +1,64 @@
+diff --git a/PATCHED.md b/PATCHED.md
+new file mode 100644
+index 0000000..6fa9993
+--- /dev/null
++++ b/PATCHED.md
+@@ -0,0 +1,18 @@
++# Patched copy of gpui-pre-macos 0.3.14
++
++This is the published source of the crate **`gpui-pre-macos` 0.3.14** (crates.io; Zed's
++`gpui_macos` crate, snapshot of zed@f126950), licensed under the Apache License 2.0
++(`LICENSE-APACHE`), with Keitora's patch applied. The root `Cargo.toml` points
++`[patch.crates-io]` here.
++
++**Notice (Apache-2.0, section 4(b)):** Keitora modified this crate. The modified file carries a
++notice at its top and marks each changed line with `Keitora patch`. The unmodified files are as
++published.
++
++| Patch | Files |
++|---|---|
++| `0001-stable-toolchain` | `src/window.rs`, this file |
++
++The patch, what it does and how to rebuild or check this copy are in `patches/`
++(`README.md`, `apply.ps1`). Don't edit this folder by hand without regenerating the patch:
++`pwsh -File patches/apply.ps1 -Check` must pass.
+diff --git a/src/window.rs b/src/window.rs
+index 2601fc5..63e1802 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (stable toolchain): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ use crate::{
+     BoolExt, MacDisplay, MetalFrames, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
+     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+@@ -947,7 +949,8 @@ impl MacWindowState {
+         let screen_frame = self
+             .native_window()
+             .screen()
+-            .map_or_default(|screen| screen.visibleFrame());
++            .map(|screen| screen.visibleFrame())
++            .unwrap_or_default(); // Keitora patch: stable `map_or_default`
+         bounds.size == rect_to_size(screen_frame)
+     }
+ 
+@@ -1008,7 +1011,8 @@ impl MacWindowState {
+         let NSSize { width, height } = self
+             .native_window()
+             .contentView()
+-            .map_or_default(|view| view.frame().size);
++            .map(|view| view.frame().size)
++            .unwrap_or_default(); // Keitora patch: stable `map_or_default`
+         size(px(width as f32), px(height as f32))
+     }
+ 
+@@ -1119,7 +1123,8 @@ impl MacWindow {
+             let target_screen = target_screen.or_else(|| NSScreen::mainScreen(marker));
+             let screen_frame = target_screen
+                 .as_ref()
+-                .map_or_default(|screen| screen.frame());
++                .map(|screen| screen.frame())
++                .unwrap_or_default(); // Keitora patch: stable `map_or_default`
+ 
+             let window_rect = NSRect::new(
+                 NSPoint::new(

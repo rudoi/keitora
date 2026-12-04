@@ -1,0 +1,100 @@
+//! `--stop-managed-server`, the installer's and uninstaller's stop: the home's server stopped
+//! from another process before the install folder's herdr is replaced or removed. A detached
+//! server holds `herdr\keitora-herdr.exe` open, so the stop is load-bearing.
+//!
+//! The server is the one the Run settings name, the same as a run on that home starts
+//! ([`crate::host::home_host`]): its home is the Run settings' herdr home
+//! (`<data>\live-herdr\herdr` by default), its build the Run settings' own herdr, else `pin`
+//! (`--herdr-patched-bin`), else the bundled one beside the app. The exit codes are the NSIS
+//! contract: `0` stopped or nothing to stop, `1` it runs and could not be stopped (`2`, an
+//! older build without the flag, is the installer's own reading of a parse failure).
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use keitora_core::herdr_bundle::bundled_or_pinned;
+use keitora_core::run::RunSettings;
+
+use super::lifecycle::{Server, ServerHome, StopFound};
+use super::{ServerOps, ServerSettings};
+
+/// The exit code of a stop that stopped the server or found none.
+pub const STOPPED: i32 = 0;
+/// The exit code of a server that runs and could not be stopped.
+pub const NOT_STOPPED: i32 = 1;
+
+/// The server a run on `settings`' home starts: the Run settings' herdr build, else `pin`,
+/// else the bundled one beside `exe`; in the Run settings' herdr home.
+pub fn installed_server(
+    settings: &RunSettings,
+    pin: Option<PathBuf>,
+    exe: Option<&Path>,
+) -> Result<ServerSettings, String> {
+    let homes = settings
+        .homes
+        .as_ref()
+        .ok_or("a run without a home has no terminal server")?;
+    let bundled = bundled_or_pinned(pin, exe);
+    if homes.herdr.bin.is_none() && bundled.is_none() {
+        return Err("no bundled keitora-herdr beside the app".into());
+    }
+    Ok(ServerSettings::from_homes(
+        homes,
+        bundled.as_deref().unwrap_or(Path::new("")),
+    ))
+}
+
+/// Stop the home's server for an install: see the module doc. `exe` is the running app.
+pub fn stop_installed(settings: &RunSettings, pin: Option<PathBuf>, exe: Option<&Path>) -> i32 {
+    let server = match installed_server(settings, pin, exe) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("keitora-app: no terminal server to stop ({e})");
+            return STOPPED;
+        }
+    };
+    stop_on(server, settings.spawn_env.pairs(), real_ops())
+}
+
+/// The OS calls a real stop makes; `None` where this build starts no server.
+#[cfg(windows)]
+fn real_ops() -> Option<Arc<dyn ServerOps>> {
+    Some(Arc::new(super::lifecycle::RealServerOps))
+}
+
+#[cfg(not(windows))]
+fn real_ops() -> Option<Arc<dyn ServerOps>> {
+    None
+}
+
+/// Stop the server `server` describes, through `ops` (`None`: this platform starts none, so
+/// there is nothing to stop), with the app's child environment `vars`.
+pub fn stop_on(
+    server: ServerSettings,
+    vars: &[(OsString, OsString)],
+    ops: Option<Arc<dyn ServerOps>>,
+) -> i32 {
+    let Some(ops) = ops else {
+        eprintln!("keitora-app: this build starts no terminal server here; nothing to stop");
+        return STOPPED;
+    };
+    let home = match ServerHome::to_stop(server, vars) {
+        Ok(home) => home,
+        Err(e) => {
+            eprintln!("keitora-app: no terminal server to stop ({e})");
+            return STOPPED;
+        }
+    };
+    match Server::new(home, ops).stop_found() {
+        Ok(StopFound::NothingRan) => STOPPED,
+        Ok(StopFound::Stopped) => {
+            eprintln!("keitora-app: the terminal server stopped");
+            STOPPED
+        }
+        Err(e) => {
+            eprintln!("keitora-app: could not stop the terminal server: {e}");
+            NOT_STOPPED
+        }
+    }
+}

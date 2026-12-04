@@ -18,15 +18,10 @@ export interface ReleaseOptions {
 }
 
 /** Repo-relative paths the release commit touches, all carrying the app version. */
-export const BUMPED_FILES: readonly string[] = [
-  "package.json",
-  "src-tauri/tauri.conf.json",
-  "src-tauri/Cargo.toml",
-  "Cargo.lock",
-];
+export const BUMPED_FILES: readonly string[] = ["crates/keitora-app/Cargo.toml", "Cargo.lock"];
 
 /** The app crate's name in `Cargo.lock` (other workspace members are versioned independently). */
-export const APP_CRATE = "keitora";
+export const APP_CRATE = "keitora-app";
 
 /** The branch releases are cut from. */
 export const RELEASE_BRANCH = "main";
@@ -80,7 +75,10 @@ export function compareVersions(a: string, b: string): number {
  * The version to release: the explicit `--set`, or `current` bumped by the flag (`--patch` when
  * none is given, which only a dry run allows). Throws unless the result is greater than `current`.
  */
-export function nextVersion(current: string, opts: Pick<ReleaseOptions, "bump" | "setVersion">): string {
+export function nextVersion(
+  current: string,
+  opts: Pick<ReleaseOptions, "bump" | "setVersion">,
+): string {
   const next = opts.setVersion ?? bumpVersion(current, opts.bump ?? "patch");
   if (compareVersions(next, current) <= 0) {
     throw new Error(`Requested version ${next} is not greater than current ${current}`);
@@ -175,86 +173,6 @@ Bumped files: ${BUMPED_FILES.join(", ")}`;
 
 // ── version files ───────────────────────────────────────────────────────────
 
-/** End index (of the closing quote) of the JSON string whose opening quote is at `start`. */
-function jsonStringEnd(text: string, start: number): number {
-  let j = start + 1;
-  while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
-  if (j >= text.length) throw new Error("unterminated JSON string");
-  return j;
-}
-
-/**
- * The span (inside the quotes) of the string value of top-level `key` in a JSON object's text,
- * or null when the key is absent. Nested keys of the same name are ignored.
- */
-function topLevelStringSpan(
-  text: string,
-  key: string,
-  file: string,
-): { start: number; end: number } | null {
-  let depth = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === '"') {
-      const end = jsonStringEnd(text, i);
-      let k = end + 1;
-      while (k < text.length && /\s/.test(text[k])) k++;
-      const isKey = text[k] === ":";
-      if (depth === 1 && isKey && JSON.parse(text.slice(i, end + 1)) === key) {
-        k++;
-        while (k < text.length && /\s/.test(text[k])) k++;
-        if (text[k] !== '"') throw new Error(`${file}: top-level "${key}" is not a string`);
-        return { start: k + 1, end: jsonStringEnd(text, k) };
-      }
-      i = end;
-    } else if (c === "{" || c === "[") {
-      depth++;
-    } else if (c === "}" || c === "]") {
-      depth--;
-    }
-  }
-  return null;
-}
-
-function getJsonVersion(text: string, file: string): string {
-  const parsed = JSON.parse(text) as unknown;
-  const version =
-    parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as { version?: unknown }).version
-      : undefined;
-  if (typeof version !== "string") throw new Error(`${file} has no top-level version`);
-  return version;
-}
-
-function setJsonVersion(text: string, next: string, file: string): string {
-  getJsonVersion(text, file);
-  const span = topLevelStringSpan(text, "version", file);
-  if (!span) throw new Error(`${file} has no top-level version`);
-  const out = text.slice(0, span.start) + next + text.slice(span.end);
-  if (getJsonVersion(out, file) !== next) throw new Error(`${file}: version rewrite failed`);
-  return out;
-}
-
-/** The top-level `version` of package.json. */
-export function getPackageJsonVersion(text: string): string {
-  return getJsonVersion(text, "package.json");
-}
-
-/** Replace the top-level `version` of package.json, preserving all other text byte for byte. */
-export function setPackageJsonVersion(text: string, next: string): string {
-  return setJsonVersion(text, next, "package.json");
-}
-
-/** The top-level `version` of tauri.conf.json (the app version Tauri bundles). */
-export function getTauriConfVersion(text: string): string {
-  return getJsonVersion(text, "tauri.conf.json");
-}
-
-/** Replace the top-level `version` of tauri.conf.json, preserving all other text byte for byte. */
-export function setTauriConfVersion(text: string, next: string): string {
-  return setJsonVersion(text, next, "tauri.conf.json");
-}
-
 /** Split keeping each line's terminator (LF or CRLF) attached. */
 function linesOf(text: string): string[] {
   return text.split(/(?<=\n)/);
@@ -310,7 +228,10 @@ export function getCargoLockVersion(text: string, crate: string): string {
 /** Replace the version of the lock entry named exactly `crate` (LF or CRLF). */
 export function setCargoLockVersion(text: string, crate: string, next: string): string {
   getCargoLockVersion(text, crate);
-  return text.replace(lockEntryRe(crate), (_m, a: string, _v: string, b: string) => `${a}${next}${b}`);
+  return text.replace(
+    lockEntryRe(crate),
+    (_m, a: string, _v: string, b: string) => `${a}${next}${b}`,
+  );
 }
 
 /** The text of every bumped file, keyed by its repo-relative path (see BUMPED_FILES). */
@@ -324,9 +245,7 @@ export function readVersions(files: VersionFileTexts): Record<string, string> {
     return t;
   };
   return {
-    "package.json": getPackageJsonVersion(text("package.json")),
-    "src-tauri/tauri.conf.json": getTauriConfVersion(text("src-tauri/tauri.conf.json")),
-    "src-tauri/Cargo.toml": getCargoPackageVersion(text("src-tauri/Cargo.toml")),
+    "crates/keitora-app/Cargo.toml": getCargoPackageVersion(text("crates/keitora-app/Cargo.toml")),
     "Cargo.lock": getCargoLockVersion(text("Cargo.lock"), APP_CRATE),
   };
 }
@@ -344,9 +263,10 @@ export function versionDisagreement(versions: Record<string, string>): string | 
 /** The new text of every bumped file with its version set to `next`. */
 export function bumpFiles(files: VersionFileTexts, next: string): VersionFileTexts {
   return {
-    "package.json": setPackageJsonVersion(files["package.json"], next),
-    "src-tauri/tauri.conf.json": setTauriConfVersion(files["src-tauri/tauri.conf.json"], next),
-    "src-tauri/Cargo.toml": setCargoPackageVersion(files["src-tauri/Cargo.toml"], next),
+    "crates/keitora-app/Cargo.toml": setCargoPackageVersion(
+      files["crates/keitora-app/Cargo.toml"],
+      next,
+    ),
     "Cargo.lock": setCargoLockVersion(files["Cargo.lock"], APP_CRATE, next),
   };
 }
@@ -398,7 +318,8 @@ export function interpretCiRuns(gh: GhResult, sha: string): CiStatus {
   }
   if (gh.status !== 0) {
     // The workflow does not exist (yet) where gh looked: no run can have passed.
-    if (/could not find any workflows|workflow \S+ not found/i.test(gh.stderr)) return { kind: "none" };
+    if (/could not find any workflows|workflow \S+ not found/i.test(gh.stderr))
+      return { kind: "none" };
     const why = firstLine(gh.stderr) || `exit ${gh.status}`;
     return { kind: "unavailable", reason: `gh run list failed: ${why}` };
   }
@@ -456,7 +377,7 @@ export interface RepoState {
   /** The commit being released. */
   headSha: string;
   ci: CiStatus;
-  /** From versionDisagreement: null when all four files agree. */
+  /** From versionDisagreement: null when the version files agree. */
   versionMismatch: string | null;
 }
 
@@ -635,11 +556,11 @@ export function doneLines(tag: string, dryRun: boolean): string[] {
 
 // ── updater artifacts ───────────────────────────────────────────────────────
 
-/** The `plugins.updater.pubkey` value that stands in until a real key is generated. */
+/** The updater key value that stands in until a real key is generated. */
 export const UPDATER_PUBKEY_PLACEHOLDER = "REPLACE_WITH_UPDATER_PUBKEY";
 
 /** Error codes that open the message of every updater-signing failure. */
-export type UpdaterErrorCode = "UPDATER_KEY_MISSING" | "UPDATER_PUBKEY_PLACEHOLDER";
+export type UpdaterErrorCode = "UPDATER_PUBKEY_PLACEHOLDER";
 
 /** An updater-signing failure; the message starts with the code so CI logs show it. */
 export class UpdaterSigningError extends Error {
@@ -651,23 +572,6 @@ export class UpdaterSigningError extends Error {
   }
 }
 
-export type BundleTarget = "windows" | "macos";
-
-export interface BundleOverlayInput {
-  target: BundleTarget;
-  /** Whether the signing key secret is set: the bare "true"/"false" a workflow step computes. */
-  updaterKey: string | undefined;
-  /** `GITHUB_REF`; undefined outside Actions. */
-  ref: string | undefined;
-  /** `plugins.updater.pubkey` from tauri.conf.json. */
-  pubkey: string;
-}
-
-/** Whether `ref` is a release tag (`refs/tags/v*`), the only ref that publishes. */
-export function isReleaseTagRef(ref: string | undefined): boolean {
-  return (ref ?? "").startsWith("refs/tags/v");
-}
-
 function isPlaceholderPubkey(pubkey: string): boolean {
   return pubkey.trim() === UPDATER_PUBKEY_PLACEHOLDER;
 }
@@ -675,42 +579,17 @@ function isPlaceholderPubkey(pubkey: string): boolean {
 function placeholderPubkeyError(): UpdaterSigningError {
   return new UpdaterSigningError(
     "UPDATER_PUBKEY_PLACEHOLDER",
-    "plugins.updater.pubkey in src-tauri/tauri.conf.json is still the placeholder; a release cannot ship updates nobody can verify",
+    "crates/keitora-updater/updater-key.pub still holds the placeholder; a release cannot ship updates nobody can verify",
   );
 }
 
-/**
- * The tauri `--config` overlay (as JSON text) that turns on signed updater artifacts. With the key
- * it sets `bundle.createUpdaterArtifacts`; on macOS it also adds the `app` target, because the
- * bundler only makes `Keitora.app.tar.gz` when `app` is a target (arrays replace on merge, so this
- * overrides the base targets on the macOS runner only). Without the key it is `{}`. A release tag
- * must ship updater artifacts, so a tag without the key, or with the placeholder pubkey, throws.
- */
-export function bundleOverlay(input: BundleOverlayInput): string {
-  const hasKey = input.updaterKey === "true";
-  if (isReleaseTagRef(input.ref)) {
-    if (isPlaceholderPubkey(input.pubkey)) throw placeholderPubkeyError();
-    if (!hasKey) {
-      throw new UpdaterSigningError(
-        "UPDATER_KEY_MISSING",
-        'secret TAURI_SIGNING_PRIVATE_KEY is not set in the release environment. See CONTRIBUTING.md, "Releases"',
-      );
-    }
+/** The GPUI app's updater public key from its key file's text (one line, base64). */
+export function readGpuiUpdaterPubkey(keyFileText: string): string {
+  const pubkey = keyFileText.trim();
+  if (pubkey === "" || pubkey.includes("\n")) {
+    throw new Error("crates/keitora-updater/updater-key.pub must hold the public key on one line");
   }
-  if (!hasKey) return "{}";
-  const bundle: Record<string, unknown> = { createUpdaterArtifacts: true };
-  if (input.target === "macos") bundle.targets = ["app", "dmg"];
-  return JSON.stringify({ bundle });
-}
-
-/** `plugins.updater.pubkey` from the text of tauri.conf.json. */
-export function readUpdaterPubkey(tauriConfText: string): string {
-  const conf = JSON.parse(tauriConfText) as { plugins?: { updater?: { pubkey?: unknown } } };
-  const pubkey = conf?.plugins?.updater?.pubkey;
-  if (typeof pubkey !== "string" || pubkey.trim() === "") {
-    throw new Error("tauri.conf.json has no plugins.updater.pubkey");
-  }
-  return pubkey.trim();
+  return pubkey;
 }
 
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -766,5 +645,5 @@ export function updaterSigProblem(pubkeyB64: string, sigB64: string): string | n
   if (updaterKeyIdMatches(pubkeyB64, sigB64)) return null;
   const want = minisignKeyId(pubkeyB64, "pubkey");
   const got = minisignKeyId(sigB64, "signature");
-  return `the signature was made by key ${formatKeyId(got)}, but tauri.conf.json trusts key ${formatKeyId(want)}: installed copies would reject this update. TAURI_SIGNING_PRIVATE_KEY does not belong to the committed pubkey`;
+  return `the signature was made by key ${formatKeyId(got)}, but the committed updater key is ${formatKeyId(want)}: installed copies would reject this update. TAURI_SIGNING_PRIVATE_KEY does not belong to the committed pubkey`;
 }

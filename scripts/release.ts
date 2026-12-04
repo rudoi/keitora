@@ -33,25 +33,25 @@ import {
   commitArgs,
   doneLines,
   type GhResult,
+  gitCommandLines,
   githubRepoFromUrl,
   helpText,
   interpretCiRuns,
+  lsRemoteTagArgs,
   nextVersion,
+  type PushOutcome,
   parseArgs,
   preconditionProblems,
-  gitCommandLines,
-  lsRemoteTagArgs,
-  type PushOutcome,
   pushArgs,
   pushLandedLines,
   pushOutcome,
   pushUnknownLines,
   type ReleaseOptions,
   type ReleaseProgress,
-  releaseFailureLines,
-  remoteTagSha,
   type RepoState,
   readVersions,
+  releaseFailureLines,
+  remoteTagSha,
   startLine,
   tagFor,
   undoSteps,
@@ -166,7 +166,7 @@ function main(): void {
 
   const files = readVersionFiles();
   const versions = readVersions(files);
-  const current = versions["package.json"];
+  const current = versions["crates/keitora-app/Cargo.toml"];
   const next = nextVersion(current, opts);
   const tag = tagFor(next);
 

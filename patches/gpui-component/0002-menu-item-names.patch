@@ -1,0 +1,87 @@
+diff --git a/PATCHED.md b/PATCHED.md
+index f26fdbe..a169c53 100644
+--- a/PATCHED.md
++++ b/PATCHED.md
+@@ -11,10 +11,12 @@ as published.
+ | Patch | Files |
+ |---|---|
+ | `0001-dialog-a11y` | `src/dialog/dialog.rs`, `src/lib.rs`, this file |
++| `0002-menu-item-names` | `src/menu/popup_menu.rs`, `src/lib.rs` (the patch list), this file |
+ 
+-What it does: the component `Dialog` passes an accessible name and description
+-(`accessibility_label`, `accessibility_description`) through to its base host; `KEITORA_PATCHES`
+-in `src/lib.rs` lists it. `KEITORA_GPUI_A11Y=stock` switches it off.
++What they do: the component `Dialog` passes an accessible name and description
++(`accessibility_label`, `accessibility_description`) through to its base host (0001); a custom
++element menu item takes an accessible name (`PopupMenuItem::accessibility_label`, 0002);
++`KEITORA_PATCHES` in `src/lib.rs` lists them. `KEITORA_GPUI_A11Y=stock` switches them off.
+ 
+ The patches themselves, what they do and how to rebuild or check this copy are in
+ `patches/` (`README.md`, `apply.ps1`). Don't edit this folder by hand without
+diff --git a/src/lib.rs b/src/lib.rs
+index 5e98ad6..bc299a4 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -184,4 +184,7 @@ pub(crate) fn test_redraw(window: &mut gpui::Window, cx: &mut gpui::App) {
+ 
+ // Keitora patch: the patches this copy carries, for perf reports and `debug_state`.
+ /// Keitora's patches applied to this copy of gpui-component.
+-pub const KEITORA_PATCHES: &[&str] = &["gpui-component/0001-dialog-a11y"];
++pub const KEITORA_PATCHES: &[&str] = &[
++    "gpui-component/0001-dialog-a11y",
++    "gpui-component/0002-menu-item-names",
++];
+diff --git a/src/menu/popup_menu.rs b/src/menu/popup_menu.rs
+index 78cd5b1..95bceed 100644
+--- a/src/menu/popup_menu.rs
++++ b/src/menu/popup_menu.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (menu item names): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ use crate::ThemeStyled as _;
+ use crate::actions::{Cancel, Confirm, SelectDown, SelectUp};
+ use crate::actions::{SelectLeft, SelectRight};
+@@ -60,6 +62,9 @@ pub enum PopupMenuItem {
+         action: Option<Box<dyn Action>>,
+         render: Box<dyn Fn(&mut Window, &mut App) -> AnyElement + 'static>,
+         handler: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
++        /// Keitora patch: the item's accessible name (a custom element has no label to
++        /// read one from).
++        label: Option<SharedString>,
+     },
+     /// A submenu item that opens another popup menu.
+     Submenu {
+@@ -100,9 +105,22 @@ impl PopupMenuItem {
+             action: None,
+             render: Box::new(move |window, cx| builder(window, cx).into_any_element()),
+             handler: None,
++            // Keitora patch: unnamed until `accessibility_label`.
++            label: None,
+         }
+     }
+ 
++    /// Keitora patch: names a custom element item for accessibility clients. Only works for
++    /// [`PopupMenuItem::ElementItem`]; ignored while `KEITORA_GPUI_A11Y=stock`.
++    pub fn accessibility_label(mut self, name: impl Into<SharedString>) -> Self {
++        if let PopupMenuItem::ElementItem { label, .. } = &mut self
++            && gpui_base::keitora_a11y_patches()
++        {
++            *label = Some(name.into());
++        }
++        self
++    }
++
+     /// Create a new submenu item that opens another popup menu.
+     #[inline]
+     pub fn submenu(label: impl Into<SharedString>, menu: Entity<PopupMenu>) -> Self {
+@@ -280,7 +298,9 @@ impl PopupMenuItem {
+             PopupMenuItem::Item { label, .. }
+             | PopupMenuItem::Label(label)
+             | PopupMenuItem::Submenu { label, .. } => Some(label.clone()),
+-            PopupMenuItem::Separator | PopupMenuItem::ElementItem { .. } => None,
++            // Keitora patch: an element item reads the name it was given.
++            PopupMenuItem::ElementItem { label, .. } => label.clone(),
++            PopupMenuItem::Separator => None,
+         }
+     }
+ }

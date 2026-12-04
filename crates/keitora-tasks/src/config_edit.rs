@@ -2,14 +2,14 @@
 //!
 //! Each function loads the target `keitora.toml`, mutates only the affected key(s)
 //! via [`toml_edit`], and writes the file back — preserving comments, untouched
-//! keys, and formatting.  The pattern mirrors [`crate::discovery::set_project_worktrees`].
+//! keys, and formatting.  The pattern mirrors [`crate::discovery::set_project_worktrees_at`].
 //!
 //! **Project setters** operate on `<project_root>/keitora.toml`.
-//! **User setters** operate on the per-user registry (`dirs::config_dir()/keitora/keitora.toml`
-//! or `$KEITORA_CONFIG_HOME/keitora/keitora.toml`).
+//! **User setters** operate on the user registry file they are given (the process one is
+//! `user_config_path()`); none resolves it itself.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::{CliKind, Error, Result};
 
@@ -29,13 +29,6 @@ fn load_doc(file: &Path) -> Result<toml_edit::DocumentMut> {
 fn save_doc(file: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
     crate::config::write_atomic(file, doc.to_string().as_bytes())
         .map_err(|e| Error::Config(format!("writing {}: {e}", file.display())))
-}
-
-/// The user-registry path — the single source of truth shared with
-/// `UserConfig::load` (so settings writes land on exactly the file reads use).
-/// Maps `config.rs`'s `ResolveError` onto `crate::Error` for this module.
-fn user_config_file() -> Result<PathBuf> {
-    crate::config::user_config_path().map_err(|e| Error::Config(e.to_string()))
 }
 
 /// Reject sub-1 day counts (serde accepts any i64 on load; we add a floor at the
@@ -370,37 +363,22 @@ pub fn set_dispatch_steps_codex(project_root: &Path, steps: &[String]) -> Result
 /// remove the whole table.
 ///
 /// Creates the user-config file (and its parent directory) when it does not
-/// yet exist.
-pub fn set_user_provider_path(cli: CliKind, path: Option<String>) -> Result<()> {
-    let file = user_config_file()?;
-    let _registry = crate::UserConfig::write_lock();
-    set_user_provider_path_at(&file, cli, path)
-}
-
-/// Same as [`set_user_provider_path`] but operates on an explicit path
-/// (used by tests for hermeticity).
+/// yet exist. Operates on the registry at `file` and takes no lock: a caller sharing the
+/// file with other writers holds [`crate::UserConfig::write_lock`].
 pub fn set_user_provider_path_at(file: &Path, cli: CliKind, path: Option<String>) -> Result<()> {
     edit_user_doc(file, |doc| {
         apply_provider_path(doc, table_of(cli), path.as_deref())
     })
 }
 
-/// Set `[claude].path` in the user `keitora.toml`; see [`set_user_provider_path`].
-pub fn set_user_claude_path(path: Option<String>) -> Result<()> {
-    set_user_provider_path(CliKind::Claude, path)
-}
-
-/// Same as [`set_user_claude_path`] but operates on an explicit path (tests).
+/// Set `[claude].path` in the user `keitora.toml` at `file`; see
+/// [`set_user_provider_path_at`].
 pub fn set_user_claude_path_at(file: &Path, path: Option<String>) -> Result<()> {
     set_user_provider_path_at(file, CliKind::Claude, path)
 }
 
-/// Set `[codex].path` in the user `keitora.toml`; see [`set_user_provider_path`].
-pub fn set_user_codex_path(path: Option<String>) -> Result<()> {
-    set_user_provider_path(CliKind::Codex, path)
-}
-
-/// Same as [`set_user_codex_path`] but operates on an explicit path (tests).
+/// Set `[codex].path` in the user `keitora.toml` at `file`; see
+/// [`set_user_provider_path_at`].
 pub fn set_user_codex_path_at(file: &Path, path: Option<String>) -> Result<()> {
     set_user_provider_path_at(file, CliKind::Codex, path)
 }
@@ -428,15 +406,9 @@ fn edit_user_doc(file: &Path, edit: impl FnOnce(&mut toml_edit::DocumentMut)) ->
 
 /// Remove a project from the user registry by name. If the `active` key
 /// equals `name`, clears it too (so the app falls back to onboarding).
-/// No-op-safe when the key is absent.
-pub fn remove_project_from_registry(name: &str) -> Result<()> {
-    let file = user_config_file()?;
-    let _registry = crate::UserConfig::write_lock();
-    remove_project_from_registry_at(&file, name)
-}
-
-/// Same as [`remove_project_from_registry`] but operates on an explicit path
-/// (used by tests for hermeticity).
+/// No-op-safe when the key is absent. Operates on the registry at `file` and takes no
+/// lock: a caller sharing the file with other writers holds
+/// [`crate::UserConfig::write_lock`].
 pub fn remove_project_from_registry_at(file: &Path, name: &str) -> Result<()> {
     if !file.exists() {
         // Nothing to remove.
@@ -470,6 +442,7 @@ pub fn remove_project_from_registry_at(file: &Path, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     // ---- helpers -----------------------------------------------------------
@@ -849,7 +822,7 @@ mod tests {
         assert_eq!(doc["project"]["name"].as_str(), Some("acme"));
     }
 
-    // ---- set_user_claude_path ----------------------------------------------
+    // ---- set_user_claude_path_at -------------------------------------------
 
     fn user_file(tmp: &TempDir) -> PathBuf {
         tmp.path().join("keitora").join("keitora.toml")
@@ -921,7 +894,7 @@ mod tests {
         );
     }
 
-    // ---- remove_project_from_registry --------------------------------------
+    // ---- remove_project_from_registry_at -----------------------------------
 
     fn write_registry(tmp: &TempDir, content: &str) -> PathBuf {
         let file = user_file(tmp);

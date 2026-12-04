@@ -1,0 +1,101 @@
+{
+  "run": "session-smoke",
+  "lane": "proj/main",
+  "steps": [
+    {
+      "step": "server_ready",
+      "ok": true,
+      "ms": 160.36
+    },
+    {
+      "step": "launch",
+      "ok": true,
+      "ms": 284.35,
+      "detail": "gen 1"
+    },
+    {
+      "step": "first_snapshot",
+      "ok": true,
+      "ms": 25.1
+    },
+    {
+      "step": "echo",
+      "ok": true,
+      "ms": 6.73
+    },
+    {
+      "step": "still_exclusive",
+      "ok": true,
+      "ms": 140.33,
+      "detail": "38 live panes"
+    },
+    {
+      "step": "terminate",
+      "ok": true,
+      "ms": 96.9
+    },
+    {
+      "step": "pane_ended",
+      "ok": true,
+      "ms": 12.26
+    },
+    {
+      "step": "terminated_flag_on_disk",
+      "ok": true,
+      "ms": 0.34
+    },
+    {
+      "step": "stop_all",
+      "ok": true,
+      "ms": 6.86
+    },
+    {
+      "step": "all_offline",
+      "ok": true,
+      "ms": 0.31
+    },
+    {
+      "step": "server_stop",
+      "ok": true,
+      "ms": 324.21
+    }
+  ],
+  "failed_step": null,
+  "echo_ms": [
+    6.71
+  ],
+  "sandbox_server": {
+    "pid": 67048,
+    "start_time": 134405031752483757
+  },
+  "sandbox_server_stop": {
+    "pid_gone": true,
+    "job_empty": true
+  },
+  "live_server_before": {
+    "pid": 13180,
+    "start_time": 134401870925397413
+  },
+  "live_server_after": {
+    "pid": 13180,
+    "start_time": 134401870925397413
+  },
+  "live_server_unchanged": true,
+  "ok": true,
+  "live_gate": {
+    "live_panes": 38,
+    "live_version": "0.9.5",
+    "live_protocol": 22
+  },
+  "env": {
+    "gpui_patches": [
+      "0001-demand-driven-vsync",
+      "0002-early-directx-devices"
+    ],
+    "gpui_core_patches": [
+      "gpui-pre/0001-timed-glyph-animation",
+      "gpui-pre/0002-a11y-cached-view-replay"
+    ],
+    "vsync": "demand"
+  }
+}

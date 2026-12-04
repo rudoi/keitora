@@ -1,0 +1,61 @@
+{
+  "now_ms": 1792152000000,
+  "home_dir": "C:/Users/x",
+  "active": "proj",
+  "providers": { "claude": true, "codex": false, "antigravity": false },
+  "daemon": {
+    "state": "Disconnected", "pid": null, "started_at": null, "session_count": 0,
+    "log_path": "C:/Users/x/AppData/Local/keitora/herdr.log", "daemon_version": null,
+    "reason": "herdr server exited", "restartable": true
+  },
+  "stats": { "running": false },
+  "recovery": {
+    "phase": "Down", "reason": "herdr server exited", "reason_code": "server_exited",
+    "queue": [
+      { "project": "proj", "worktree": "main", "state": "queued" },
+      { "project": "proj", "worktree": "alpha", "state": "queued" }
+    ],
+    "settled": [], "resumed": 0, "failed": 0, "total": 2, "generation": 1,
+    "can_resume_now": true, "seq": 4
+  },
+  "deps": {
+    "herdr_installed": true,
+    "floor": { "type": "restart_to_finish", "binary": "0.9.6", "server": "0.9.5" },
+    "platform": "windows-x86_64",
+    "run": { "type": "done", "run_id": 2, "path": "C:/Users/x/.local/bin/herdr.exe",
+             "restart_pending": true }
+  },
+  "projects": [
+    {
+      "key": "proj",
+      "root": "D:/repos/proj",
+      "worktrees": [
+        { "name": "main", "path": "D:/repos/proj", "status": "available", "cli": "claude" },
+        { "name": "alpha", "path": "D:/repos/proj-wt/alpha", "status": "available", "cli": "claude" }
+      ],
+      "sessions": [
+        { "worktree": "main", "state": "offline", "last_heartbeat": "2026-10-16 11:40:00" },
+        { "worktree": "alpha", "state": "offline", "last_heartbeat": "2026-10-16 11:41:00" }
+      ],
+      "activity": [
+        { "project": "proj", "worktree": "main", "cli": "claude", "branch": "main",
+          "working": false },
+        { "project": "proj", "worktree": "alpha", "cli": "claude",
+          "branch": "feature/offline", "working": false }
+      ]
+    },
+    {
+      "key": "shared-tools",
+      "root": "D:/repos/shared-tools",
+      "worktrees": [
+        { "name": "main", "path": "D:/repos/shared-tools", "status": "available", "cli": "claude" }
+      ]
+    }
+  ],
+  "health": [
+    { "project": "", "worktree": "", "checkId": "herdr_down", "severity": "error",
+      "message": "The herdr server is not running", "detail": null,
+      "firstSeen": 1792151900000, "lastSeen": 1792151990000, "occurrences": 2,
+      "remedy": "Restart the daemon", "remedyAt": null, "clearedAt": null }
+  ]
+}

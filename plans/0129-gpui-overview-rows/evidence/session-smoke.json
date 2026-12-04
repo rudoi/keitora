@@ -1,0 +1,134 @@
+{
+  "run": "session-smoke",
+  "lane": "proj/proj",
+  "steps": [
+    {
+      "step": "server_ready",
+      "ok": true,
+      "ms": 1.68
+    },
+    {
+      "step": "launch",
+      "ok": true,
+      "ms": 618.29,
+      "detail": "gen 1"
+    },
+    {
+      "step": "first_snapshot",
+      "ok": true,
+      "ms": 60.89
+    },
+    {
+      "step": "echo",
+      "ok": true,
+      "ms": 11.91
+    },
+    {
+      "step": "terminate",
+      "ok": true,
+      "ms": 734.84
+    },
+    {
+      "step": "pane_ended",
+      "ok": true,
+      "ms": 78.98
+    },
+    {
+      "step": "terminated_flag_on_disk",
+      "ok": true,
+      "ms": 0.36
+    },
+    {
+      "step": "launch_again",
+      "ok": true,
+      "ms": 839.5,
+      "detail": "gen 2"
+    },
+    {
+      "step": "snapshot_after_launch",
+      "ok": true,
+      "ms": 1709.11
+    },
+    {
+      "step": "echo_after_launch",
+      "ok": true,
+      "ms": 12.54
+    },
+    {
+      "step": "restart",
+      "ok": true,
+      "ms": 1685.62,
+      "detail": "gen 3"
+    },
+    {
+      "step": "snapshot_after_restart",
+      "ok": true,
+      "ms": 240.37
+    },
+    {
+      "step": "echo_after_restart",
+      "ok": true,
+      "ms": 11.36
+    },
+    {
+      "step": "background_attention",
+      "ok": true,
+      "ms": 2722.28,
+      "detail": "posted \"Keitora — other-proj/other-proj\""
+    },
+    {
+      "step": "background_off",
+      "ok": true,
+      "ms": 4.34
+    },
+    {
+      "step": "stop_all",
+      "ok": true,
+      "ms": 423.13
+    },
+    {
+      "step": "all_offline",
+      "ok": true,
+      "ms": 0.43
+    },
+    {
+      "step": "server_stop",
+      "ok": true,
+      "ms": 391.35
+    }
+  ],
+  "failed_step": null,
+  "echo_ms": [
+    11.88,
+    12.53,
+    11.35
+  ],
+  "sandbox_server": {
+    "pid": 65932,
+    "start_time": 134404903281006763
+  },
+  "sandbox_server_stop": {
+    "pid_gone": true,
+    "job_empty": true
+  },
+  "live_server_before": {
+    "pid": 13180,
+    "start_time": 134401870925397413
+  },
+  "live_server_after": {
+    "pid": 13180,
+    "start_time": 134401870925397413
+  },
+  "live_server_unchanged": true,
+  "ok": true,
+  "env": {
+    "gpui_patches": [
+      "0001-demand-driven-vsync",
+      "0002-early-directx-devices"
+    ],
+    "gpui_core_patches": [
+      "gpui-pre/0001-timed-glyph-animation"
+    ],
+    "vsync": "demand"
+  }
+}

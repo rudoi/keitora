@@ -1,0 +1,77 @@
+diff --git a/PATCHED.md b/PATCHED.md
+index 9ff42e7..1393880 100644
+--- a/PATCHED.md
++++ b/PATCHED.md
+@@ -12,11 +12,14 @@ as published.
+ |---|---|
+ | `0001-dialog-a11y` | `src/dialog.rs`, `src/lib.rs`, this file |
+ | `0002-input-description` | `src/input/base/state.rs`, `src/lib.rs` (the patch list), this file |
++| `0003-public-a11y-disabled` | `src/a11y_disabled.rs`, `src/lib.rs` (the export and the patch list), this file |
+ 
+ What they do: the base `Dialog` host is modal and takes an accessible description
+ (`accessibility_description`); `src/lib.rs` adds `KEITORA_PATCHES` and the
+ `keitora_a11y_patches()` switch (0001). An input's accessibility projection takes a
+ description (`InputAccessibility::with_description`), written on the editor's node (0002).
++The disabled wrapper (`A11yDisabled`, `A11yDisabledExt`) is public, so gpui-component's menu
++items can mark their nodes disabled (0003).
+ `KEITORA_GPUI_A11Y=stock` switches the patches off (and gpui-component's accessibility patches
+ with them).
+ 
+diff --git a/src/a11y_disabled.rs b/src/a11y_disabled.rs
+index d4e65a7..656117d 100644
+--- a/src/a11y_disabled.rs
++++ b/src/a11y_disabled.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (public disabled semantics): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ //! Disabled semantics on a control's accessibility node.
+ //!
+ //! GPUI has no `aria_disabled` setter, so a disabled control would reach
+@@ -10,7 +12,8 @@ use gpui::{
+ };
+ 
+ /// A control's root element whose accessibility node may be marked disabled.
+-pub(crate) struct A11yDisabled<E> {
++// Keitora patch: public, so gpui-component's menu items can mark theirs.
++pub struct A11yDisabled<E> {
+     inner: E,
+     disabled: bool,
+ }
+@@ -25,7 +28,8 @@ impl<E> A11yDisabled<E> {
+ ///
+ /// Call it at the end of the control's builder chain. With `test-support`, the
+ /// wrapper goes inside the observation, so its snapshot reports the flag too.
+-pub(crate) trait A11yDisabledExt: Sized {
++// Keitora patch: public, so gpui-component's menu items can mark theirs.
++pub trait A11yDisabledExt: Sized {
+     type Output: IntoElement;
+ 
+     fn a11y_disabled(self, disabled: bool) -> Self::Output;
+diff --git a/src/lib.rs b/src/lib.rs
+index b03f6e6..2546266 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@
+-// Modified by Keitora (dialog accessibility): see PATCHED.md and patches.
++// Modified by Keitora (dialog accessibility; public disabled semantics): see PATCHED.md and
++// patches.
+ // Changed lines are marked "Keitora patch".
+ //! Behavior and infrastructure foundations for GPUI applications.
+ //!
+@@ -12,6 +13,8 @@ extern crate gpui_fast as gpui;
+ extern crate gpui_fast_platform as gpui_platform;
+ 
+ mod a11y_disabled;
++// Keitora patch: the disabled wrapper, for gpui-component's menu items.
++pub use a11y_disabled::{A11yDisabled, A11yDisabledExt};
+ mod accordion;
+ pub mod actions;
+ mod alert_dialog;
+@@ -275,6 +278,7 @@ pub mod test_support;
+ pub const KEITORA_PATCHES: &[&str] = &[
+     "gpui-base/0001-dialog-a11y",
+     "gpui-base/0002-input-description",
++    "gpui-base/0003-public-a11y-disabled",
+ ];
+ 
+ // Keitora patch: the switch for the accessibility patches.

@@ -1835,6 +1835,7 @@ fn baseline(cs: Option<u64>, scs: u64) -> crate::drive::Baseline {
         completion_seq: cs,
         status: "idle".into(),
         delivered_at_ms: 1_700_000_000_000,
+        server: None,
     }
 }
 
@@ -2531,4 +2532,97 @@ fn has_pending_tracks_the_lifecycle() {
         !ls.drive_requests_has_pending().unwrap(),
         "running is not pending"
     );
+}
+
+// ---- drives_revision ----
+
+#[test]
+fn drives_revision_is_zero_without_the_tables() {
+    let db = TempDb::new();
+    rusqlite::Connection::open(&db.path)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated (x INTEGER);")
+        .unwrap();
+    let ro = LocalStore::open_read_only(&db.path).unwrap();
+    assert_eq!(ro.drives_revision().unwrap(), "0");
+}
+
+#[test]
+fn drives_revision_is_stable_without_a_write() {
+    let db = TempDb::new();
+    let ls = db.open();
+    bound_with_prompt(&ls);
+    ls.drive_request_add("send", "bravo", "alpha", &send("hi"), false)
+        .unwrap();
+    let a = ls.drives_revision().unwrap();
+    assert_ne!(a, "0");
+    assert_eq!(ls.drives_revision().unwrap(), a);
+    // Another connection reads the same string.
+    assert_eq!(db.open().drives_revision().unwrap(), a);
+}
+
+#[test]
+fn drives_revision_moves_on_every_binding_field() {
+    let db = TempDb::new();
+    let ls = db.open();
+    let mut seen = vec![ls.drives_revision().unwrap()];
+    let mut moved = |ls: &LocalStore, what: &str| {
+        let r = ls.drives_revision().unwrap();
+        assert!(!seen.contains(&r), "{what} did not move the revision: {r}");
+        seen.push(r);
+    };
+    ls.drive_bind("alpha", "bravo", None, false).unwrap();
+    moved(&ls, "bind");
+    let bound = ls.drives_revision().unwrap();
+    ls.drive_set_paused("bravo", true).unwrap();
+    moved(&ls, "pause");
+    ls.drive_set_paused("bravo", false).unwrap();
+    // Back to the bound-only state: a resume restores the earlier string.
+    assert_eq!(ls.drives_revision().unwrap(), bound);
+    ls.drive_bind("alpha", "bravo", Some(120), false).unwrap();
+    moved(&ls, "escalate_after_s");
+    assert!(ls.drive_restore_awaiting_turn("bravo", Some(7)).unwrap());
+    moved(&ls, "awaiting_turn");
+    ls.drive_bind("charlie", "bravo", Some(120), true).unwrap();
+    moved(&ls, "a forced take-over (driver and forced_from)");
+}
+
+#[test]
+fn drives_revision_moves_on_release_then_rebind_of_another_driver() {
+    let db = TempDb::new();
+    let ls = db.open();
+    ls.drive_bind("alpha", "bravo", None, false).unwrap();
+    let bound = ls.drives_revision().unwrap();
+    ls.drive_end("bravo").unwrap();
+    let released = ls.drives_revision().unwrap();
+    assert_ne!(released, bound);
+    // Same row count, same rowid (no AUTOINCREMENT): only the driver differs.
+    ls.drive_bind("charlie", "bravo", None, false).unwrap();
+    let rebound = ls.drives_revision().unwrap();
+    assert_ne!(rebound, bound);
+    assert_ne!(rebound, released);
+}
+
+#[test]
+fn drives_revision_moves_on_prompts_and_requests() {
+    let db = TempDb::new();
+    let ls = db.open();
+    ls.drive_bind("alpha", "bravo", None, false).unwrap();
+    let mut last = ls.drives_revision().unwrap();
+    let mut moved = |ls: &LocalStore, what: &str| {
+        let r = ls.drives_revision().unwrap();
+        assert_ne!(r, last, "{what} did not move the revision");
+        last = r;
+    };
+    ls.drive_prompt_insert(&new_prompt("bravo", "permission"))
+        .unwrap();
+    moved(&ls, "a new prompt");
+    assert_eq!(ls.drive_take_over("bravo").unwrap(), 1);
+    moved(&ls, "a prompt leaving pending");
+    let req = ls
+        .drive_request_add("send", "bravo", "alpha", &send("hi"), false)
+        .unwrap();
+    moved(&ls, "a new request");
+    assert!(ls.drive_request_begin(req.id).unwrap());
+    moved(&ls, "a request leaving pending");
 }

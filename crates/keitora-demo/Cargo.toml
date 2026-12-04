@@ -1,0 +1,25 @@
+[package]
+name = "keitora-demo"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The Demo world: a deterministic world driven by JSON scenarios, implementing every Surface, for the demo run, screenshots, perf runs and the app's tests."
+
+[dependencies]
+futures = "0.3"
+# The real herdr floor the Demo's dependency rows report.
+keitora-core = { path = "../keitora-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+keitora-surfaces = { path = "../keitora-surfaces" }
+# The task store's refusals (`rules`), so a Demo refusal reads like a real one.
+keitora-tasks = { path = "../keitora-tasks" }
+
+[dev-dependencies]
+# The seam's contract suites, which the mock runs in its own tests.
+keitora-surfaces = { path = "../keitora-surfaces", features = ["contract"] }
+keitora-core = { path = "../keitora-core", features = ["live-path-guard"] }
+keitora-tasks = { path = "../keitora-tasks", features = ["live-path-guard"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,131 @@
+[package]
+name = "keitora-app"
+version = "0.6.0"
+edition = "2021"
+license = "MIT"
+description = "The Keitora app: the rail, the board and the selected lane's terminal pane, drawn with GPUI over the keitora-surfaces Surfaces (the live world, or the Demo for demos and tests). A library (boot, config and the harness facade) and the thin keitora-app bin."
+
+[lib]
+name = "keitora_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keitora-app"
+path = "src/main.rs"
+
+[features]
+# Only keitora-harness turns these on (it forwards its own `perf` and `screenshot`); the
+# shipping bin never does.
+#
+# The screenshot hooks (`keitora-harness screenshot out.png`): GPUI's render_to_image lives
+# behind its test-support feature.
+screenshot = ["gpui-kit/test-support"]
+# The perf hooks (`keitora-harness perf …`, `smoke`, `session-smoke` on a Test home): the
+# render counters the runs read and the typing run's frame trace (DWM's composition clock);
+# plain builds leave them out.
+perf = [
+    "windows-sys/Win32_Graphics_Dwm",
+    "windows-sys/Win32_System_Performance",
+    "dep:keitora-probe",
+]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+# GPUI, gpui-component and the platform + assets, pinned as one set.
+gpui-kit = "=0.11.0"
+keitora-surfaces = { path = "../keitora-surfaces" }
+keitora-demo = { path = "../keitora-demo" }
+keitora-updater = { path = "../keitora-updater" }
+# The real backend, on the run's home.
+keitora-live = { path = "../keitora-live" }
+keitora-terminal = { path = "../keitora-terminal" }
+# The typing probe's measurement core (the perf feature).
+keitora-probe = { path = "../../tools/keitora-probe", optional = true }
+# The bundled keitora-herdr build and its discovery.
+keitora-core = { path = "../keitora-core" }
+# The byte stream a terminal pane is fed by.
+keitora-stream = { path = "../keitora-stream" }
+# The pane event stream the terminal source hands back.
+async-channel = "2"
+futures = "0.3"
+# The health findings' JSON and the saved window state.
+serde = { version = "1", features = ["derive"] }
+# `preserve_order`: the perf reports keep their fields (the startup phases) in order.
+serde_json = { version = "1", features = ["preserve_order"] }
+# A canonical file link's path without Windows' verbatim `\\?\` prefix.
+dunce = "1"
+# The app log: stderr through env_logger, teed to a rotating file with UTC timestamps.
+log = "0.4"
+env_logger = "0.11"
+chrono = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# The system's reduced-motion setting, the process counters the perf runs report, the
+# eager present's repaint, the single-instance mutex and pipe and the local time zone
+# (the perf feature adds DWM's clock).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The window's HWND, for the eager present's repaint (GPUI doesn't re-export it).
+raw-window-handle = "0.6"
+# The taskbar badge's overlay icon (`ITaskbarList3`, a COM interface windows-sys lacks);
+# the version GPUI already builds.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+# The exe's icon and version resource on Windows (`build.rs`); the version GPUI already builds.
+embed-resource = "3"
+
+# The single-instance lock on macOS and Linux (`flock`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The dock badge and the reduced-motion setting on macOS (already in the graph through GPUI's
+# macOS platform, which turns on fewer of its features).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSAccessibility",
+    "NSApplication",
+    "NSDockTile",
+    "NSResponder",
+    "NSWorkspace",
+] }
+
+[dev-dependencies]
+# Binds sessions on the real backend's session map, for the session pane source's tests.
+keitora-live = { path = "../keitora-live", features = ["test-support"] }
+# Temporary folders for the Unix single-instance tests.
+tempfile = "3"
+# The typing probe's measurement core, for its tests.
+keitora-probe = { path = "../../tools/keitora-probe" }
+# Test homes, for the first run's desktop home.
+keitora-test-home = { path = "../../tools/keitora-test-home" }
+# The updater's recording install runner, for the quit-for-update tests.
+keitora-updater = { path = "../keitora-updater", features = ["test-support"] }
+# Arms the live-path guard in test builds (the app reaches it through the real backend).
+keitora-tasks = { path = "../keitora-tasks", features = ["live-path-guard"] }
+# The test macro expands to `gpui::` paths.
+gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+gpui-kit = { version = "=0.11.0", features = ["test-support"] }
+
+[lints]
+workspace = true

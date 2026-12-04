@@ -1,0 +1,154 @@
+{
+  "base": {
+    "compare": "tip",
+    "error": "base ref 'origin/main' not found",
+    "refName": "origin/main"
+  },
+  "fileDiff": {
+    "binary": false,
+    "hunks": [
+      {
+        "header": "fn add",
+        "lines": [
+          {
+            "kind": "context",
+            "newNo": 1,
+            "oldNo": 1,
+            "spans": [
+              {
+                "cls": 0,
+                "len": 2
+              },
+              {
+                "len": 1
+              },
+              {
+                "cls": 5,
+                "len": 3
+              },
+              {
+                "cls": 8,
+                "len": 1
+              },
+              {
+                "cls": 10,
+                "len": 1
+              },
+              {
+                "cls": 8,
+                "len": 1
+              },
+              {
+                "len": 1
+              },
+              {
+                "cls": 4,
+                "len": 3
+              },
+              {
+                "cls": 8,
+                "len": 1
+              },
+              {
+                "len": 4
+              },
+              {
+                "cls": 4,
+                "len": 3
+              },
+              {
+                "len": 1
+              },
+              {
+                "cls": 8,
+                "len": 1
+              }
+            ],
+            "text": "fn add(a: i32) -> i32 {"
+          },
+          {
+            "kind": "del",
+            "oldNo": 2,
+            "spans": [
+              {
+                "len": 8
+              },
+              {
+                "cls": 6,
+                "len": 1
+              }
+            ],
+            "text": "    a + 1"
+          },
+          {
+            "kind": "add",
+            "newNo": 2,
+            "spans": [
+              {
+                "len": 8
+              },
+              {
+                "cls": 6,
+                "len": 1
+              },
+              {
+                "len": 1
+              },
+              {
+                "cls": 2,
+                "len": 7
+              }
+            ],
+            "text": "    a + 2 // café"
+          },
+          {
+            "kind": "context",
+            "newNo": 3,
+            "oldNo": 3,
+            "spans": [
+              {
+                "cls": 8,
+                "len": 1
+              }
+            ],
+            "text": "}"
+          },
+          {
+            "kind": "context",
+            "newNo": 4,
+            "oldNo": 4,
+            "spans": [
+              {
+                "cls": 2,
+                "len": 7
+              }
+            ],
+            "text": "// done"
+          }
+        ],
+        "newLines": 4,
+        "newStart": 1,
+        "oldLines": 4,
+        "oldStart": 1
+      }
+    ],
+    "truncated": false
+  },
+  "summary": [
+    {
+      "added": 1,
+      "binary": false,
+      "deleted": 1,
+      "path": "src/add.rs",
+      "status": "modified"
+    },
+    {
+      "added": 0,
+      "binary": false,
+      "deleted": 0,
+      "oldPath": "docs/old.md",
+      "path": "docs/new.md",
+      "status": "renamed"
+    }
+  ]
+}

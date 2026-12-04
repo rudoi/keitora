@@ -49,10 +49,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Tauri's Linux libraries; no test creates a webview, so no Xvfb.
+      # GPUI's Linux libraries: xkbcommon(-x11) are linked by the xkbcommon crate and
+      # xcb by x11rb; fontconfig (with freetype) is probed by font-kit's sys crates even under clippy.
+      # Wayland needs nothing: wayland-sys is built with `dlopen`, so its build script links nothing.
+      # The image already has build-essential and pkg-config. No test opens a window: no Xvfb.
       - name: Install Linux prerequisites
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev libxdo-dev libssl-dev build-essential pkg-config
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libdbus-1-dev libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
 
       # Dependency builds are the expensive part, so the action caches the cargo registry/git checkouts and
       # target/. PRs only restore; pushes to main save, so PR runs don't churn the repo's cache
@@ -63,7 +68,8 @@ jobs:
       # The workspace already denies warnings via [workspace.lints]; the flag keeps that explicit.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # #[ignore]d tests (real herdr, helper children) are never run here.
-      - run: cargo test --workspace --locked
+      # --no-fail-fast: one run reports every crate's failures, not just the first's.
+      - run: cargo test --workspace --locked --no-fail-fast
 
       # Keep only third-party dependency artifacts: workspace crates rebuild every run anyway.
       - name: Save cargo cache
@@ -75,28 +81,53 @@ jobs:
             target/debug/build/keitora-* target/debug/deps/keitora* target/debug/deps/libkeitora*
             target/debug/.fingerprint/keitora* target/debug/keitora*
 
+      # The GPUI app's other feature sets. `--all-targets` above unifies the dev-dependency
+      # test-support into the bins, so the shipping bins (no test-support) are only compiled here,
+      # on every OS. These run after the save on purpose, so the cache keeps the workspace build only.
+      - name: "GPUI: shipping bins"
+        run: cargo clippy --workspace --bins --locked -- -D warnings
+
+      # The perf and screenshot features are Windows tooling (perf reads DWM and QPC), and Windows
+      # is the shipping platform, so their lint and tests run there only. Only the harness turns
+      # them on (it forwards them to keitora-app); the shipping bins never do. Every feature at once
+      # lints every feature-gated line; the one thing a single-feature build could add is a
+      # dead-code warning for code only the other feature uses, a gap accepted to save two builds.
+      - name: "GPUI: every feature, all targets"
+        if: runner.os == 'Windows'
+        run: cargo clippy --workspace --all-targets --features keitora-harness/perf,keitora-harness/screenshot --locked -- -D warnings
+      # The lib and bin targets' tests: every feature gate lives in the keitora-app lib, whose
+      # tests are its lib target's (`--lib`; without it the feature-gated tests would silently stop
+      # running), and the bins' (the harness's runners and CLI). `--workspace` keeps the feature resolution of the workspace test
+      # build; `-p keitora-app` resolves shared dependencies (serde, futures, windows, the gpui
+      # stack) differently and rebuilds dozens of crates.
+      - name: "GPUI: feature-gated tests"
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --lib --bins --features keitora-harness/perf,keitora-harness/screenshot --locked
+
   # The required check. Its name stays `rust` however the matrix changes. Informational legs carry
   # continue-on-error, so a failure there doesn't fail rust-os; promote a leg by dropping it from that condition.
   rust:
-    needs: [fmt, rust-os]
+    needs: [fmt, rust-os, scripts]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require fmt and every required leg
+      - name: Require fmt, the scripts and every required leg
         env:
           FMT_RESULT: ${{ needs.fmt.result }}
           RUST_OS_RESULT: ${{ needs.rust-os.result }}
+          SCRIPTS_RESULT: ${{ needs.scripts.result }}
         run: |
-          echo "fmt: $FMT_RESULT, rust-os: $RUST_OS_RESULT"
-          [ "$FMT_RESULT" = success ] && [ "$RUST_OS_RESULT" = success ]
+          echo "fmt: $FMT_RESULT, rust-os: $RUST_OS_RESULT, scripts: $SCRIPTS_RESULT"
+          [ "$FMT_RESULT" = success ] && [ "$RUST_OS_RESULT" = success ] && [ "$SCRIPTS_RESULT" = success ]
 
-  # Nothing here is platform-specific, so it runs on the cheaper, faster Linux runner.
-  frontend:
+  # The release and CI scripts (scripts/*.ts) and their tests. Nothing here is platform-specific, so
+  # it runs on the cheaper, faster Linux runner.
+  scripts:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-yarn
       # One pass: lint, formatting and import order (biome check would also rewrite locally).
-      - run: yarn biome ci src
-      - run: yarn build
+      - run: yarn biome ci scripts vitest.config.ts
+      - run: yarn tsc --noEmit
       - run: yarn test

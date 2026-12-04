@@ -351,23 +351,50 @@ impl StatusWriter {
     /// of `now_ms` ([`WriterOpen::Held`]). A busy file is an error (retry later), as is
     /// a delete that fails (another process holds the file open).
     pub fn open_or_recreate(path: &Path, now_ms: i64) -> Result<WriterOpen> {
-        let err = match Self::open(path) {
-            Ok(w) => return Ok(WriterOpen::Ready(w)),
-            Err(e) if is_busy(&e) => return Err(e),
-            Err(e) => e,
+        match Self::open_unless_unusable(path, now_ms)? {
+            Ok(open) => Ok(open),
+            Err(err) => {
+                log::warn!("status.db unusable ({err}); recreating {}", path.display());
+                remove_db_files(path)?;
+                Self::open(path).map(WriterOpen::Ready)
+            }
+        }
+    }
+
+    /// The start of [`Self::open_or_recreate`]: the file
+    /// open, or held by a writer still heartbeating within [`LEASE_STALE_MS`] of `now_ms`, or
+    /// (`Err` inside) why it is unusable. Another schema version is read from the header
+    /// alone, so an unusable file isn't integrity-checked again on every retry. A busy file
+    /// is an error.
+    fn open_unless_unusable(
+        path: &Path,
+        now_ms: i64,
+    ) -> Result<std::result::Result<WriterOpen, Error>> {
+        let other_schema = open_ro_conn(path).ok().and_then(|c| {
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .filter(|v| *v != 0 && *v != STATUS_SCHEMA_VERSION)
+        });
+        let err = match other_schema {
+            Some(v) => Error::Config(format!(
+                "status.db schema version {v}, expected {STATUS_SCHEMA_VERSION}"
+            )),
+            None => match Self::open(path) {
+                Ok(w) => return Ok(Ok(WriterOpen::Ready(w))),
+                Err(e) if is_busy(&e) => return Err(e),
+                Err(e) => e,
+            },
         };
         if let Some((pid, version, heartbeat_at)) = peek_writer(path) {
             if heartbeat_at >= now_ms - LEASE_STALE_MS {
-                return Ok(WriterOpen::Held {
+                return Ok(Ok(WriterOpen::Held {
                     pid,
                     version,
                     heartbeat_at,
-                });
+                }));
             }
         }
-        log::warn!("status.db unusable ({err}); recreating {}", path.display());
-        remove_db_files(path)?;
-        Self::open(path).map(WriterOpen::Ready)
+        Ok(Err(err))
     }
 
     /// The instance currently holding the lease through this connection.
@@ -898,6 +925,27 @@ fn load_sessions(conn: &Connection, project: Option<&str>) -> Result<Vec<StatusS
 
 // ── Reader ───────────────────────────────────────────────────────────────────
 
+/// Whether no other Keitora app holds the `status.db` at `path` at `now_ms`, failing closed:
+/// only when the file is missing, has this build's schema with a [`Freshness::Stale`]
+/// writer, or is held by `own` (this app's own writer instance, however fresh). A writer
+/// that is fresh or not ready yet, a file on another schema version (another build's app),
+/// and anything that can't be read all say an app may hold it. Read-only.
+pub fn no_live_writer(path: &Path, now_ms: i64, own: Option<&str>) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(m) if !m.is_file() => return false,
+        Ok(_) => {}
+    }
+    let Ok(Some(reader)) = StatusReader::open(path) else {
+        return false;
+    };
+    reader.writer().is_ok_and(|w| {
+        let ours = matches!((own, &w), (Some(id), Some(row)) if row.instance_id == id);
+        ours || matches!(freshness(w, now_ms), Freshness::Stale { .. })
+    })
+}
+
 /// A read-only connection to `status.db` (the CLI side). Never creates the file.
 pub struct StatusReader {
     conn: Connection,
@@ -1193,6 +1241,7 @@ pub fn overlay_sessions(
     names
         .into_iter()
         .map(|wt| {
+            let hooked = by_wt.contains_key(&wt);
             let mut row = by_wt.remove(&wt).unwrap_or_else(|| WorktreeSession {
                 project: String::new(),
                 worktree: wt.clone(),
@@ -1208,6 +1257,15 @@ pub fn overlay_sessions(
                 stale: false,
             });
             match views.get(&wt) {
+                // A stale view (an old snapshot, or a worktree the writer has no lane in)
+                // says nothing about the session: the hook row's state, task and pid stay.
+                Some(v) if v.stale && hooked => row.stale = true,
+                // With no hook row either, the view's own (offline) state.
+                Some(v) if v.stale => {
+                    row.state = v.state.clone();
+                    row.agent = Some(v.agent.clone());
+                    row.stale = true;
+                }
                 Some(v) => {
                     row.state = v.state.clone();
                     row.agent = Some(v.agent.clone());

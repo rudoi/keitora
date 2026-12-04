@@ -1,0 +1,44 @@
+[package]
+name = "keitora-bundle"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bundles the app for release as the installed Keitora: the NSIS installer on Windows, the app and DMG on macOS, signed when the signing secrets are present."
+
+[[bin]]
+name = "keitora-bundle"
+path = "src/main.rs"
+
+[dependencies]
+# The release's updater signatures: written with minisign (a trusted comment naming the
+# published file and version) and checked with the app's own updater code.
+base64 = "0.22"
+minisign = "0.7"
+keitora-updater = { path = "../../crates/keitora-updater" }
+# The packager as a library: the config is built typed, in code (`plan::config`). Its CLI
+# is left out; downloads use rustls.
+cargo-packager = { version = "=0.11.8", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+# Reading the built exe's icon and version resources back.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+] }
+
+[dev-dependencies]
+# The generated installer script is rendered as cargo-packager renders it (its handlebars).
+handlebars = "6"
+# The Tauri updater plugin's verifier, for the faithful copy of its signature check.
+minisign-verify = "0.3"
+# Its copies of the bundled build's names, ConPTY set and pin are checked against the app's.
+keitora-core = { path = "../../crates/keitora-core" }
+semver = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

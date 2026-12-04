@@ -1,0 +1,20 @@
+[package]
+name = "keitora-perf"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The app's perf regression harness: reruns every mock-backed perf baseline, takes medians, and fails when one is more than 10% worse than tools/keitora-perf/baselines.json."
+
+[[bin]]
+name = "keitora-perf"
+path = "src/main.rs"
+
+[dependencies]
+# The command line.
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+# The same scrubber the app's typing and smoke reports go through.
+keitora-probe = { path = "../keitora-probe" }
+
+[lints]
+workspace = true

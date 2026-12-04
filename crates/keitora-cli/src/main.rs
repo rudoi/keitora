@@ -2,6 +2,7 @@
 //! Task tracking (`keitora task …`), session state (`keitora session …`), project
 //! configuration (`keitora config …`) and the driver verbs (`keitora drive`, `send`,
 //! `wait`, …) from the terminal.
+#![allow(clippy::disallowed_methods)] // this crate is its own process: it reads its environment
 
 mod drive;
 mod gate;
@@ -14,9 +15,9 @@ use std::io::IsTerminal;
 
 use clap::{Parser, Subcommand};
 use keitora_tasks::{
-    current_worktree, find_legacy_config, migrate_legacy, resolve, BackendError, ClaimOutcome,
-    Config, DispatchLogEntry, DispatchRequest, ListFilter, LocalStore, ProjectConfig, ResolveError,
-    Task, TaskBackend, TaskUpdate, UserConfig, WorktreeSession, PRIORITIES, STATUSES,
+    current_worktree, find_legacy_config, migrate_legacy, resolve, user_config_path, BackendError,
+    ClaimOutcome, Config, DispatchLogEntry, DispatchRequest, ListFilter, LocalStore, ProjectConfig,
+    ResolveError, Task, TaskBackend, TaskUpdate, UserConfig, WorktreeSession, PRIORITIES, STATUSES,
 };
 use serde_json::json;
 
@@ -325,6 +326,8 @@ fn cli_actor() -> String {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // The CLI serves the user's live Keitora, also when a test run built it.
+    keitora_tasks::allow_live_paths();
     if let Err(e) = run().await {
         // An empty message means the verb already printed its result on stdout.
         let msg = e.to_string();
@@ -1482,16 +1485,34 @@ fn cmd_config_init(json: bool) -> Result<(), Box<dyn Error>> {
     //      path under <name>-worktrees/shared/, not a divergent flat tasks.db).
     let pc = ProjectConfig::scaffold(&project_root);
     let name = pc.project.name.clone();
+    // 6–9. Register first (refusing a name another registered folder already has: two
+    //      projects with one name would share sessions, a task DB and a worktrees
+    //      folder), set active if none is, and only then write the file, so a refusal
+    //      leaves nothing behind. A worktree of a registered project is refused: its
+    //      project is where `config init` belongs.
+    let registry = keitora_tasks::user_config_path().map_err(|e| e.to_string())?;
+    let here = std::fs::canonicalize(&project_root).unwrap_or_else(|_| project_root.clone());
+    let (name, set_active) = keitora_tasks::register_checked(
+        &registry,
+        &name,
+        &project_root,
+        false,
+        |user_cfg, key| {
+            let root = &user_cfg.projects[key].path;
+            if std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()) != here {
+                return Err(format!(
+                    "This folder is a worktree of '{key}' ({}); run `keitora config init`                      there instead.",
+                    root.display()
+                ));
+            }
+            let set_active = user_cfg.active.is_none();
+            if set_active {
+                user_cfg.set_active(key);
+            }
+            Ok((key.to_string(), set_active))
+        },
+    )?;
     pc.write_initial().map_err(|e| e.to_string())?;
-
-    // 6–9. Register in user config; set active if not yet set.
-    let mut user_cfg = UserConfig::load().map_err(|e| e.to_string())?;
-    user_cfg.register(&name, project_root.clone());
-    let set_active = user_cfg.active.is_none();
-    if set_active {
-        user_cfg.set_active(&name);
-    }
-    user_cfg.save().map_err(|e| e.to_string())?;
 
     if json {
         println!(
@@ -1525,7 +1546,9 @@ fn cmd_config_migrate(json: bool) -> Result<(), Box<dyn Error>> {
     //    keitora.toml was written, false on the idempotent no-op — so we don't have
     //    to infer it from registry state (which misfires on name collisions or a
     //    stale registry after a manual delete).
-    let (pc, wrote) = migrate_legacy(&legacy_path).map_err(|e| format!("migration failed: {e}"))?;
+    let registry = user_config_path().map_err(|e| e.to_string())?;
+    let (pc, wrote) =
+        migrate_legacy(&registry, &legacy_path).map_err(|e| format!("migration failed: {e}"))?;
     let toml_path = pc.root.join("keitora.toml");
     let already_existed = !wrote;
 
@@ -1581,17 +1604,17 @@ fn cmd_config_projects(json: bool) -> Result<(), Box<dyn Error>> {
 }
 
 fn cmd_config_use(name: &str, json: bool) -> Result<(), Box<dyn Error>> {
-    let mut user_cfg = UserConfig::load().map_err(|e| e.to_string())?;
-
-    if !user_cfg.projects.contains_key(name) {
-        return Err(format!(
-            "unknown project \"{name}\" — run `keitora config projects` to see registered names"
-        )
-        .into());
-    }
-
-    user_cfg.set_active(name);
-    user_cfg.save().map_err(|e| e.to_string())?;
+    let registry = user_config_path().map_err(|e| e.to_string())?;
+    UserConfig::try_update_at(&registry, |user_cfg| {
+        if !user_cfg.projects.contains_key(name) {
+            return Err(format!(
+                "unknown project \"{name}\" — run `keitora config projects` to see registered names"
+            ));
+        }
+        user_cfg.set_active(name);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())??;
 
     if json {
         println!(

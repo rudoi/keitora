@@ -1,8 +1,33 @@
-# Workspace root for Keitora's Rust crates: the shared task-store library, the
-# `task` CLI, and the Tauri app. One build graph, one target/ dir.
+# Workspace root for Keitora's Rust crates: the app, its libraries, the `keitora`
+# CLI and the release and test tools. One build graph, one target/ dir.
 [workspace]
 resolver = "2"
-members = ["crates/keitora-tasks", "crates/keitora-cli", "src-tauri"]
+members = [
+    "crates/keitora-tasks",
+    "crates/keitora-cli",
+    "crates/keitora-core",
+    "crates/keitora-terminal",
+    "crates/keitora-stream",
+    "crates/keitora-surfaces",
+    "crates/keitora-demo",
+    "crates/keitora-live",
+    "crates/keitora-app",
+    "tools/keitora-perf",
+    "tools/keitora-bundle",
+    "crates/keitora-updater",
+    "tools/keitora-fake-agents",
+    "tools/keitora-test-home",
+    "tools/keitora-harness",
+    "tools/keitora-probe",
+]
+# Vendored upstream crates (built through `[patch.crates-io]`, never linted or tested here).
+exclude = [
+    "vendor/gpui-pre",
+    "vendor/gpui-pre-windows",
+    "vendor/gpui-pre-macos",
+    "vendor/gpui-base",
+    "vendor/gpui-component",
+]
 
 # Strict, zero-warning baseline for every workspace crate. Members opt in via
 # `[lints]\nworkspace = true`. Deliberately NOT enabling pedantic/nursery or any
@@ -15,3 +40,12 @@ all = { level = "deny", priority = -1 }
 # `#[async_trait]` puts a bare `#[must_use]` on every generated method, whose boxed
 # future is already must-use; newer Clippy flags that on code we don't write.
 double_must_use = "allow"
+
+# GPUI's core, its Windows and macOS platforms, gpui-base and gpui-component with Keitora's
+# patch sets applied (patches).
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
+gpui-base = { path = "vendor/gpui-base" }
+gpui-component = { path = "vendor/gpui-component" }

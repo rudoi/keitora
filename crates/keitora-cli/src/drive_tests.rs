@@ -2148,6 +2148,7 @@ fn codex_baseline(cs: Option<u64>, scs: u64, at_ms: i64) -> keitora_tasks::Basel
         completion_seq: cs,
         status: "idle".into(),
         delivered_at_ms: at_ms,
+        server: None,
     }
 }
 
@@ -2563,6 +2564,30 @@ fn herdr_unavailable_stalls_after_stall_after() {
     assert_eq!(
         stall_reason(&select_event(&[i], 120, 500)),
         "herdr unavailable for 130s (stale snapshot)"
+    );
+}
+
+/// The link is up but the lane's view is stale (a worktree with no lane, or a turn the app
+/// doesn't judge): the snapshot refreshes every pass, so the stall is the hooks' to tell.
+#[test]
+fn a_stale_view_under_an_up_link_stalls_from_the_hooks() {
+    let mut stale = view("bravo", "idle", 2, None, true, 0);
+    stale.stale = true;
+    let fresh_snapshot = keitora_tasks::WriterRow {
+        last_snapshot_at: Some(T + 200_000),
+        herdr_link_since: T,
+        ..writer_at(T + 200_000)
+    };
+    let not_ready = EngineRead::NotReady {
+        writer: fresh_snapshot,
+        view: Some(stale),
+    };
+    let i = delivered(not_ready.clone(), T + 119_000);
+    assert_eq!(kind(&select_event(&[i], 120, 119)).0, "none");
+    let i = delivered(not_ready, T + 200_000);
+    assert_eq!(
+        stall_reason(&select_event(&[i], 120, 200)),
+        "no hook activity since delivery"
     );
 }
 

@@ -23,7 +23,7 @@ if [ -f "$terms" ]; then
   fi
 fi
 
-# Format/lint only the staged files (biome on ts/tsx, rustfmt on rs).
+# Format/lint only the staged files (biome on scripts/*.ts, rustfmt on rs).
 npx lint-staged
 
 # Clippy can't run per-file; only gate commits that actually touch Rust.
@@ -31,7 +31,7 @@ if git diff --cached --name-only | grep -q '\.rs$'; then
   cargo clippy --workspace --all-targets -- -D warnings
 fi
 
-# Type-check the frontend when TS/TSX is staged (fast, ~2-5s).
-if git diff --cached --name-only | grep -qE '\.(ts|tsx)$'; then
+# Type-check the scripts when a script or the vitest config is staged (fast, ~2-5s).
+if git diff --cached --name-only | grep -qE '^(scripts/.*\.ts|vitest\.config\.ts)$'; then
   yarn tsc --noEmit
 fi

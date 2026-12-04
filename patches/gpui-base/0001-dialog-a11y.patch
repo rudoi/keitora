@@ -1,0 +1,130 @@
+diff --git a/PATCHED.md b/PATCHED.md
+new file mode 100644
+index 0000000..081389a
+--- /dev/null
++++ b/PATCHED.md
+@@ -0,0 +1,22 @@
++# Patched copy of gpui-base 0.11.0
++
++This is the published source of the crate **`gpui-base` 0.11.0** (crates.io, the version
++`gpui-kit =0.11.0` pins), licensed under the Apache License 2.0 (`LICENSE-APACHE`), with
++Keitora's patches applied. The root `Cargo.toml` points `[patch.crates-io]` here.
++
++**Notice (Apache-2.0, section 4(b)):** Keitora modified this crate. The modified files carry a
++notice at their top and mark each changed region with `Keitora patch`. The unmodified files are
++as published.
++
++| Patch | Files |
++|---|---|
++| `0001-dialog-a11y` | `src/dialog.rs`, `src/lib.rs`, this file |
++
++What it does: the base `Dialog` host is modal and takes an accessible description
++(`accessibility_description`); `src/lib.rs` adds `KEITORA_PATCHES` and the
++`keitora_a11y_patches()` switch. `KEITORA_GPUI_A11Y=stock` switches it off (and gpui-component's
++accessibility patches with it).
++
++The patches themselves, what they do and how to rebuild or check this copy are in
++`patches/` (`README.md`, `apply.ps1`). Don't edit this folder by hand without
++regenerating the patch: `pwsh -File patches/apply.ps1 -Check` must pass.
+diff --git a/src/dialog.rs b/src/dialog.rs
+index d0d246b..0211477 100644
+--- a/src/dialog.rs
++++ b/src/dialog.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (dialog accessibility): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ use crate::TestSupportExt as _;
+ use std::{
+     cell::{Cell, RefCell},
+@@ -126,6 +128,8 @@ pub struct Dialog {
+     focus: FocusHandle,
+     role: Role,
+     accessibility_label: Option<SharedString>,
++    /// Keitora patch: the dialog's accessible description (Radix's `aria-describedby`).
++    accessibility_description: Option<SharedString>,
+     layer: usize,
+     keyboard: bool,
+     overlay_closable: bool,
+@@ -428,6 +432,8 @@ impl Dialog {
+             focus: cx.focus_handle(),
+             role: Role::Dialog,
+             accessibility_label: None,
++            // Keitora patch: no description until the caller gives one.
++            accessibility_description: None,
+             layer: 0,
+             keyboard: true,
+             overlay_closable: true,
+@@ -497,6 +503,12 @@ impl Dialog {
+         self.accessibility_label = Some(label.into());
+         self
+     }
++    /// Keitora patch: describes the dialog for accessibility clients (its description
++    /// line, typically). Ignored while `KEITORA_GPUI_A11Y=stock`.
++    pub fn accessibility_description(mut self, description: impl Into<SharedString>) -> Self {
++        self.accessibility_description = Some(description.into());
++        self
++    }
+     #[doc(hidden)]
+     pub fn layer(mut self, index: usize, topmost: bool) -> Self {
+         self.layer = index;
+@@ -571,6 +583,14 @@ impl RenderOnce for Dialog {
+                     .when_some(self.accessibility_label.clone(), |this, label| {
+                         this.aria_label(label)
+                     })
++                    // Keitora patch: the description, and the host is modal (Radix's
++                    // `aria-modal`), unless the patch is switched off.
++                    .when(crate::keitora_a11y_patches(), |this| {
++                        this.when_some(self.accessibility_description.clone(), |this, d| {
++                            this.aria_description(d)
++                        })
++                        .a11y_synthetic_children(|b| b.parent_node().set_modal())
++                    })
+                     .track_focus(&self.focus)
+                     .focus_trap(format!("dialog-{}", self.layer), &self.focus)
+                     .when(self.keyboard, |this| this.key_context(CONTEXT))
+diff --git a/src/lib.rs b/src/lib.rs
+index eec27db..6b64cfc 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,5 @@
++// Modified by Keitora (dialog accessibility): see PATCHED.md and patches.
++// Changed lines are marked "Keitora patch".
+ //! Behavior and infrastructure foundations for GPUI applications.
+ //!
+ //! Primitives deliberately avoid presentation styles. Layout, positioning,
+@@ -267,3 +269,35 @@ pub fn init(cx: &mut App) {
+ 
+ #[cfg(feature = "test-support")]
+ pub mod test_support;
++
++// Keitora patch: the patches this copy carries, for perf reports and `debug_state`.
++/// Keitora's patches applied to this copy of gpui-base.
++pub const KEITORA_PATCHES: &[&str] = &["gpui-base/0001-dialog-a11y"];
++
++// Keitora patch: the switch for the accessibility patches.
++/// Whether Keitora's accessibility patches (here and in gpui-component) are on: everything
++/// except `KEITORA_GPUI_A11Y=stock` (upstream's trees: no modal flag, no descriptions, no
++/// names passed through).
++pub fn keitora_a11y_patches() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        keitora_a11y_patches_from(std::env::var("KEITORA_GPUI_A11Y").ok().as_deref())
++    })
++}
++
++// Keitora patch: the switch's parse, apart from the environment so it can be tested.
++fn keitora_a11y_patches_from(value: Option<&str>) -> bool {
++    !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("stock"))
++}
++
++// Keitora patch: the switch's tests.
++#[cfg(test)]
++mod keitora_patch_tests {
++    #[test]
++    fn a11y_patches_are_on_unless_stock() {
++        assert!(super::keitora_a11y_patches_from(None));
++        assert!(super::keitora_a11y_patches_from(Some("")));
++        assert!(!super::keitora_a11y_patches_from(Some("stock")));
++        assert!(!super::keitora_a11y_patches_from(Some(" Stock ")));
++    }
++}

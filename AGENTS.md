@@ -80,4 +80,8 @@ Plan → Refine → … → Finalization with human gates. Follow it when drivin
 ## Tests
 
 New logic in the Rust crates ships with `#[cfg(test)]` coverage in the same change —
-untested new logic is not "done". `cargo test --workspace` and `yarn test` must stay green.
+untested new logic is not "done". `cargo test --workspace` must stay green, and so must
+`yarn test` (the release scripts' Vitest suite).
+
+Run and smoke the app on a Test home (`pwsh scripts/test-home.ps1`), never on your real home:
+an uninstalled build refuses to start until it is given a home.

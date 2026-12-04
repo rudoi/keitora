@@ -1,43 +1,30 @@
 ---
 disable-model-invocation: true
 ---
-Cut or fill a GitHub release for the current platform using `yarn release` (`scripts/release.ts`).
-
-Keitora releases are **local and per-platform**: each machine builds and uploads *its own* artifact
-(Windows → NSIS `.exe`, macOS → signed/notarized `.dmg`) into a single release keyed by `v{version}`.
-The typical flow is: rev the version on one machine (which creates the release), then run again on the
-other OS with no bump to add that platform's artifact to the same release.
+Cut a release with `yarn release` (`scripts/release.ts`). It bumps the version, commits, tags
+`v{version}` and pushes; the tag runs `.github/workflows/release.yml`, which builds, signs and
+publishes the Windows installer. The script itself never builds or uploads anything.
 
 ## Steps
 
 1. **Preflight** — verify the environment:
    - `gh auth status` — must be authenticated (repo is `rudoi/keitora`, ambient via `origin`).
-   - Platform: `node -e "console.log(process.platform, process.arch)"`. On **macOS**, a real (non-dry) run
-     requires Apple signing env vars (`APPLE_SIGNING_IDENTITY` + a notarization flow — see
-     `scripts/build-dmg.sh`); confirm they're set or the signed build will fail fast.
-   - `git status --porcelain` — a version rev commits the three version files; make sure the working tree
-     is clean enough that the release commit won't sweep up unrelated changes.
+   - `git status --porcelain` — the release commit touches `crates/keitora-app/Cargo.toml` and
+     `Cargo.lock`; the tree must be clean, on `main`, and not behind `origin/main`.
 
-2. **Decide the flags with the user:**
-   - **Revving the version?** Pick exactly one: `--major` / `--minor` / `--patch` / `--set X.Y.Z`.
-     A rev bumps `package.json` + `src-tauri/tauri.conf.json` + `src-tauri/Cargo.toml`, commits, tags
-     `v{version}`, and pushes — then creates the release.
-   - **Filling an existing release?** No bump flag. The tool targets `v{current}` (creating it at the
-     current version from HEAD if it doesn't exist) and uploads this platform's artifact only if the
-     release doesn't already have one.
-   - **Replacing an artifact?** Add `--overwrite` (no-bump mode) to clobber an existing same-platform asset.
+2. **Decide the flags with the user:** exactly one of `--major` / `--minor` / `--patch` /
+   `--set X.Y.Z`, plus `--skip-ci-check` only if the user wants to release without a passing
+   `ci.yml` run for `HEAD` (for example while Actions is down).
 
-3. **Always dry-run first:** run `yarn release {flags} --dry-run` and show the user the planned actions
-   (version writes, git commit/tag/push, release create, upload decision). **Wait for confirmation.**
+3. **Always dry-run first:** run `yarn release {flags} --dry-run` and show the user the planned
+   actions (version writes, the commit, the tag, the push, and anything it would refuse).
+   **Wait for confirmation.**
 
-4. **Execute:** run `yarn release {flags}` for real. Surface the build/sign output; a macOS build can take
-   a while.
+4. **Execute:** run `yarn release {flags}` for real.
 
-5. **Report** the release URL printed at the end, and state which artifact was uploaded / replaced /
-   skipped. If skipped ("already has …"), remind the user that `--overwrite` replaces it.
+5. **Report** the tag and the Actions run (`gh run list --workflow release.yml --limit 1`). The
+   release appears on the Releases page when the run's `publish` job finishes.
 
 ## Notes
-- Never pass a bump flag together with `--overwrite` expecting a clobber — a fresh rev creates an empty
-  release, so there's nothing to overwrite.
-- A `--set` to a version not greater than the current one requires interactive confirmation; it will
-  refuse in a non-interactive context.
+- `--set` to a version not greater than the current one is refused.
+- macOS releases are paused: a release ships the Windows installer only.

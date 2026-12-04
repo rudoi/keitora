@@ -1,0 +1,52 @@
+[package]
+name = "keitora-fake-agents"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "A dev tool, never bundled: the fake agent CLIs (codex, claude, agy, npm) a run on a Test home launches instead of real ones. Its role is the file name it was started as."
+
+[[bin]]
+name = "keitora-fake-agents"
+path = "src/main.rs"
+
+# Never keitora-core, so its test doubles never unify into an app build. keitora-tasks (it
+# brings rusqlite) writes a pane launch's hook rows; never with `live-path-guard`, which the
+# fake disarms only after checking its env is its own Test home's.
+[dependencies]
+serde_json = "1"
+keitora-tasks = { path = "../../crates/keitora-tasks" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[dev-dependencies]
+tempfile = "3"
+# The tests run the fake on a Test home (never a dependency the other way: test-home finds
+# the built fake by path).
+keitora-test-home = { path = "../keitora-test-home" }
+keitora-surfaces = { path = "../../crates/keitora-surfaces" }
+# The terminal model the real server test reads the screen through.
+keitora-terminal = { path = "../../crates/keitora-terminal" }
+# The server env and real server tests build the home's server (a test-only dependency).
+keitora-live = { path = "../../crates/keitora-live", features = ["test-support"] }
+# The real server test types through the app's own byte stream.
+keitora-stream = { path = "../../crates/keitora-stream" }
+# The system variables a bare pane keeps, the update model and the data layout the tests read,
+# and a pane source's open the reconnect test waits on.
+keitora-core = { path = "../../crates/keitora-core" }
+futures = "0.3"
+
+# The pseudo console test runs the fake the way a terminal pane does.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

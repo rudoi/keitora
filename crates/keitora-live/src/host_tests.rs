@@ -1,0 +1,378 @@
+use super::*;
+use crate::sessions::fake::FakeHost;
+
+/// What every session host does, whichever server is behind it: down until it starts, its
+/// own panes created, listed, typed into, read and closed, any other pane refused, and a
+/// stop that is never told as an exit. `lane` is a folder the host may open a pane in, and
+/// `env` the variables every pane carries.
+fn keep_the_host_contract<H: SessionHost + PaneIo>(
+    name: &str,
+    host: &H,
+    lane: &Path,
+    env: &[(String, OsString)],
+) {
+    assert!(
+        matches!(host.status(), Err(HostError::Down(_))),
+        "{name}: down before its start"
+    );
+    let up = host
+        .start()
+        .unwrap_or_else(|e| panic!("{name}: start: {e}"));
+    assert!(up.running && up.pid.is_some(), "{name}: {up:?}");
+    assert!(host.status().unwrap().running, "{name}: up after its start");
+    let exits = host.exited().expect("a host tells its server's exit");
+
+    let pane = host
+        .create(lane, env, None)
+        .unwrap_or_else(|e| panic!("{name}: create: {e}"));
+    assert!(
+        host.list().unwrap().contains(&pane),
+        "{name}: lists its pane"
+    );
+    host.send_text(&pane, "echo hi")
+        .unwrap_or_else(|e| panic!("{name}: send-text: {e}"));
+    host.send_keys(&pane, PaneKey::Enter)
+        .unwrap_or_else(|e| panic!("{name}: send-keys: {e}"));
+    host.read(&pane, 5)
+        .unwrap_or_else(|e| panic!("{name}: read: {e}"));
+
+    let other = HostPane {
+        pane_id: "p999".into(),
+        terminal_id: "t999".into(),
+    };
+    assert!(
+        matches!(host.send_text(&other, "x"), Err(HostError::Refused(_))),
+        "{name}: types only into its own panes"
+    );
+    assert!(
+        matches!(host.read(&other, 5), Err(HostError::Refused(_))),
+        "{name}: reads only its own panes"
+    );
+
+    host.close(&pane)
+        .unwrap_or_else(|e| panic!("{name}: close: {e}"));
+    assert!(
+        !host.list().unwrap().contains(&pane),
+        "{name}: a closed pane is gone"
+    );
+
+    host.stop().unwrap_or_else(|e| panic!("{name}: stop: {e}"));
+    assert!(
+        !matches!(host.status(), Ok(HostStatus { running: true, .. })),
+        "{name}: not running after its stop"
+    );
+    assert!(exits.try_recv().is_err(), "{name}: a stop is not an exit");
+}
+
+/// The test host keeps the contract.
+fn the_fake_host_keeps_the_contract() {
+    keep_the_host_contract(
+        "fake",
+        &FakeHost::default(),
+        Path::new(r"D:\scratch\proj"),
+        &[("KEITORA_PANE".into(), "1".into())],
+    );
+}
+
+/// The home's own host (over the server on a fake OS) and the test host keep the same
+/// contract.
+#[cfg(windows)]
+#[test]
+fn sessions_host_contract() {
+    let fake = crate::server::lifecycle::tests::fake_server();
+    let host = LiveHost::new(fake.server);
+    keep_the_host_contract("live", &host, &fake.lane, &fake.pane_env);
+    the_fake_host_keeps_the_contract();
+}
+
+/// The server's fakes are Windows paths: elsewhere only the test host runs it.
+#[cfg(not(windows))]
+#[test]
+fn sessions_host_contract() {
+    the_fake_host_keeps_the_contract();
+}
+
+#[test]
+fn server_errors_map_to_refusals_down_and_failures() {
+    use crate::server::herdr::HerdrError;
+    let refused = [
+        ServerError::NotOurs("the pipe is served by 9".into()),
+        ServerError::Refused("outside the lanes".into()),
+        ServerError::AlreadyRunning,
+    ];
+    for e in refused {
+        assert!(matches!(host_error(e), HostError::Refused(_)));
+    }
+    match host_error(ServerError::NotOurs("served by 9".into())) {
+        HostError::Refused(m) => assert!(m.contains("not this home's server"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        host_error(ServerError::Down("gone".into())),
+        HostError::Down(_)
+    ));
+    assert!(matches!(
+        host_error(ServerError::Herdr(HerdrError::Refused("x".into()))),
+        HostError::Failed(_)
+    ));
+    // As the backend reads them: a refusal and a down server are unavailable.
+    let e: keitora_surfaces::BackendError = host_error(ServerError::NotOurs("x".into())).into();
+    assert!(matches!(e, keitora_surfaces::BackendError::Unavailable(_)));
+}
+
+/// A home's server stays clear of every real home but the run's own data folder, which
+/// holds it.
+#[test]
+fn the_server_is_kept_clear_of_every_real_home_but_its_own_data_folder() {
+    let data = PathBuf::from(r"C:\Users\x\AppData\Local\com.keitora.dispatch");
+    let other = PathBuf::from(r"C:\Users\x\.keitora");
+    assert_eq!(
+        clear_of(vec![other.clone(), data.clone()], &data),
+        vec![other.clone()]
+    );
+    let given = PathBuf::from(r"D:\scratch\th\data");
+    assert_eq!(
+        clear_of(vec![other.clone(), data.clone()], &given),
+        vec![other, data]
+    );
+}
+
+#[test]
+fn a_slow_stop_is_left_to_finish_on_its_own_thread() {
+    // A stop that is quick reports at once.
+    assert_eq!(
+        wait_for_stop(|| Ok(()), Duration::from_secs(5)),
+        StopOutcome::Stopped
+    );
+    assert_eq!(
+        wait_for_stop(
+            || Err(ServerError::Down("x".into())),
+            Duration::from_secs(5)
+        ),
+        StopOutcome::Failed(ServerError::Down("x".into()).to_string())
+    );
+    // A stop slower than the wait is left to finish on its own thread.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let at = std::time::Instant::now();
+    let outcome = wait_for_stop(
+        move || {
+            let _ = rx.recv();
+            Ok(())
+        },
+        Duration::from_millis(20),
+    );
+    assert!(at.elapsed() < Duration::from_secs(2));
+    assert_eq!(outcome, StopOutcome::Stopping);
+    let _ = tx.send(());
+}
+
+// The fixtures are Windows paths.
+#[cfg(windows)]
+mod on_a_fake_os {
+    use super::*;
+    use crate::server::herdr::{HerdrError, RawOutput};
+    use crate::server::isolation::{IsolationError, PipeProbe, ProcessFacts, ServerProcess};
+    use crate::server::lifecycle::{LiveGate, LiveShellSpec, ServerHome};
+    use crate::server::{live_fakes, ServerOps};
+    use std::io;
+    use std::process::Command;
+    use std::sync::atomic::AtomicUsize;
+
+    const BIN: &str = r"C:\Program Files\Keitora\herdr\keitora-herdr.exe";
+
+    /// Ops that count every OS call; the server is never started through them.
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+
+    impl Counting {
+        fn hit(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl ServerOps for Counting {
+        fn pipe_probe(&self, _: &str) -> PipeProbe {
+            self.hit();
+            PipeProbe::Present
+        }
+        fn pipe_server_pid(&self, _: &str) -> Option<u32> {
+            self.hit();
+            None
+        }
+        fn process(&self, _: u32) -> Option<ProcessFacts> {
+            self.hit();
+            None
+        }
+        fn read_file(&self, _: &Path) -> io::Result<String> {
+            self.hit();
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn write_file(&self, _: &Path, _: &str) -> io::Result<()> {
+            self.hit();
+            Ok(())
+        }
+        fn create_dir_all(&self, _: &Path) -> io::Result<()> {
+            self.hit();
+            Ok(())
+        }
+        fn remove(&self, _: &Path) -> io::Result<()> {
+            self.hit();
+            Ok(())
+        }
+        fn spawn_in_job(
+            &self,
+            _: Command,
+            _: &Path,
+        ) -> Result<Box<dyn ServerProcess>, IsolationError> {
+            self.hit();
+            Err(IsolationError::Refused("never in a test".into()))
+        }
+        fn run(&self, _: Command, _: &str, _: Duration) -> Result<RawOutput, HerdrError> {
+            self.hit();
+            Err(HerdrError::Refused("never in a test".into()))
+        }
+        fn sleep(&self, _: Duration) {}
+    }
+
+    fn vars() -> Vec<(OsString, OsString)> {
+        [
+            ("USERPROFILE", r"C:\Users\x"),
+            ("SystemRoot", r"C:\Windows"),
+        ]
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect()
+    }
+
+    /// A server home under `tmp` for the host tests, its lane `<root>\repos`, and its root.
+    fn server_home(tmp: &Path) -> (PathBuf, ServerHome) {
+        let root = tmp.join("home");
+        std::fs::create_dir_all(root.join("repos")).unwrap();
+        let vars = vars();
+        let data = root.join("data");
+        let spec = LiveShellSpec {
+            server: crate::server::ServerSettings::for_tests(
+                BIN.into(),
+                keitora_core::run::DataLayout::new(&data).herdr_home,
+            ),
+            data_dir: &data,
+            allowed: vec![root.join("repos")],
+            live: &[],
+            vars: &vars,
+            pane_vars: vec![("KEITORA_PANE".into(), "1".into())],
+            app_dir: None,
+            update_home: None,
+            cli_dir: None,
+        };
+        let home = ServerHome::live_shell(|| Ok(LiveGate::new(Arc::new(live_fakes::Unread))), spec)
+            .unwrap();
+        (root, home)
+    }
+
+    fn host_on(tmp: &Path) -> (PathBuf, LiveHost, Arc<Counting>) {
+        let (root, home) = server_home(tmp);
+        let ops = Arc::new(Counting::default());
+        let host = LiveHost::new(Server::new(home, ops.clone()));
+        (root, host, ops)
+    }
+
+    #[test]
+    fn a_host_whose_server_never_started_refuses_every_call_with_no_os_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, host, ops) = host_on(tmp.path());
+        let pane = HostPane {
+            pane_id: "p1".into(),
+            terminal_id: "t1".into(),
+        };
+        let cwd = root.join("repos");
+        assert!(matches!(host.status(), Err(HostError::Down(_))));
+        assert!(matches!(host.list(), Err(HostError::Down(_))));
+        // Not this server's pane, so no agent typed into it.
+        assert!(matches!(host.close(&pane), Err(HostError::Refused(_))));
+        assert!(matches!(
+            host.run_agent(
+                &pane,
+                Path::new(r"C:\Windows\System32\cmd.exe"),
+                AgentArgs::none()
+            ),
+            Err(HostError::Refused(_))
+        ));
+        // Nor any pane verb on a pane it didn't make.
+        assert!(matches!(
+            host.send_text(&pane, "x"),
+            Err(HostError::Refused(_))
+        ));
+        assert!(matches!(
+            host.send_keys(&pane, PaneKey::Enter),
+            Err(HostError::Refused(_))
+        ));
+        assert!(matches!(host.read(&pane, 5), Err(HostError::Refused(_))));
+        assert!(matches!(host.processes(&pane), Err(HostError::Refused(_))));
+        assert!(matches!(
+            host.create(Path::new(r"C:\Users\x\.keitora"), &[], None),
+            Err(HostError::Refused(_))
+        ));
+        assert!(host.create(&cwd, &[], None).is_err());
+        assert_eq!(ops.0.load(Ordering::SeqCst), 0, "nothing reached the OS");
+        // A stop of a server that never started is a no-op.
+        assert_eq!(host.stop(), Ok(()));
+        // Something already answers the server's pipes: the start is refused, nothing
+        // spawned.
+        assert!(matches!(host.start(), Err(HostError::Refused(_))));
+        assert!(ops.0.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn a_host_that_adopted_nothing_takes_no_pane_back_and_an_update_stops_only_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_root, host, ops) = host_on(tmp.path());
+        let pane = HostPane {
+            pane_id: "p1".into(),
+            terminal_id: "t1".into(),
+        };
+        assert!(matches!(
+            host.adopt(std::slice::from_ref(&pane)),
+            Err(HostError::Refused(_))
+        ));
+        assert_eq!(ops.0.load(Ordering::SeqCst), 0, "nothing reached the OS");
+        // Something answers the home's pipes, but no process of the home's build serves
+        // them: the update's stop fails rather than end what it can't name.
+        assert!(host.stop_for_update().is_err());
+        assert!(host.started().is_none());
+    }
+
+    #[test]
+    fn a_bounded_stop_of_a_server_that_never_started_reports_it_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, host, _) = host_on(tmp.path());
+        assert_eq!(
+            host.stop_within(Duration::from_secs(5)),
+            StopOutcome::Stopped
+        );
+        assert!(host.started().is_none());
+    }
+
+    #[test]
+    fn an_exit_of_its_own_reaches_the_backend_and_a_stop_never_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, host, _) = host_on(tmp.path());
+        let shell = host.exits();
+        let backend = host.exited().unwrap();
+        let epoch = host.watch.epoch.load(Ordering::SeqCst);
+        host.watch.heard_exit(epoch, Some(3));
+        let why = backend.try_recv().unwrap();
+        assert!(why.contains("exited"), "{why}");
+        assert_eq!(shell.try_recv(), Ok(Some(3)));
+        assert_eq!(host.gone().as_deref(), Some(why.as_str()));
+        // A listener that comes after the exit hears it at once.
+        assert!(host.exited().unwrap().try_recv().is_ok());
+        // After a stop, a late exit of the old server reaches nobody.
+        *lock(&host.watch.gone) = None;
+        let after = host.exited().unwrap();
+        host.stop().unwrap();
+        host.watch.heard_exit(epoch, Some(1));
+        assert!(after.try_recv().is_err());
+        assert!(shell.try_recv().is_err());
+        assert_eq!(host.gone(), None);
+    }
+}

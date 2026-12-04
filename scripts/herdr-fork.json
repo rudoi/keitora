@@ -1,0 +1,47 @@
+{
+  "repo": "https://github.com/rudoi/keitora-herdr.git",
+  "repo_note": "The fork's clone URL (a public repository): the one place the release reads it from.",
+  "commit": "ff4c4253553387dfc868b829ef1460024b4b1742",
+  "base_version": "0.9.5",
+  "build_channel": "keitora",
+  "build_id": "ff4c42535533",
+  "version": "0.9.5-keitora.ff4c42535533",
+  "protocol": 22,
+  "zig": {
+    "version": "0.16.0",
+    "hosts": {
+      "windows-x86_64": {
+        "url": "https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip",
+        "dir": "zig-x86_64-windows-0.16.0",
+        "sha256": "68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e"
+      },
+      "macos-aarch64": {
+        "url": "https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz",
+        "dir": "zig-aarch64-macos-0.16.0",
+        "sha256": "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+      }
+    }
+  },
+  "conpty": {
+    "metadata": "packaging/windows/conpty.json",
+    "package_sha256": "9382ad7becb7e4d84e300578d8e4f4df28f43d979d9055d978c42913c47e0e9d"
+  },
+  "extra_notices": [
+    {
+      "name": "libghostty-vt",
+      "license": "MIT (vendored, statically linked)",
+      "files": ["vendor/libghostty-vt/LICENSE"]
+    },
+    {
+      "name": "Microsoft.Windows.Console.ConPTY",
+      "license": "MIT (conpty.dll and OpenConsole.exe, shipped beside keitora-herdr)",
+      "files": [
+        "packaging/windows/licenses/Microsoft.Windows.Console.ConPTY-LICENSE.txt",
+        "packaging/windows/licenses/Microsoft.Windows.Console.ConPTY-NOTICE.md"
+      ],
+      "hosts": [
+        "windows-x86_64"
+      ]
+    }
+  ]
+}
