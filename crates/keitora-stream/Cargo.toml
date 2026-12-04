@@ -5,7 +5,13 @@ edition = "2021"
 license = "MIT"
 description = "The byte stream client for keitora-herdr's terminal stream mode: one pane's raw VT bytes, a replayable Snapshot and ordered events, with recovery hidden behind a single reset. OS threads for the stream; the Windows pipe transport drives an overlapped handle from one small runtime thread."
 
+[features]
+# Zones on the writer and the pump; live only when built with ZTRACING=1.
+tracy = ["keitora-probe-counters/tracy"]
+
 [dependencies]
+# Tracy zone macros (no features of its own).
+keitora-probe-counters = { path = "../keitora-probe-counters" }
 # The wire mirror of keitora-herdr's client protocol: same major version and
 # `config::standard()` as the server. The derive feature is not needed.
 bincode = { version = "2", default-features = false, features = ["std", "serde"] }

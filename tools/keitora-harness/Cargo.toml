@@ -17,6 +17,8 @@ path = "src/main.rs"
 default = []
 perf = ["keitora-app/perf", "dep:keitora-test-home"]
 screenshot = ["keitora-app/screenshot", "dep:image"]
+# The opt-in Tracy build (see tools/keitora-perf/README.md, Profiling companions).
+tracy = ["keitora-app/tracy"]
 
 [dependencies]
 keitora-terminal = { path = "../../crates/keitora-terminal" }
@@ -35,6 +37,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 async-channel = "2"
 # The app the runs drive (the library, its boot and its harness facade).
 keitora-app = { path = "../../crates/keitora-app" }
+# `init_tracing` at the entry point.
+keitora-probe-counters = { path = "../../crates/keitora-probe-counters" }
 keitora-demo = { path = "../../crates/keitora-demo" }
 keitora-surfaces = { path = "../../crates/keitora-surfaces" }
 clap = { version = "4", features = ["derive"] }

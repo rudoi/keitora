@@ -31,6 +31,11 @@
 //! - `npm`: records its arguments in `npm.record` beside itself and exits with the code in
 //!   `KEITORA_FAKE_NPM_EXIT` (default 0), or 3 when an argument is `--exit-3`.
 //!
+//! - `KEITORA_FAKE_AGENT_MODE` picks how a pane launch draws (other roles ignore it):
+//!   unset or empty is the line mode above; `redraw` redraws a four-row frame in place on
+//!   every key, as a full-screen agent UI does ([`frame`]); any other value exits
+//!   [`EXIT_USAGE`].
+//!
 //! It only runs inside a Test home (a folder above it holds the marker), never reads a
 //! home folder but the Test home's own Claude home, and writes only beside itself, in that
 //! Claude home, or where a flow inside the Test home asks.
@@ -360,7 +365,13 @@ fn main() -> ExitCode {
                 _ => unreachable!("matched above"),
             }
         }
-        Role::Agent { name } => agent(&name, &args, &dir, &root),
+        Role::Agent { name } => {
+            let mode = std::env::var(MODE_ENV).ok();
+            match agent_mode(mode.as_deref()) {
+                Ok(mode) => agent(&name, &args, &dir, &root, mode),
+                Err(why) => fail(EXIT_USAGE, &why),
+            }
+        }
         Role::Npm => npm(&args, &dir),
         Role::Unknown { .. } => unreachable!("returned above"),
     }
@@ -412,7 +423,7 @@ fn exec_resume(out: Option<&str>, root: &Path) -> ExitCode {
 /// A pane launch: record, announce, then echo typed lines until `exit`. A prompt
 /// (`<name>>`, the cursor right after it) follows the banner and each echo, the way the
 /// app's pane smoke tells a session is ready for typing.
-fn agent(name: &str, args: &[String], dir: &Path, root: &Path) -> ExitCode {
+fn agent(name: &str, args: &[String], dir: &Path, root: &Path, mode: AgentMode) -> ExitCode {
     let vars = own_vars();
     let values: Vec<&str> = RECORDED_VALUES
         .iter()
@@ -447,15 +458,29 @@ fn agent(name: &str, args: &[String], dir: &Path, root: &Path) -> ExitCode {
     let raw = RawConsole::enter();
     let echo = raw.is_some();
     let mut stdout = std::io::stdout().lock();
-    let _ = write!(
-        stdout,
-        "keitora fake agent: {name} ready\r\n{BRACKETED_PASTE_ON}{name}>"
-    );
-    let _ = stdout.flush();
     // Inside a Test home (the run found its root already) and in a worktree.
     let cwd = std::env::current_dir().unwrap_or_default();
+    // The banner, then the prompt (line mode) or the first frame (redraw mode), whose last
+    // row is the same prompt.
+    if mode == AgentMode::Line {
+        let _ = write!(
+            stdout,
+            "keitora fake agent: {name} ready\r\n{BRACKETED_PASTE_ON}{name}>"
+        );
+    } else {
+        let _ = write!(
+            stdout,
+            "keitora fake agent: {name} ready\r\n{BRACKETED_PASTE_ON}{}",
+            frame(name, "")
+        );
+    }
+    let _ = stdout.flush();
     let mut hooks = hooks::Hooks::open(root, &cwd, name, hooks::HookLog::new(dir, name));
     hooks.start();
+    if mode == AgentMode::Redraw {
+        agent_redraw(name, input, &mut stdout, &mut hooks);
+        return ExitCode::SUCCESS;
+    }
     for Prompt { text, pasted } in Prompts::new(std::io::BufReader::new(input)) {
         // Only a typed `exit` exits: pasted, it is text like any other.
         if !pasted && text.trim() == "exit" {
@@ -480,6 +505,217 @@ fn agent(name: &str, args: &[String], dir: &Path, root: &Path) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// The variable that picks how a pane launch draws.
+const MODE_ENV: &str = "KEITORA_FAKE_AGENT_MODE";
+
+/// How a pane launch draws what is typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentMode {
+    /// Whole lines, answered on their own rows (the default).
+    Line,
+    /// A four-row frame redrawn in place on every key.
+    Redraw,
+}
+
+/// The mode `value` (the variable's value, `None` when unset) names: unset or empty is
+/// line mode, `redraw` the redraw mode, anything else a usage error naming both.
+fn agent_mode(value: Option<&str>) -> Result<AgentMode, String> {
+    match value {
+        None | Some("") => Ok(AgentMode::Line),
+        Some("redraw") => Ok(AgentMode::Redraw),
+        Some(other) => Err(format!(
+            "{MODE_ENV}={other:?} is not a mode; accepted values: redraw, or unset/empty for line mode"
+        )),
+    }
+}
+
+/// The frame's inner width: the typed text's last this many characters show in its box.
+const FRAME_TEXT: usize = 36;
+
+/// The redraw mode's frame for `typed`: four rows joined by `\r\n`, no trailing newline
+/// (the cursor ends after the last row). A box of 40 columns around the typed text's last
+/// 36 characters, then the prompt row `<name>>` with the whole typed text, which keeps a
+/// line-mode prompt's shape so a typing probe reads its echo the same way.
+fn frame(name: &str, typed: &str) -> String {
+    let edge = format!("+{}+", "-".repeat(FRAME_TEXT + 2));
+    let count = typed.chars().count();
+    let tail: String = typed
+        .chars()
+        .skip(count.saturating_sub(FRAME_TEXT))
+        .collect();
+    let boxed = format!("| {tail:<FRAME_TEXT$} |");
+    format!("{edge}\r\n{boxed}\r\n{edge}\r\n{name}>{typed}")
+}
+
+/// One key's redraw: back up to the frame's first row and rewrite each of its rows over
+/// an erased line, so the frame changes in place. Written as one buffer.
+fn redraw(name: &str, typed: &str) -> String {
+    let rows: Vec<String> = frame(name, typed)
+        .split("\r\n")
+        .map(|row| format!("\u{1b}[2K{row}"))
+        .collect();
+    format!("\u{1b}[3A\r{}", rows.join("\r\n"))
+}
+
+/// What one input byte (or a completed UTF-8 character) does to the redraw mode's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Key {
+    Char(char),
+    Backspace,
+    /// Enter, and whether anything of the line it ends was pasted.
+    Enter {
+        pasted: bool,
+    },
+}
+
+/// The redraw mode's keys, read one byte at a time: printable characters (UTF-8 decoded),
+/// backspace (`0x7f`, `0x08`) and Enter (`\r`, or `\n` not right after a `\r`). Bracketed
+/// paste markers are consumed and their contents typed, with line endings inside a paste
+/// dropped; every other control byte is ignored.
+struct Keys<R> {
+    /// Read unbuffered, one byte per call, so each keystroke is handled as it arrives.
+    input: R,
+    after_cr: bool,
+    pasting: bool,
+    /// Whether anything of the line being typed was pasted.
+    pasted: bool,
+    /// Bytes read past an escape that was not a paste marker, still to handle, in order.
+    back: std::collections::VecDeque<u8>,
+}
+
+impl<R: std::io::Read> Keys<R> {
+    fn new(input: R) -> Self {
+        Self {
+            input,
+            after_cr: false,
+            pasting: false,
+            pasted: false,
+            back: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        match self.back.pop_front() {
+            Some(b) => Some(b),
+            None => {
+                let mut one = [0u8; 1];
+                loop {
+                    match self.input.read(&mut one) {
+                        Ok(0) => return None,
+                        Ok(_) => return Some(one[0]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => return None,
+                    }
+                }
+            }
+        }
+    }
+
+    /// After an ESC: `Some(opens)` for a paste marker, else `None` with every byte read
+    /// after the ESC read again, in order, as usual.
+    fn marker(&mut self) -> Option<bool> {
+        let mut seen = Vec::new();
+        while seen.len() < PASTE_START.len() {
+            let b = self.byte()?;
+            seen.push(b);
+            if !PASTE_START.starts_with(&seen) && !PASTE_END.starts_with(&seen) {
+                self.back.extend(seen);
+                return None;
+            }
+        }
+        Some(seen == PASTE_START)
+    }
+
+    /// The character whose first UTF-8 byte is `first`, reading the rest of it.
+    fn char_from(&mut self, first: u8) -> Option<char> {
+        let len = match first {
+            0x00..=0x7f => 1,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => return None,
+        };
+        let mut buf = vec![first];
+        for _ in 1..len {
+            buf.push(self.byte()?);
+        }
+        std::str::from_utf8(&buf).ok()?.chars().next()
+    }
+}
+
+impl<R: std::io::Read> Iterator for Keys<R> {
+    type Item = Key;
+
+    fn next(&mut self) -> Option<Key> {
+        loop {
+            let b = self.byte()?;
+            let after_cr = std::mem::take(&mut self.after_cr);
+            match b {
+                0x1b => {
+                    if let Some(opens) = self.marker() {
+                        self.pasting = opens;
+                        self.pasted |= opens;
+                    }
+                }
+                b'\r' | b'\n' if self.pasting => {}
+                b'\n' if after_cr => {}
+                b'\r' | b'\n' => {
+                    self.after_cr = b == b'\r';
+                    let pasted = std::mem::take(&mut self.pasted);
+                    return Some(Key::Enter { pasted });
+                }
+                0x7f | 0x08 => return Some(Key::Backspace),
+                b if b < 0x20 => {}
+                b => {
+                    if let Some(c) = self.char_from(b).filter(|c| !c.is_control()) {
+                        return Some(Key::Char(c));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The redraw mode's loop, after the banner and the first frame: every key redraws the
+/// frame with one write; Enter answers as line mode does (hooks included) and draws a
+/// fresh frame below; a typed `exit` ends it, as does the end of input.
+fn agent_redraw(
+    name: &str,
+    input: impl std::io::Read,
+    out: &mut impl Write,
+    hooks: &mut hooks::Hooks,
+) {
+    let mut typed = String::new();
+    for key in Keys::new(input) {
+        match key {
+            Key::Char(c) => typed.push(c),
+            Key::Backspace => {
+                typed.pop();
+            }
+            Key::Enter { pasted } => {
+                if !pasted && typed.trim() == "exit" {
+                    hooks.end();
+                    return;
+                }
+                let reply = answer(&typed).to_string();
+                let turn = !typed.trim().is_empty();
+                if turn {
+                    hooks.prompt();
+                }
+                let _ = write!(out, "\r\n{reply}\r\n{}", frame(name, ""));
+                let _ = out.flush();
+                if turn {
+                    hooks.stop(&reply);
+                }
+                typed.clear();
+                continue;
+            }
+        }
+        let _ = out.write_all(redraw(name, &typed).as_bytes());
+        let _ = out.flush();
+    }
 }
 
 /// How a `claude` pane launch starts, from its arguments.
@@ -1249,6 +1485,71 @@ mod tests {
     #[test]
     fn control_bytes_are_shown_as_nothing() {
         assert_eq!(shown("ab\x1b[Dc\x7f\nd"), "ab[Dc\nd");
+    }
+
+    #[test]
+    fn the_agent_mode_is_line_unless_redraw_and_anything_else_is_refused() {
+        assert_eq!(agent_mode(None), Ok(AgentMode::Line));
+        assert_eq!(agent_mode(Some("")), Ok(AgentMode::Line));
+        assert_eq!(agent_mode(Some("redraw")), Ok(AgentMode::Redraw));
+        let e = agent_mode(Some("Redraw")).unwrap_err();
+        assert!(e.contains("redraw") && e.contains("unset"), "{e}");
+    }
+
+    #[test]
+    fn a_frame_is_four_forty_column_rows_with_the_prompt_last() {
+        let f = frame("claude", "ab");
+        let rows: Vec<&str> = f.split("\r\n").collect();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], format!("+{}+", "-".repeat(38)));
+        assert_eq!(rows[1], format!("| ab{} |", " ".repeat(34)));
+        assert_eq!(rows[2], rows[0]);
+        assert_eq!(rows[3], "claude>ab");
+        assert!(rows[..3].iter().all(|r| r.chars().count() == 40));
+        // A long line shows its last 36 characters in the box, all of it on the prompt row.
+        let long: String = ('a'..='z').chain('A'..='Z').collect();
+        let f = frame("x", &long);
+        let rows: Vec<&str> = f.split("\r\n").collect();
+        assert_eq!(rows[1], format!("| {} |", &long[long.len() - 36..]));
+        assert_eq!(rows[3], format!("x>{long}"));
+    }
+
+    #[test]
+    fn a_redraw_backs_up_three_rows_and_erases_each_row() {
+        let r = redraw("claude", "a");
+        assert!(r.starts_with("\u{1b}[3A\r\u{1b}[2K+"), "{r:?}");
+        assert_eq!(r.matches("\u{1b}[2K").count(), 4);
+        assert!(r.ends_with("\u{1b}[2Kclaude>a"), "{r:?}");
+        assert!(!r.ends_with('\n'));
+    }
+
+    #[test]
+    fn redraw_keys_decode_paste_backspace_and_enter() {
+        let keys: Vec<Key> =
+            Keys::new("a\x7f\x1b[200~b\nc\x1b[201~\r\nd\u{e9}\x01\r".as_bytes()).collect();
+        assert_eq!(
+            keys,
+            [
+                Key::Char('a'),
+                Key::Backspace,
+                Key::Char('b'),
+                Key::Char('c'),
+                Key::Enter { pasted: true },
+                Key::Char('d'),
+                Key::Char('\u{e9}'),
+                Key::Enter { pasted: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_paste_escape_sequence_is_read_again_in_full() {
+        // The ESC is dropped; the rest of an arrow key's bytes are typed as they came.
+        let keys: Vec<Key> = Keys::new(b"\x1b[A\r".as_slice()).collect();
+        assert_eq!(
+            keys,
+            [Key::Char('['), Key::Char('A'), Key::Enter { pasted: false }]
+        );
     }
 
     #[test]

@@ -28,7 +28,9 @@
 
 param(
     [switch]$Reset,                        # delete and rebuild the Test home first
-    [string]$Dir = '',                     # default: %TEMP%\keitora-test-home
+    [string]$Dir = '',                     # default: %TEMP%\keitora-test-home (the scale world has none: give a Dir or set KEITORA_SCALE_HOME_DIR)
+    [ValidateSet('', 'standard', 'tasks', 'bare', 'scale')]
+    [string]$World = '',                   # '' = the tasks world; scale = 11 projects, 62 worktrees, wide trees
     [ValidateSet('', 'app', 'harness')]
     [string]$Launch = '',                  # '' = just build and print; app/harness = then start it on the Test home
     [Parameter(ValueFromRemainingArguments)] [string[]]$Rest = @()   # passed to the launched exe
@@ -36,6 +38,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$exe = if ($env:OS -eq 'Windows_NT') { '.exe' } else { '' }
 
 # A cheap early echo of the rails (the binary stays the authority): never a folder under
 # the real app data or one of the real homes.
@@ -68,35 +71,36 @@ $dirArgs = @()
 if ($Dir) { $dirArgs += $Dir }
 $createArgs = @('create')
 if ($Reset) { $createArgs += '--reset' }
+if ($World) { $createArgs += @('--world', $World) }
 
 Push-Location $root
 try {
     # The fake agent CLIs and the keitora CLI are built beside keitora-test-home, which
     # installs them.
-    cargo build -q -j 4 -p keitora-fake-agents -p keitora-cli -p keitora-test-home
+    cargo build -q -p keitora-fake-agents -p keitora-cli -p keitora-test-home
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    cargo run -q -j 4 -p keitora-test-home -- @createArgs @dirArgs
+    cargo run -q -p keitora-test-home -- @createArgs @dirArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     if (-not $Launch) { exit 0 }
 
-    $json = cargo run -q -j 4 -p keitora-test-home -- env --json @dirArgs
+    $json = cargo run -q -p keitora-test-home -- env --json @dirArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $launchEnv = ($json -join "`n") | ConvertFrom-Json
 
     # The harness's runs (screenshot, perf, smoke, session-smoke) need its features.
     switch ($Launch) {
-        'app' { $package = 'keitora-app'; $exeName = 'keitora-app.exe'; $features = @() }
+        'app' { $package = 'keitora-app'; $exeName = "keitora-app$exe"; $features = @() }
         'harness' {
-            $package = 'keitora-harness'; $exeName = 'keitora-harness.exe'
+            $package = 'keitora-harness'; $exeName = "keitora-harness$exe"
             $features = @('--features', 'perf,screenshot')
         }
     }
-    cargo build -q -j 4 -p $package @features
+    cargo build -q -p $package @features
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
-    $exe = Join-Path $target "debug\$exeName"
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-        Write-Error "no $exe after the build" -ErrorAction Continue
+    $exePath = Join-Path (Join-Path $target 'debug') $exeName
+    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        Write-Error "no $exePath after the build" -ErrorAction Continue
         exit 1
     }
     # The app's terminal server: a keitora-herdr build named on the command line, else the
@@ -104,14 +108,14 @@ try {
     # have. Only the app is checked here: a harness run that starts no terminals (a rail
     # screenshot) refuses --herdr-bin, and one that needs a server says so itself.
     $herdrFlag = $Rest | Where-Object { $_ -in '--herdr-bin', '--herdr-patched-bin' }
-    $bundled = Join-Path (Split-Path -Parent $exe) 'herdr\keitora-herdr.exe'
+    $bundled = Join-Path (Join-Path (Split-Path -Parent $exePath) 'herdr') "keitora-herdr$exe"
     if ($Launch -eq 'app' -and -not $herdrFlag -and -not (Test-Path -LiteralPath $bundled -PathType Leaf)) {
         Write-Error ("no bundled keitora-herdr beside the app: pass --herdr-bin <path to a " +
             "keitora-herdr build at the commit scripts/herdr-fork.json pins>") -ErrorAction Continue
         exit 1
     }
 
-    $psi = [Diagnostics.ProcessStartInfo]::new($exe)
+    $psi = [Diagnostics.ProcessStartInfo]::new($exePath)
     $psi.UseShellExecute = $false
     $psi.WorkingDirectory = $launchEnv.root
     # Only the Test home's environment: nothing of this shell's reaches the run.

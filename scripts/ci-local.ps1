@@ -66,6 +66,9 @@ $steps = @(
 # `cargo`/`yarn` lines of mirrored jobs that deliberately don't run here, as
 # 'file|job|line' = 'why'. Only steps that can't run on Windows belong here.
 $notMirrored = @{}
+$notMirrored['ci.yml|rust-os|cargo check -p keitora-harness --features perf --locked'] = 'macOS and Linux only'
+$notMirrored['ci.yml|rust-os|cargo check -p keitora-loadgen -p keitora-probe-counters --all-features --locked'] = 'macOS and Linux only'
+$notMirrored['ci.yml|rust-os|cargo check -p keitora-harness --features tracy --locked'] = 'macOS and Linux only'
 
 function Get-StepName($s) { if ($s.Name) { $s.Name } else { $s.Cmd } }
 

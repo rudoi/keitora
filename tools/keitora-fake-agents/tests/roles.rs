@@ -902,3 +902,144 @@ fn a_pane_launch_records_its_herdr_paths_and_no_other_value() {
         "the name is still recorded"
     );
 }
+
+// ── The redraw mode (KEITORA_FAKE_AGENT_MODE=redraw) ────────────────────────────────
+
+/// `env` with the redraw mode on.
+fn redraw_env(root: &Path) -> Vec<(String, OsString)> {
+    with(pane_env(root), "KEITORA_FAKE_AGENT_MODE", "redraw".into())
+}
+
+/// The redraw mode's frame for `typed`, as `claude` draws it.
+fn frame(typed: &str) -> String {
+    let edge = format!("+{}+", "-".repeat(38));
+    format!("{edge}\r\n| {typed:<36} |\r\n{edge}\r\nclaude>{typed}")
+}
+
+/// One key's in-place redraw of [`frame`].
+fn redrawn(typed: &str) -> String {
+    let rows: Vec<String> = frame(typed)
+        .split("\r\n")
+        .map(|r| format!("\u{1b}[2K{r}"))
+        .collect();
+    format!("\u{1b}[3A\r{}", rows.join("\r\n"))
+}
+
+/// The raw bytes a redraw run writes for `stdin`.
+fn redraw_run(stdin: &str) -> Output {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = test_home(tmp.path());
+    run(&root.join("bin/claude.exe"), &[], &redraw_env(&root), stdin)
+}
+
+fn raw(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+const BANNER: &str = "keitora fake agent: claude ready\r\n";
+
+#[test]
+fn redraw_frame_for_empty_and_ab() {
+    let empty = redraw_run("");
+    assert!(empty.status.success(), "{empty:?}");
+    assert_eq!(raw(&empty), format!("{BANNER}{PASTE_ON}{}", frame("")));
+    assert!(at_prompt(&raw(&empty).replace("\r\n", "\n")));
+    let ab = redraw_run("ab");
+    assert!(ab.status.success(), "{ab:?}");
+    assert_eq!(
+        raw(&ab),
+        format!(
+            "{BANNER}{PASTE_ON}{}{}{}",
+            frame(""),
+            redrawn("a"),
+            redrawn("ab")
+        )
+    );
+}
+
+#[test]
+fn redraw_backspace() {
+    let out = redraw_run("ab\x7fc\x08");
+    assert!(out.status.success(), "{out:?}");
+    let want: String = [
+        frame(""),
+        redrawn("a"),
+        redrawn("ab"),
+        redrawn("a"),
+        redrawn("ac"),
+        redrawn("a"),
+    ]
+    .concat();
+    assert_eq!(raw(&out), format!("{BANNER}{PASTE_ON}{want}"));
+}
+
+#[test]
+fn redraw_enter_answers_and_draws_a_new_frame() {
+    let out = redraw_run("echo hi\r\nx");
+    assert!(out.status.success(), "{out:?}");
+    let text = raw(&out);
+    // The answer as line mode prints it, then a fresh empty frame below, then the next key.
+    let answered = format!(
+        "{}\r\nhi\r\n{}{}",
+        redrawn("echo hi"),
+        frame(""),
+        redrawn("x")
+    );
+    assert!(text.ends_with(&answered), "{text:?}");
+    // `\r\n` is one Enter: no second answer.
+    assert_eq!(text.matches("\r\nhi\r\n").count(), 1, "{text:?}");
+}
+
+#[test]
+fn redraw_exit_ends() {
+    let out = redraw_run("exit\rnot typed\r");
+    assert!(out.status.success(), "{out:?}");
+    let text = raw(&out);
+    assert!(text.ends_with(&redrawn("exit")), "{text:?}");
+    assert!(!text.contains("not typed"), "{text:?}");
+    // Pasted, `exit` is text like any other.
+    let pasted = redraw_run("\x1b[200~exit\x1b[201~\rafter\r");
+    assert!(pasted.status.success(), "{pasted:?}");
+    assert!(raw(&pasted).contains("\r\nexit\r\n"), "{pasted:?}");
+    assert!(raw(&pasted).contains("\r\nafter\r\n"), "{pasted:?}");
+}
+
+#[test]
+fn unknown_mode_exits_2_with_accepted_values() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = test_home(tmp.path());
+    let env = with(pane_env(&root), "KEITORA_FAKE_AGENT_MODE", "fancy".into());
+    let out = run(&root.join("bin/claude.exe"), &[], &env, "exit\n");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr(&out);
+    assert!(err.contains("fancy") && err.contains("redraw"), "{err}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn unset_mode_is_line_mode_unchanged() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = test_home(tmp.path());
+    let exe = root.join("bin/claude.exe");
+    let line = format!("{BANNER}{PASTE_ON}claude>x1\r\nclaude>");
+    let unset = run(&exe, &[], &pane_env(&root), "echo x1\rexit\r");
+    assert_eq!(raw(&unset), line);
+    let empty = with(pane_env(&root), "KEITORA_FAKE_AGENT_MODE", "".into());
+    let out = run(&exe, &[], &empty, "echo x1\rexit\r");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(raw(&out), line);
+}
+
+#[test]
+fn mode_ignored_for_non_agent_roles() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = test_home(tmp.path());
+    for mode in ["redraw", "fancy"] {
+        let env = with(launch_env(&root), "KEITORA_FAKE_AGENT_MODE", mode.into());
+        let out = run(&root.join("bin/claude.exe"), &["--version"], &env, "");
+        assert!(out.status.success(), "{mode}: {out:?}");
+        assert_eq!(stdout(&out).trim(), "2.0.0 (Claude Code)");
+        let npm = run(&root.join("bin/npm/npm.exe"), &["view"], &env, "");
+        assert_eq!(npm.status.code(), Some(0), "{mode}: {npm:?}");
+    }
+}

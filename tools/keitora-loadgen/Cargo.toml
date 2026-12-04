@@ -1,0 +1,34 @@
+[package]
+name = "keitora-loadgen"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "A dev tool, never bundled: a contained load generator (CPU, process churn, memory, I/O) the perf runner keeps beside a loaded typing run. Refuses unsafe settings and never outlives its parent."
+
+[[bin]]
+name = "keitora-loadgen"
+path = "src/main.rs"
+
+# No workspace crate: the Job object's creation is re-implemented here.
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+# The available RAM and the scratch folder's free space the safety refusals read.
+sysinfo = { version = "0.37", default-features = false, features = ["system", "disk"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

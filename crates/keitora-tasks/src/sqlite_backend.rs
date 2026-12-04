@@ -33,6 +33,7 @@ use crate::{row_to_dispatch_log_entry, row_to_task};
 /// `LocalStore`. Runs the same WAL PRAGMAs as `Store::open_actor_unchecked` (`lib.rs`).
 /// Schema init is performed separately by the caller via `init_schema_blocking`.
 pub(crate) fn open_conn(db_path: &str) -> rusqlite::Result<Connection> {
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::SqliteOpen);
     let conn = if db_path == ":memory:" || db_path.starts_with("file:") {
         // SQLite special / URI forms — open verbatim.
         Connection::open(db_path)?

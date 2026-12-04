@@ -15,6 +15,15 @@ clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 # The same scrubber the app's typing and smoke reports go through.
 keitora-probe = { path = "../keitora-probe" }
+# The scenarios' shapes: the group and lane counts the suites expect.
+keitora-demo = { path = "../../crates/keitora-demo" }
+# --live scale-home: the Test home's rails, registry and launch environment.
+keitora-test-home = { path = "../keitora-test-home" }
+# The fork build's ConPTY set, checked beside the server binary.
+keitora-core = { path = "../../crates/keitora-core" }
+
+[dev-dependencies]
+keitora-surfaces = { path = "../../crates/keitora-surfaces" }
 
 [lints]
 workspace = true

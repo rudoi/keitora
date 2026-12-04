@@ -40,7 +40,9 @@ pub fn open(
     settings: &keitora_core::run::RunSettings,
 ) -> Result<Home, String> {
     prepare_data_folder(data_dir, installed)?;
-    Home::new(settings)
+    let home = Home::new(settings)?;
+    keitora_probe_counters::stamps::stamp("home_open");
+    Ok(home)
 }
 
 /// [`data_folder`], made when it is the installed app's own and isn't there yet (a fresh

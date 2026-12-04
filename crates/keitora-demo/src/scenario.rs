@@ -14,9 +14,21 @@ use keitora_surfaces::{
 use serde::Deserialize;
 
 use keitora_surfaces::format::format_utc;
+use keitora_surfaces::SCALE_WORKTREE_COUNTS;
 
 /// The named scenarios, as the app's `--scenario` flag spells them.
-pub const SCENARIOS: [&str; 5] = ["normal", "large", "offline", "cold", "recovering"];
+pub const SCENARIOS: [&str; 7] = [
+    "normal",
+    "large",
+    "offline",
+    "cold",
+    "recovering",
+    "scale",
+    "scale-2x",
+];
+
+/// Worktrees per project in the large scenario: the board project, then eleven of eight.
+const LARGE_COUNTS: [usize; 12] = [12, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8];
 
 /// The JSON fixtures, by scenario name.
 pub const FIXTURES: [(&str, &str); 4] = [
@@ -303,8 +315,11 @@ impl Scenario {
 
     /// A named scenario; `None` for an unknown name.
     pub fn named(name: &str) -> Option<Scenario> {
-        if name == "large" {
-            return Some(Scenario::large());
+        match name {
+            "large" => return Some(Scenario::large()),
+            "scale" => return Some(Scenario::scale()),
+            "scale-2x" => return Some(Scenario::scale_2x()),
+            _ => {}
         }
         let (_, json) = FIXTURES.iter().find(|(n, _)| *n == name)?;
         // The fixtures are compiled in and covered by tests, so a parse error is a bug.
@@ -315,153 +330,190 @@ impl Scenario {
     /// `proj-01`, has 12 worktrees and a 200-task board; the rest have 8 worktrees each
     /// and no task store.
     pub fn large() -> Scenario {
-        const NOW: i64 = 1_792_152_000_000;
-        const NAMED: [&str; 4] = ["main", "alpha", "bravo", "charlie"];
-        // A running index over every project's worktrees, so pids, branches and task ids
-        // never repeat across projects (the board project has more than 8).
-        let mut first = 0;
-        let projects = (0..12)
-            .map(|p| {
-                let count = if p == 0 { LARGE_BOARD_WORKTREES } else { 8 };
-                let base = first;
-                first += count;
-                let names: Vec<String> = (0..count)
-                    .map(|w| match NAMED.get(w) {
-                        Some(n) => n.to_string(),
-                        None => format!("wt-{w}"),
-                    })
-                    .collect();
-                let key = format!("proj-{:02}", p + 1);
-                let root = format!("D:/repos/{key}");
-                let mut fx = ProjectFixture {
-                    key: key.clone(),
-                    resolved_name: None,
-                    root: root.clone(),
-                    backend: default_backend(),
-                    worktrees: Vec::new(),
-                    sessions: Vec::new(),
-                    active_tasks: Vec::new(),
-                    activity: Vec::new(),
-                    drives: Vec::new(),
-                    busy_for: BTreeMap::new(),
-                    tasks: None,
-                    reservations: Vec::new(),
-                    large_diff: if p == 0 {
-                        vec!["main".to_string()]
-                    } else {
-                        Vec::new()
-                    },
-                    deps: Vec::new(),
-                    logs: BTreeMap::new(),
-                    last_task_id: 0,
-                };
-                for (w, name) in names.iter().enumerate() {
-                    let i = base + w;
-                    let path = if w == 0 {
-                        root.clone()
-                    } else {
-                        format!("{root}-wt/{name}")
-                    };
-                    let status = if i % 23 == 22 {
-                        WorktreeStatus::Missing
-                    } else {
-                        WorktreeStatus::Available
-                    };
-                    let terminated = status == WorktreeStatus::Available && i % 17 == 16;
-                    fx.worktrees.push(WorktreeInfo {
-                        name: name.to_string(),
-                        path,
-                        status,
-                        cli: [CliKind::Claude, CliKind::Codex, CliKind::Antigravity][i % 3],
-                        terminated,
-                    });
-                    if status != WorktreeStatus::Available {
-                        continue;
-                    }
-                    let state = match (terminated, i % 5) {
-                        (true, _) => SessionState::Offline,
-                        (_, 0 | 3) => SessionState::Busy,
-                        (_, 1) => SessionState::Waiting,
-                        _ => SessionState::Idle,
-                    };
-                    let mut s = WorktreeSession::new(&key, name, state);
-                    s.last_heartbeat = format_utc(NOW - (i as i64 % 40) * 45_000);
-                    if state != SessionState::Offline {
-                        s.pid = Some(10_000 + i as i64);
-                        s.agent = Some(AgentPresence::Present);
-                    }
-                    if i.is_multiple_of(4) {
-                        let id = 100 + i as i64;
-                        s.current_task_id = Some(id);
-                        fx.active_tasks.push(ActiveTask {
-                            worktree: name.to_string(),
-                            id,
-                            title: format!("Task {id} for {name}"),
-                        });
-                    }
-                    fx.sessions.push(s);
-                    let mut a = WorktreeActivity::new(&key, name);
-                    a.cli = fx.worktrees[w].cli.as_str().to_string();
-                    a.branch = Some(format!("feature/{name}-{i}"));
-                    a.working = state == SessionState::Busy;
-                    if i.is_multiple_of(6) {
-                        a.workflow = Some(workflow("implement", 3, 9, Some((i as u32 % 4, 6))));
-                    }
-                    if i % 9 == 4 {
-                        a.build = Some(running_build(i as u32 % 50, 200, NOW - 30_000));
-                    }
-                    fx.activity.push(a);
-                }
-                if p == 0 {
-                    let (tasks, reservations, deps) = large_board(&fx.sessions, NOW);
-                    fx.tasks = Some(tasks);
-                    fx.reservations = reservations;
-                    fx.deps = deps;
-                    fx.sync_tasks();
-                }
-                fx
-            })
-            .collect();
-        Scenario {
-            now_ms: NOW,
-            home_dir: Some("C:/Users/x".to_string()),
-            active: Some("proj-01".to_string()),
-            cold_ticks: 0,
-            providers: Providers {
-                claude: true,
-                codex: true,
-                antigravity: true,
-            },
-            daemon: DaemonInfo {
-                state: DaemonState::Connected,
-                pid: Some(4_242),
-                started_at: Some((NOW / 1_000) as u64 - 3_600),
-                session_count: 0,
-                log_path: Some("C:/Users/x/AppData/Local/keitora/herdr.log".to_string()),
-                daemon_version: Some(22),
-                reason: None,
-                restartable: false,
-            },
-            stats: DaemonStats {
-                running: true,
-                pid: Some(4_242),
-                uptime_secs: Some(3_600),
-                cpu_percent: Some(4.0),
-                mem_bytes: Some(512 * 1024 * 1024),
-                version: Some("0.9.5".to_string()),
-            },
-            recovery: DaemonRecovery::healthy(),
-            deps: DepsStatus {
-                herdr_installed: true,
-                floor: FloorState::Ok,
-                platform: Some("windows-x86_64".to_string()),
-                run: DepsRunState::Idle,
-                ..Default::default()
-            },
-            projects,
-            health: Vec::new(),
-        }
+        generated(&LARGE_COUNTS, true)
     }
+
+    /// 11 projects and 62 worktrees (`SCALE_WORKTREE_COUNTS`), no task store and no large
+    /// diff; the active project is `proj-01`.
+    pub fn scale() -> Scenario {
+        generated(&SCALE_WORKTREE_COUNTS, false)
+    }
+
+    /// The scale scenario with every project's worktree count doubled.
+    pub fn scale_2x() -> Scenario {
+        let counts = SCALE_WORKTREE_COUNTS.map(|c| c * 2);
+        generated(&counts, false)
+    }
+}
+
+/// A scenario of `counts.len()` projects with a deterministic mix of states, project `p`
+/// holding `counts[p]` worktrees. With `board`, the first project also gets the large
+/// board, task store and diff.
+fn generated(counts: &[usize], board: bool) -> Scenario {
+    const NOW: i64 = 1_792_152_000_000;
+    const NAMED: [&str; 4] = ["main", "alpha", "bravo", "charlie"];
+    // A running index over every project's worktrees, so pids, branches and task ids
+    // never repeat across projects (the board project has more than 8).
+    let mut first = 0;
+    let projects = (0..counts.len())
+        .map(|p| {
+            let count = counts[p];
+            let base = first;
+            first += count;
+            let names: Vec<String> = (0..count)
+                .map(|w| match NAMED.get(w) {
+                    Some(n) => n.to_string(),
+                    None => format!("wt-{w}"),
+                })
+                .collect();
+            let key = format!("proj-{:02}", p + 1);
+            let root = format!("D:/repos/{key}");
+            let mut fx = ProjectFixture {
+                key: key.clone(),
+                resolved_name: None,
+                root: root.clone(),
+                backend: default_backend(),
+                worktrees: Vec::new(),
+                sessions: Vec::new(),
+                active_tasks: Vec::new(),
+                activity: Vec::new(),
+                drives: Vec::new(),
+                busy_for: BTreeMap::new(),
+                tasks: None,
+                reservations: Vec::new(),
+                large_diff: if board && p == 0 {
+                    vec!["main".to_string()]
+                } else {
+                    Vec::new()
+                },
+                deps: Vec::new(),
+                logs: BTreeMap::new(),
+                last_task_id: 0,
+            };
+            for (w, name) in names.iter().enumerate() {
+                let i = base + w;
+                let path = if w == 0 {
+                    root.clone()
+                } else {
+                    format!("{root}-wt/{name}")
+                };
+                let status = if i % 23 == 22 {
+                    WorktreeStatus::Missing
+                } else {
+                    WorktreeStatus::Available
+                };
+                let terminated = status == WorktreeStatus::Available && i % 17 == 16;
+                fx.worktrees.push(WorktreeInfo {
+                    name: name.to_string(),
+                    path,
+                    status,
+                    cli: [CliKind::Claude, CliKind::Codex, CliKind::Antigravity][i % 3],
+                    terminated,
+                });
+                if status != WorktreeStatus::Available {
+                    continue;
+                }
+                let state = match (terminated, i % 5) {
+                    (true, _) => SessionState::Offline,
+                    (_, 0 | 3) => SessionState::Busy,
+                    (_, 1) => SessionState::Waiting,
+                    _ => SessionState::Idle,
+                };
+                let mut s = WorktreeSession::new(&key, name, state);
+                s.last_heartbeat = format_utc(NOW - (i as i64 % 40) * 45_000);
+                if state != SessionState::Offline {
+                    s.pid = Some(10_000 + i as i64);
+                    s.agent = Some(AgentPresence::Present);
+                }
+                if i.is_multiple_of(4) {
+                    let id = 100 + i as i64;
+                    s.current_task_id = Some(id);
+                    fx.active_tasks.push(ActiveTask {
+                        worktree: name.to_string(),
+                        id,
+                        title: format!("Task {id} for {name}"),
+                    });
+                }
+                fx.sessions.push(s);
+                let mut a = WorktreeActivity::new(&key, name);
+                a.cli = fx.worktrees[w].cli.as_str().to_string();
+                a.branch = Some(format!("feature/{name}-{i}"));
+                a.working = state == SessionState::Busy;
+                if i.is_multiple_of(6) {
+                    a.workflow = Some(workflow("implement", 3, 9, Some((i as u32 % 4, 6))));
+                }
+                if i % 9 == 4 {
+                    a.build = Some(running_build(i as u32 % 50, 200, NOW - 30_000));
+                }
+                fx.activity.push(a);
+            }
+            if board && p == 0 {
+                let (tasks, reservations, deps) = large_board(&fx.sessions, NOW);
+                fx.tasks = Some(tasks);
+                fx.reservations = reservations;
+                fx.deps = deps;
+                fx.sync_tasks();
+            }
+            fx
+        })
+        .collect();
+    Scenario {
+        now_ms: NOW,
+        home_dir: Some("C:/Users/x".to_string()),
+        active: Some("proj-01".to_string()),
+        cold_ticks: 0,
+        providers: Providers {
+            claude: true,
+            codex: true,
+            antigravity: true,
+        },
+        daemon: DaemonInfo {
+            state: DaemonState::Connected,
+            pid: Some(4_242),
+            started_at: Some((NOW / 1_000) as u64 - 3_600),
+            session_count: 0,
+            log_path: Some("C:/Users/x/AppData/Local/keitora/herdr.log".to_string()),
+            daemon_version: Some(22),
+            reason: None,
+            restartable: false,
+        },
+        stats: DaemonStats {
+            running: true,
+            pid: Some(4_242),
+            uptime_secs: Some(3_600),
+            cpu_percent: Some(4.0),
+            mem_bytes: Some(512 * 1024 * 1024),
+            version: Some("0.9.5".to_string()),
+        },
+        recovery: DaemonRecovery::healthy(),
+        deps: DepsStatus {
+            herdr_installed: true,
+            floor: FloorState::Ok,
+            platform: Some("windows-x86_64".to_string()),
+            run: DepsRunState::Idle,
+            ..Default::default()
+        },
+        projects,
+        health: Vec::new(),
+    }
+}
+
+/// What a named scenario holds, for suites that check group and lane counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// Registered projects (rail groups).
+    pub projects: usize,
+    /// Worktrees across every project (lanes, with every group expanded).
+    pub worktrees: usize,
+}
+
+/// The shape of the named scenario; `None` for an unknown name.
+pub fn shape(name: &str) -> Option<Shape> {
+    let s = Scenario::named(name)?;
+    Some(Shape {
+        projects: s.projects.len(),
+        worktrees: s.projects.iter().map(|p| p.worktrees.len()).sum(),
+    })
 }
 
 /// How many worktrees the large scenario's board project has.
@@ -720,9 +772,37 @@ mod tests {
         assert_eq!(keys.len(), 12);
     }
 
+    /// FNV-1a over a byte string, for pinning generated scenarios.
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// The large scenario's recorded perf baselines depend on it staying exactly as built;
+    /// this digest of its full debug rendering changes if any field does.
     #[test]
-    fn large_never_repeats_a_pid_branch_or_current_task() {
-        let a = Scenario::large();
+    fn large_is_unchanged_by_the_refactor() {
+        let rendered = format!("{:#?}", Scenario::large());
+        assert_eq!(
+            fnv1a(rendered.as_bytes()),
+            0x46d0_852f_7dc1_aeba,
+            "len {}",
+            rendered.len()
+        );
+    }
+
+    #[test]
+    fn generated_scenarios_never_repeat_a_pid_or_branch() {
+        for a in [Scenario::large(), Scenario::scale(), Scenario::scale_2x()] {
+            never_repeats(&a);
+        }
+    }
+
+    fn never_repeats(a: &Scenario) {
         let mut pids = BTreeSet::new();
         let mut branches = BTreeSet::new();
         let mut current = BTreeSet::new();
@@ -741,6 +821,80 @@ mod tests {
             }
         }
         assert!(pids.len() > 50 && !current.is_empty());
+    }
+
+    #[test]
+    fn scale_has_eleven_projects_and_62_worktrees() {
+        let s = Scenario::scale();
+        assert_eq!(s.projects.len(), 11);
+        for (i, p) in s.projects.iter().enumerate() {
+            assert_eq!(p.key, format!("proj-{:02}", i + 1));
+            assert_eq!(p.worktrees.len(), SCALE_WORKTREE_COUNTS[i], "{}", p.key);
+        }
+        let total: usize = s.projects.iter().map(|p| p.worktrees.len()).sum();
+        assert_eq!(total, 62);
+    }
+
+    #[test]
+    fn scale_2x_has_124_worktrees_with_doubled_counts() {
+        let s = Scenario::scale_2x();
+        assert_eq!(s.projects.len(), 11);
+        for (i, p) in s.projects.iter().enumerate() {
+            assert_eq!(p.worktrees.len(), SCALE_WORKTREE_COUNTS[i] * 2, "{}", p.key);
+        }
+        let total: usize = s.projects.iter().map(|p| p.worktrees.len()).sum();
+        assert_eq!(total, 124);
+    }
+
+    #[test]
+    fn scale_and_scale_2x_are_deterministic() {
+        assert_eq!(Scenario::scale(), Scenario::scale());
+        assert_eq!(Scenario::scale_2x(), Scenario::scale_2x());
+    }
+
+    #[test]
+    fn large_still_has_12_projects_and_100_worktrees() {
+        let s = Scenario::large();
+        assert_eq!(s.projects.len(), 12);
+        let total: usize = s.projects.iter().map(|p| p.worktrees.len()).sum();
+        assert_eq!(total, 100);
+    }
+
+    #[test]
+    fn scale_has_no_task_store_and_active_is_proj_01() {
+        for s in [Scenario::scale(), Scenario::scale_2x()] {
+            assert_eq!(s.active.as_deref(), Some("proj-01"));
+            for p in &s.projects {
+                assert!(p.tasks.is_none(), "{} has no task store", p.key);
+                assert!(p.large_diff.is_empty(), "{} has no large diff", p.key);
+            }
+        }
+    }
+
+    #[test]
+    fn shape_reports_counts_and_none_for_unknown() {
+        assert_eq!(
+            shape("large"),
+            Some(Shape {
+                projects: 12,
+                worktrees: 100
+            })
+        );
+        assert_eq!(
+            shape("scale"),
+            Some(Shape {
+                projects: 11,
+                worktrees: 62
+            })
+        );
+        assert_eq!(
+            shape("scale-2x"),
+            Some(Shape {
+                projects: 11,
+                worktrees: 124
+            })
+        );
+        assert_eq!(shape("nope"), None);
     }
 
     #[test]

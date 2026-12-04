@@ -160,6 +160,9 @@ impl Exec {
         // with the turns its engine records.
         let tracks_turns = status_target.is_some();
         let status = status_target.map(|t| Arc::new(StatusLink::start(t)));
+        if status.is_some() {
+            keitora_probe_counters::stamps::stamp("status_link_started");
+        }
         if let Some(link) = &status {
             // Its own lease is no other app: serving goes on under it.
             state.home().set_status_owner(link.instance_id());

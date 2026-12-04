@@ -9,10 +9,19 @@
 //!              [--pulse-pose peak|rest] [--marquee-pose 0.5 --marquee-lane group/lane]
 //! keitora-harness perf startup [--all-surfaces] | live [--seconds 10] | drag | board | diff
 //!              [--view …] [--perf-out f.json] [LOOK] [TERM]
+//! keitora-harness perf live [--terminals mock] [--flood-panes 1] [--sample-secs 15]
 //! keitora-harness perf typing [--terminals mock|isolated-patched] [--keys 500] [--runs 3]
 //!              [--injector hires|gpui] [--load-panes 3] [--perf-out f.json]
+//!              [--screen normal|dense|dense-stream] [--pointer-over-pane]
+//!              [--pane-agent shell|fake-redraw] [--load-label LABEL]
+//! keitora-harness perf switch --mode warm|cold [--switches 40] [--terminals mock] [LOOK]
+//! keitora-harness perf rail-scroll [--view rail] [LOOK]
+//! keitora-harness perf resize [--steps 30] [--load-panes 3] [--terminals mock] [LOOK]
 //! keitora-harness smoke [--terminals mock|isolated-patched] [--perf-out f.json]
 //! keitora-harness session-smoke --home DIR [--lane group/lane] [--perf-out f.json]
+//! keitora-harness perf session-start --home DIR [--launches 5] [--lane group/lane]
+//!              [--perf-out f.json]
+//! keitora-harness perf resume --home DIR --phase seed|boot [--sessions 12] [--perf-out f.json]
 //!
 //! LOOK:    --scenario --theme --reduced-motion --tick-ms --expanded --hints --width --height
 //! TERM:    --terminal-theme --font-size --present eager|vsync
@@ -23,8 +32,9 @@
 //! and no home is read. A screenshot shows the demo data too, or the home `--home DIR`
 //! names (through the real backend, with the mock terminals); `session-smoke` runs on the
 //! home `--home` names (a Test home with its fake agents: `scripts/test-home.ps1`), and an
-//! uninstalled harness given no home for it is refused. The perf runs and the smoke show
-//! the demo data.
+//! uninstalled harness given no home for it is refused. `perf startup` and `perf live` run
+//! on the home `--home` names when given one (else the demo data), `perf session-start` and
+//! `perf resume` only on one; the other perf runs and the smoke show the demo data.
 //!
 //! clap parses into a [`Cli`] and checks every value (each choice is a `ValueEnum`, each
 //! number a ranged parser); each group of flags then copies its values into the [`Options`]
@@ -70,6 +80,81 @@ pub const DEFAULT_KEYS: usize = 500;
 pub const DEFAULT_RUNS: u32 = 3;
 /// The most `--load-panes`: the panes besides the typed one under the pane cap.
 pub const MAX_LOAD_PANES: usize = 3;
+/// `perf switch`'s switches by default.
+pub const DEFAULT_SWITCHES: usize = 40;
+/// `perf resize`'s window resizes by default.
+pub const DEFAULT_STEPS: usize = 30;
+/// `perf live --flood-panes`'s memory sample interval by default, in seconds.
+pub const DEFAULT_SAMPLE_SECS: u64 = 15;
+/// `perf session-start`'s launches by default (the first cold, the rest warm), and the most.
+pub const DEFAULT_LAUNCHES: usize = 5;
+pub const MAX_LAUNCHES: usize = 10;
+/// `perf resume`'s sessions by default, and the most.
+pub const DEFAULT_SESSIONS: usize = 12;
+pub const MAX_SESSIONS: usize = 24;
+
+/// `perf resume`'s half of a measured reboot.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumePhase {
+    /// Launch the sessions, then exit with them live (no stop): the server goes with the run.
+    Seed,
+    /// Boot again and time the recovery that resumes them.
+    Boot,
+}
+
+/// What the typed pane shows while `perf typing` types (`--screen`, the mock only).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenChoice {
+    /// The prompt alone.
+    #[default]
+    Normal,
+    /// The screen under the prompt rows filled with coloured words.
+    Dense,
+    /// The dense fill, its bottom rows repainted 30 times a second while keys echo.
+    DenseStream,
+}
+
+/// What runs in the typed pane while `perf typing` types (`--pane-agent`).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneAgent {
+    /// The pane's shell, at its prompt.
+    #[default]
+    Shell,
+    /// The fake agent in its redraw mode, launched from the shell on a throwaway Test
+    /// home: a four-row frame redrawn on every key (isolated-patched only).
+    FakeRedraw,
+}
+
+/// The name clap gives `v` on the command line, which reports reuse.
+#[cfg_attr(not(feature = "perf"), allow(dead_code))]
+pub fn value_name<V: clap::ValueEnum>(v: V) -> String {
+    v.to_possible_value()
+        .map(|p| p.get_name().to_string())
+        .unwrap_or_default()
+}
+
+/// The longest `--load-label`.
+pub const MAX_LOAD_LABEL: usize = 40;
+
+/// `--load-label`: 1 to 40 characters of `[a-z0-9:._-]` (a load profile's canonical name).
+pub fn load_label(v: &str) -> Result<String, String> {
+    let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || ":._-".contains(c);
+    if v.is_empty() || v.len() > MAX_LOAD_LABEL || !v.chars().all(ok) {
+        return Err(format!(
+            "wants 1 to {MAX_LOAD_LABEL} characters of a-z, 0-9, ':', '.', '_' or '-'"
+        ));
+    }
+    Ok(v.to_string())
+}
+
+/// Which lanes `perf switch` cycles (`--mode`).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchMode {
+    /// Four lanes whose panes are all held: no switch opens a pane.
+    Warm,
+    /// Eight lanes through the four pane slots: every switch opens a pane.
+    Cold,
+}
 
 /// What times each typed key's release (`--injector`).
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +422,18 @@ pub enum Measure {
     Diff,
     /// Type a seeded workload into the shown pane and time each key.
     Typing,
+    /// Switch lanes from the rail, timed from the click to the target's first paint.
+    Switch,
+    /// Scroll the rail from top to bottom and back, timing each frame's draw.
+    RailScroll,
+    /// Resize the window through a cycle of sizes, timing each resize's draw.
+    Resize,
+    /// Launch a lane's session again and again on a home, timing each launch's stages
+    /// (`session_start`).
+    SessionStart,
+    /// One half of a reboot on a home: seed live sessions, or boot and time their resume
+    /// (`resume_perf`).
+    Resume,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -352,8 +449,27 @@ pub struct Options {
     pub terminals: TerminalsChoice,
     /// The patched herdr for `isolated-patched`; `None` is the default install path.
     pub herdr_patched_bin: Option<PathBuf>,
-    /// Extra panes printing output while `perf typing` types (private server only).
+    /// Extra panes printing output while `perf typing` types or `perf resize` resizes.
     pub load_panes: usize,
+    /// What the typed pane shows while `perf typing` types.
+    pub screen: ScreenChoice,
+    /// Park the pointer over the typed pane's dense screen before the first key.
+    pub pointer_over_pane: bool,
+    /// What runs in the typed pane while `perf typing` types.
+    pub pane_agent: PaneAgent,
+    /// `perf typing`'s `--load-label`: written to the report as `env.load_profile` (the
+    /// load a runner keeps beside the run; the harness never starts load itself).
+    pub load_label: Option<String>,
+    /// `perf switch`'s lanes (`None` until given).
+    pub switch_mode: Option<SwitchMode>,
+    /// `perf switch`'s switches.
+    pub switches: usize,
+    /// `perf resize`'s window resizes.
+    pub steps: usize,
+    /// `perf live`'s hidden panes flooding one row each (the soak).
+    pub flood_panes: usize,
+    /// `perf live`'s memory sample interval when it floods, in seconds.
+    pub sample_secs: u64,
     /// A terminal palette key; `None` follows the app theme.
     pub terminal_theme: Option<String>,
     /// The terminal font size; `None` is the stored one.
@@ -391,6 +507,14 @@ pub struct Options {
     pub reduced_motion: bool,
     /// The mock's tick period; 0 for no ticks.
     pub tick_ms: u64,
+    /// Whether `--scenario` and `--tick-ms` were given (a home has neither).
+    pub scenario_given: bool,
+    pub tick_ms_given: bool,
+    /// `perf session-start`'s launches.
+    pub launches: usize,
+    /// `perf resume`'s phase (`None` until given) and its sessions.
+    pub resume_phase: Option<ResumePhase>,
+    pub sessions: usize,
     /// After the startup numbers, show every surface once (the board, focus again, a
     /// toast) and sample the memory with all of them loaded (`perf startup --view
     /// focus` only).
@@ -429,6 +553,15 @@ impl Default for Options {
             terminals: TerminalsChoice::Mock,
             herdr_patched_bin: None,
             load_panes: 0,
+            screen: ScreenChoice::Normal,
+            pointer_over_pane: false,
+            pane_agent: PaneAgent::Shell,
+            load_label: None,
+            switch_mode: None,
+            switches: DEFAULT_SWITCHES,
+            steps: DEFAULT_STEPS,
+            flood_panes: 0,
+            sample_secs: DEFAULT_SAMPLE_SECS,
             terminal_theme: None,
             font_size: None,
             present: PresentMode::default(),
@@ -449,6 +582,11 @@ impl Default for Options {
             drag_demo: false,
             reduced_motion: false,
             tick_ms: DEFAULT_TICK_MS,
+            scenario_given: false,
+            tick_ms_given: false,
+            launches: DEFAULT_LAUNCHES,
+            resume_phase: None,
+            sessions: DEFAULT_SESSIONS,
             all_surfaces: false,
             seconds: DEFAULT_SECONDS,
             perf_out: None,
@@ -470,7 +608,9 @@ impl Measure {
     /// Why this run can't measure `view`, if it can't: the drag drags groups in the rail
     /// alone; the live and startup runs measure the rail alone or inside the focus view's
     /// shell (the live one also the grid); the board's run, the board; the diff view opens
-    /// over the focus view or the board.
+    /// over the focus view or the board; the switch and resize runs measure the focus view,
+    /// the rail scroll the rail alone; the session start and resume runs
+    /// measure sessions in the focus view, where their panes attach.
     fn refuses(self, view: ViewChoice) -> Option<&'static str> {
         use ViewChoice::{Board, Focus, Grid, Rail};
         match (self, view) {
@@ -480,6 +620,15 @@ impl Measure {
             }
             (Measure::Board, Focus | Grid | Rail) => Some("perf board measures the board view"),
             (Measure::Diff, Rail | Grid) => Some("perf diff opens over the focus or board view"),
+            (Measure::Switch | Measure::Resize, Rail | Board | Grid) => {
+                Some("perf switch and perf resize measure the focus view")
+            }
+            (Measure::RailScroll, Focus | Board | Grid) => {
+                Some("perf rail-scroll measures the rail view")
+            }
+            (Measure::SessionStart | Measure::Resume, Rail | Board | Grid) => {
+                Some("perf session-start and perf resume measure the focus view")
+            }
             _ => None,
         }
     }
@@ -513,13 +662,21 @@ impl Options {
         self.run == Run::SessionSmoke
     }
 
-    /// Whether this run runs on a home: the session smoke, and a screenshot given
-    /// `--home`. The demo, the perf runs and the smoke always show the demo data.
+    /// Whether this run runs on a home: the session smoke, and a screenshot or a `perf
+    /// startup`, `live`, `session-start` or `resume` run given `--home`. The demo, the
+    /// other perf runs (a `--home` is ignored) and the smoke always show the demo data.
     pub fn takes_home(&self) -> bool {
         match self.run {
             Run::SessionSmoke => true,
             Run::Screenshot(_) => self.home.home_root.is_some(),
-            Run::Demo | Run::Measure(_) | Run::Smoke => false,
+            Run::Measure(m) => {
+                self.home.home_root.is_some()
+                    && matches!(
+                        m,
+                        Measure::Startup | Measure::Live | Measure::SessionStart | Measure::Resume
+                    )
+            }
+            Run::Demo | Run::Smoke => false,
         }
     }
 
@@ -541,7 +698,15 @@ impl Options {
     pub fn view(&self) -> ViewChoice {
         self.view.unwrap_or(match self.measure() {
             Some(Measure::Board) => ViewChoice::Board,
-            Some(Measure::Diff | Measure::Typing) | None => ViewChoice::Focus,
+            Some(
+                Measure::Diff
+                | Measure::Typing
+                | Measure::Switch
+                | Measure::Resize
+                | Measure::SessionStart
+                | Measure::Resume,
+            )
+            | None => ViewChoice::Focus,
             Some(_) => ViewChoice::Rail,
         })
     }
@@ -679,6 +844,7 @@ impl Options {
             }),
             Measure::Live | Measure::Startup => Box::new(crate::live_perf::PerfRun {
                 startup_only: m == Measure::Startup,
+                home: self.takes_home(),
                 seconds: self.seconds,
                 tick_ms: self.tick_ms,
                 reduced_motion: false,
@@ -689,9 +855,47 @@ impl Options {
                     _ => "focus",
                 },
                 all_surfaces: self.all_surfaces,
+                flood_panes: self.flood_panes,
+                sample_secs: self.sample_secs,
                 out: self.perf_out.clone(),
             }),
             Measure::Typing => Box::new(self.drive(true)),
+            Measure::Switch => Box::new(crate::scale_perf::SwitchRun {
+                kind: crate::scale_perf::Switch {
+                    mode: self.switch_mode.unwrap_or(SwitchMode::Warm),
+                    switches: self.switches,
+                },
+                scenario: self.scenario.clone(),
+                tick_ms: self.tick_ms,
+                out: self.perf_out.clone(),
+            }),
+            Measure::RailScroll => Box::new(crate::scale_perf::RailScrollRun {
+                kind: crate::scale_perf::RailScroll,
+                scenario: self.scenario.clone(),
+                tick_ms: self.tick_ms,
+                out: self.perf_out.clone(),
+            }),
+            Measure::Resize => Box::new(crate::scale_perf::ResizeRun {
+                kind: crate::scale_perf::Resize {
+                    steps: self.steps,
+                    load_panes: self.load_panes,
+                },
+                scenario: self.scenario.clone(),
+                tick_ms: self.tick_ms,
+                out: self.perf_out.clone(),
+            }),
+            Measure::SessionStart => Box::new(crate::session_start::SessionStart::new(
+                self.home.home_root.clone().unwrap_or_default(),
+                self.launches,
+                self.smoke_lane.clone(),
+                self.perf_out.clone(),
+            )),
+            Measure::Resume => Box::new(crate::resume_perf::ResumeRun::new(
+                self.home.home_root.clone().unwrap_or_default(),
+                self.resume_phase.unwrap_or(ResumePhase::Boot),
+                self.sessions,
+                self.perf_out.clone(),
+            )),
         }
     }
 
@@ -707,6 +911,11 @@ impl Options {
                 out: self.perf_out.clone(),
                 terminals: self.terminals,
                 load_panes: self.load_panes,
+                screen: self.screen,
+                pointer_over_pane: self.pointer_over_pane,
+                scenario: self.scenario.clone(),
+                pane_agent: self.pane_agent,
+                load_label: self.load_label.clone(),
             },
             pin: self.herdr_patched_bin.clone(),
         }
@@ -826,6 +1035,16 @@ enum PerfKind {
     Diff(PerfArgs),
     /// Type a seeded workload into the shown pane and time each key.
     Typing(PerfTypingArgs),
+    /// Switch lanes from the rail, timed from the click to the target's first paint.
+    Switch(PerfSwitchArgs),
+    /// Scroll the rail top to bottom and back, timing each frame's draw.
+    RailScroll(PerfArgs),
+    /// Resize the window through a cycle of sizes, timing each resize's draw.
+    Resize(PerfResizeArgs),
+    /// Launch a lane's session on the home again and again, timing each launch's stages.
+    SessionStart(PerfSessionStartArgs),
+    /// Seed live sessions on the home, or boot it and time their resume.
+    Resume(PerfResumeArgs),
 }
 
 /// What every run takes: the data it shows and how the window looks.
@@ -859,11 +1078,13 @@ struct LookArgs {
 
 impl LookArgs {
     fn apply(self, o: &mut Options) {
+        o.scenario_given = self.scenario.is_some();
         if let Some(s) = self.scenario {
             o.scenario = s;
         }
         o.theme = self.theme;
         o.reduced_motion = self.reduced_motion;
+        o.tick_ms_given = self.tick_ms.is_some();
         if let Some(t) = self.tick_ms {
             o.tick_ms = t;
         }
@@ -1059,6 +1280,41 @@ struct PerfStartupArgs {
     /// After the numbers, show every surface once and sample the memory (the focus view).
     #[arg(long)]
     all_surfaces: bool,
+    /// A development keitora-herdr build for a home's server (with --home).
+    #[arg(long)]
+    herdr_patched_bin: Option<PathBuf>,
+    #[command(flatten)]
+    perf: PerfArgs,
+}
+
+/// It runs on the home `--home` names.
+#[derive(clap::Args, Debug)]
+struct PerfSessionStartArgs {
+    /// Launches to time (the first is the cold one).
+    #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_LAUNCHES as u64))]
+    launches: Option<usize>,
+    /// The lane, as group/lane.
+    #[arg(long, value_parser = smoke_lane)]
+    lane: Option<(String, String)>,
+    /// A development keitora-herdr build for the server.
+    #[arg(long)]
+    herdr_patched_bin: Option<PathBuf>,
+    #[command(flatten)]
+    perf: PerfArgs,
+}
+
+/// It runs on the home `--home` names.
+#[derive(clap::Args, Debug)]
+struct PerfResumeArgs {
+    /// Which half of the reboot.
+    #[arg(long, required = true)]
+    phase: Option<ResumePhase>,
+    /// Sessions to seed, and to resume.
+    #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_SESSIONS as u64))]
+    sessions: Option<usize>,
+    /// A development keitora-herdr build for the server.
+    #[arg(long)]
+    herdr_patched_bin: Option<PathBuf>,
     #[command(flatten)]
     perf: PerfArgs,
 }
@@ -1068,6 +1324,49 @@ struct PerfLiveArgs {
     /// The live window, in seconds.
     #[arg(long, value_parser = ranged(0.5f32, 600.0))]
     seconds: Option<f32>,
+    /// The terminals (the mock only).
+    #[arg(long)]
+    terminals: Option<DrivenTerminals>,
+    /// A development keitora-herdr build for a home's server (with --home).
+    #[arg(long)]
+    herdr_patched_bin: Option<PathBuf>,
+    /// Hidden panes flooding one row 30 times a second while the memory is sampled (the
+    /// focus view).
+    #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=MAX_LOAD_PANES as u64))]
+    flood_panes: Option<usize>,
+    /// Seconds between memory samples while flooding.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
+    sample_secs: Option<u64>,
+    #[command(flatten)]
+    perf: PerfArgs,
+}
+
+#[derive(clap::Args, Debug)]
+struct PerfSwitchArgs {
+    /// The terminals (the mock only).
+    #[arg(long)]
+    terminals: Option<DrivenTerminals>,
+    /// Which lanes to cycle.
+    #[arg(long, required = true)]
+    mode: Option<SwitchMode>,
+    /// Switches to time.
+    #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=200))]
+    switches: Option<usize>,
+    #[command(flatten)]
+    perf: PerfArgs,
+}
+
+#[derive(clap::Args, Debug)]
+struct PerfResizeArgs {
+    /// The terminals (the mock only).
+    #[arg(long)]
+    terminals: Option<DrivenTerminals>,
+    /// Window resizes to time.
+    #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=200))]
+    steps: Option<usize>,
+    /// Hidden panes redrawing meanwhile.
+    #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=MAX_LOAD_PANES as u64))]
+    load_panes: Option<usize>,
     #[command(flatten)]
     perf: PerfArgs,
 }
@@ -1089,9 +1388,22 @@ struct PerfTypingArgs {
     /// How keys are sent.
     #[arg(long)]
     injector: Option<InjectorChoice>,
-    /// Extra panes printing output meanwhile (isolated-patched only).
+    /// Extra panes printing output meanwhile.
     #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=MAX_LOAD_PANES as u64))]
     load_panes: Option<usize>,
+    /// What the typed pane shows (the mock only).
+    #[arg(long)]
+    screen: Option<ScreenChoice>,
+    /// Park the pointer over the dense screen before the first key.
+    #[arg(long)]
+    pointer_over_pane: bool,
+    /// What runs in the typed pane (fake-redraw: isolated-patched only).
+    #[arg(long)]
+    pane_agent: Option<PaneAgent>,
+    /// The load beside the run, written to the report as env.load_profile (1 to 40
+    /// characters of a-z, 0-9, ':', '.', '_', '-').
+    #[arg(long, value_parser = load_label)]
+    load_label: Option<String>,
     #[command(flatten)]
     driven: DrivenArgs,
 }
@@ -1167,6 +1479,23 @@ impl Cli {
                 PerfKind::Startup(a) => {
                     o.run = Run::Measure(Measure::Startup);
                     o.all_surfaces = a.all_surfaces;
+                    o.herdr_patched_bin = a.herdr_patched_bin;
+                    a.perf.apply(&mut o);
+                }
+                PerfKind::SessionStart(a) => {
+                    o.run = Run::Measure(Measure::SessionStart);
+                    o.terminals = TerminalsChoice::Managed;
+                    o.launches = a.launches.unwrap_or(DEFAULT_LAUNCHES);
+                    o.smoke_lane = a.lane;
+                    o.herdr_patched_bin = a.herdr_patched_bin;
+                    a.perf.apply(&mut o);
+                }
+                PerfKind::Resume(a) => {
+                    o.run = Run::Measure(Measure::Resume);
+                    o.terminals = TerminalsChoice::Managed;
+                    o.resume_phase = a.phase;
+                    o.sessions = a.sessions.unwrap_or(DEFAULT_SESSIONS);
+                    o.herdr_patched_bin = a.herdr_patched_bin;
                     a.perf.apply(&mut o);
                 }
                 PerfKind::Live(a) => {
@@ -1174,6 +1503,40 @@ impl Cli {
                     if let Some(s) = a.seconds {
                         o.seconds = s;
                     }
+                    if let Some(t) = a.terminals {
+                        o.terminals = t.choice()?;
+                    }
+                    o.herdr_patched_bin = a.herdr_patched_bin;
+                    o.flood_panes = a.flood_panes.unwrap_or(0);
+                    if let Some(s) = a.sample_secs {
+                        o.sample_secs = s;
+                    }
+                    a.perf.apply(&mut o);
+                }
+                PerfKind::Switch(a) => {
+                    o.run = Run::Measure(Measure::Switch);
+                    if let Some(t) = a.terminals {
+                        o.terminals = t.choice()?;
+                    }
+                    o.switch_mode = a.mode;
+                    if let Some(n) = a.switches {
+                        o.switches = n;
+                    }
+                    a.perf.apply(&mut o);
+                }
+                PerfKind::RailScroll(a) => {
+                    o.run = Run::Measure(Measure::RailScroll);
+                    a.apply(&mut o);
+                }
+                PerfKind::Resize(a) => {
+                    o.run = Run::Measure(Measure::Resize);
+                    if let Some(t) = a.terminals {
+                        o.terminals = t.choice()?;
+                    }
+                    if let Some(n) = a.steps {
+                        o.steps = n;
+                    }
+                    o.load_panes = a.load_panes.unwrap_or(0);
                     a.perf.apply(&mut o);
                 }
                 PerfKind::Drag(a) => {
@@ -1198,6 +1561,10 @@ impl Cli {
                     o.runs = a.runs;
                     o.injector = a.injector;
                     o.load_panes = a.load_panes.unwrap_or(0);
+                    o.screen = a.screen.unwrap_or_default();
+                    o.pointer_over_pane = a.pointer_over_pane;
+                    o.pane_agent = a.pane_agent.unwrap_or_default();
+                    o.load_label = a.load_label;
                     a.driven.apply(&mut o);
                 }
             },
@@ -1275,9 +1642,12 @@ pub fn parse_args(args: &[String]) -> Result<Options, CliError> {
 
 /// The rules between flags that the command tree doesn't already keep apart.
 fn check(o: Options) -> Result<Options, String> {
-    // A plain run may be on a home, whose terminal server the pin runs.
+    // A plain run may be on a home, whose terminal server the pin runs; so may a perf run on
+    // a home.
+    let home_perf = matches!(o.run, Run::Measure(_)) && o.takes_home();
     if o.herdr_patched_bin.is_some()
         && o.run != Run::Demo
+        && !home_perf
         && !matches!(
             o.terminals,
             TerminalsChoice::IsolatedPatched | TerminalsChoice::Managed
@@ -1289,9 +1659,35 @@ fn check(o: Options) -> Result<Options, String> {
                 .into(),
         );
     }
-    // Extra panes printing output only ever run on the private server.
-    if o.load_panes > 0 && o.terminals != TerminalsChoice::IsolatedPatched {
-        return Err("--load-panes goes with --terminals isolated-patched".into());
+    // Extra panes print through the mock's own stream, or run a loop on the private server.
+    if o.load_panes > 0
+        && !matches!(
+            o.terminals,
+            TerminalsChoice::Mock | TerminalsChoice::IsolatedPatched
+        )
+    {
+        return Err("--load-panes goes with --terminals mock or isolated-patched".into());
+    }
+    // The dense screens are pushed into the mock's stream.
+    if o.screen != ScreenChoice::Normal && o.terminals != TerminalsChoice::Mock {
+        return Err("--screen dense and dense-stream need --terminals mock".into());
+    }
+    // The fake agent is launched from the private server's shell pane.
+    if o.pane_agent == PaneAgent::FakeRedraw && o.terminals != TerminalsChoice::IsolatedPatched {
+        return Err("--pane-agent fake-redraw goes with --terminals isolated-patched".into());
+    }
+    if o.pointer_over_pane && o.screen == ScreenChoice::Normal {
+        return Err("--pointer-over-pane needs --screen dense or dense-stream".into());
+    }
+    if matches!(
+        o.measure(),
+        Some(Measure::Live | Measure::Switch | Measure::RailScroll | Measure::Resize)
+    ) && o.terminals != TerminalsChoice::Mock
+    {
+        return Err("perf live, switch, rail-scroll and resize run on the mock terminals".into());
+    }
+    if o.flood_panes > 0 && o.view() != ViewChoice::Focus {
+        return Err("--flood-panes needs --view focus".into());
     }
     if o.all_surfaces && o.view != Some(ViewChoice::Focus) {
         return Err("--all-surfaces needs --view focus".into());
@@ -1338,6 +1734,24 @@ fn home_rules(o: &Options) -> Result<(), String> {
     if o.session_smoke() && o.home.home_root.is_none() {
         return Err("session-smoke runs on a home: give it --home DIR".into());
     }
+    match o.measure() {
+        Some(Measure::SessionStart) if o.home.home_root.is_none() => {
+            return Err("session-start runs on a home: give it --home DIR".into());
+        }
+        Some(Measure::Resume) if o.home.home_root.is_none() => {
+            return Err("resume runs on a home: give it --home DIR".into());
+        }
+        Some(Measure::Startup | Measure::Live)
+            if o.takes_home() && (o.scenario_given || o.tick_ms_given) =>
+        {
+            return Err(
+                "a home has its own world and no ticker: --scenario and --tick-ms go without \
+                 --home"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
     let demo = o.drag_demo
         || o.pane_demo.is_some()
         || o.board_demo.is_some()
@@ -1352,6 +1766,19 @@ fn home_rules(o: &Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn value_names_are_the_command_line_spellings_reports_use() {
+        assert_eq!(value_name(SwitchMode::Warm), "warm");
+        assert_eq!(value_name(SwitchMode::Cold), "cold");
+        assert_eq!(value_name(PaneAgent::Shell), "shell");
+        assert_eq!(value_name(PaneAgent::FakeRedraw), "fake-redraw");
+        assert_eq!(value_name(ScreenChoice::Normal), "normal");
+        assert_eq!(value_name(ScreenChoice::Dense), "dense");
+        assert_eq!(value_name(ScreenChoice::DenseStream), "dense-stream");
+        assert_eq!(value_name(InjectorChoice::Hires), "hires");
+        assert_eq!(value_name(InjectorChoice::Gpui), "gpui");
+    }
     use keitora_core::run::{AgentDiscovery, PaneEnv};
     use keitora_terminal::opener::OpenerKind;
 
@@ -1457,8 +1884,8 @@ mod tests {
         }
     }
 
-    /// The session smoke and a screenshot given `--home` run on a home; the demo, the perf
-    /// runs, the smoke and a screenshot without it show the demo data.
+    /// The session smoke and a screenshot given `--home` run on a home; the demo, the
+    /// smoke and a screenshot without it show the demo data (the perf runs: below).
     #[test]
     fn only_the_app_the_session_smoke_and_a_home_screenshot_take_a_home() {
         let takes = |a: &[&str]| parse(a).unwrap().takes_home();
@@ -1471,8 +1898,228 @@ mod tests {
         assert!(takes(&["session-smoke", "--home", "D:/th"]));
         assert!(takes(&["screenshot", "a.png", "--home", "D:/th"]));
         assert!(!takes(&["screenshot", "a.png"]));
-        assert!(!takes(&["perf", "live", "--home", "D:/th"]));
         assert!(!takes(&["smoke", "--home", "D:/th"]));
+    }
+
+    #[test]
+    fn takes_home_true_for_startup_live_session_start_resume_with_home() {
+        let takes = |a: &[&str]| parse(a).unwrap().takes_home();
+        assert!(takes(&["perf", "startup", "--home", "D:/th"]));
+        assert!(takes(&[
+            "perf", "startup", "--view", "focus", "--home", "D:/th"
+        ]));
+        assert!(takes(&["perf", "live", "--home", "D:/th"]));
+        assert!(takes(&["perf", "session-start", "--home", "D:/th"]));
+        assert!(takes(&[
+            "perf", "resume", "--phase", "seed", "--home", "D:/th"
+        ]));
+        assert!(takes(&[
+            "perf", "resume", "--phase", "boot", "--home", "D:/th"
+        ]));
+        // After the subcommand's own flags, as keitora-perf passes it.
+        assert!(takes(&[
+            "perf",
+            "live",
+            "--view",
+            "rail",
+            "--seconds",
+            "10",
+            "--home",
+            "D:/th"
+        ]));
+    }
+
+    #[test]
+    fn takes_home_false_without_home() {
+        let takes = |a: &[&str]| parse(a).unwrap().takes_home();
+        assert!(!takes(&["perf", "startup"]));
+        assert!(!takes(&["perf", "live"]));
+        assert!(!takes(&["perf", "startup", "--view", "focus"]));
+    }
+
+    /// Drag, board, diff and typing keep their Demo world: a `--home` is ignored, and the
+    /// suites' scenario checks catch a run that meant a home.
+    #[test]
+    fn takes_home_false_for_drag_board_diff_typing() {
+        let takes = |a: &[&str]| parse(a).unwrap().takes_home();
+        assert!(!takes(&["perf", "drag", "--home", "D:/th"]));
+        assert!(!takes(&["perf", "board", "--home", "D:/th"]));
+        assert!(!takes(&["perf", "diff", "--home", "D:/th"]));
+        assert!(!takes(&["perf", "typing", "--home", "D:/th"]));
+    }
+
+    #[test]
+    fn home_refuses_scenario_and_tick_ms() {
+        for bad in [
+            &["perf", "startup", "--home", "D:/th", "--scenario", "large"][..],
+            &["perf", "startup", "--home", "D:/th", "--tick-ms", "250"],
+            &["perf", "live", "--home", "D:/th", "--scenario", "normal"],
+            &["perf", "live", "--home", "D:/th", "--tick-ms", "0"],
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.contains("own world and no ticker"), "{bad:?}: {e}");
+        }
+        // Without a home they stay the mock's; with one, --expanded is still allowed.
+        assert!(parse(&["perf", "live", "--scenario", "large", "--tick-ms", "250"]).is_ok());
+        let o = parse(&[
+            "perf",
+            "startup",
+            "--home",
+            "D:/th",
+            "--expanded",
+            "proj-01,proj-02",
+        ])
+        .unwrap();
+        assert_eq!(
+            o.expanded,
+            Some(vec!["proj-01".to_string(), "proj-02".to_string()])
+        );
+        // The pin for a home's server goes with a home's perf run.
+        let o = parse(&[
+            "perf",
+            "startup",
+            "--view",
+            "focus",
+            "--home",
+            "D:/th",
+            "--herdr-patched-bin",
+            "D:/x/h.exe",
+        ])
+        .unwrap();
+        assert_eq!(o.home.herdr_bin, Some(PathBuf::from("D:/x/h.exe")));
+        assert!(parse(&["perf", "startup", "--herdr-patched-bin", "D:/x/h.exe"]).is_err());
+    }
+
+    #[test]
+    fn session_start_and_resume_without_home_refused() {
+        let e = parse(&["perf", "session-start"]).unwrap_err();
+        assert!(e.contains("session-start runs on a home"), "{e}");
+        let e = parse(&["perf", "resume", "--phase", "boot"]).unwrap_err();
+        assert!(e.contains("resume runs on a home"), "{e}");
+    }
+
+    #[test]
+    fn session_start_and_resume_need_focus_view() {
+        for view in ["rail", "board", "grid"] {
+            for run in [
+                &["perf", "session-start", "--home", "D:/th"][..],
+                &["perf", "resume", "--phase", "seed", "--home", "D:/th"],
+            ] {
+                let mut a = run.to_vec();
+                a.extend(["--view", view]);
+                let e = parse(&a).unwrap_err();
+                assert!(e.contains("measure the focus view"), "{a:?}: {e}");
+            }
+        }
+        let o = parse(&["perf", "session-start", "--home", "D:/th"]).unwrap();
+        assert!(o.measuring(Measure::SessionStart));
+        assert_eq!(o.view(), ViewChoice::Focus);
+        assert_eq!(o.terminals, TerminalsChoice::Managed);
+        let o = parse(&["perf", "resume", "--phase", "boot", "--home", "D:/th"]).unwrap();
+        assert!(o.measuring(Measure::Resume));
+        assert_eq!(o.view(), ViewChoice::Focus);
+        assert!(parse(&[
+            "perf",
+            "session-start",
+            "--home",
+            "D:/th",
+            "--view",
+            "focus"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn resume_phase_is_required_and_sessions_range() {
+        assert!(parse(&["perf", "resume", "--home", "D:/th"]).is_err());
+        assert!(parse(&["perf", "resume", "--home", "D:/th", "--phase", "later"]).is_err());
+        let o = parse(&["perf", "resume", "--home", "D:/th", "--phase", "seed"]).unwrap();
+        assert_eq!(o.resume_phase, Some(ResumePhase::Seed));
+        assert_eq!(o.sessions, DEFAULT_SESSIONS);
+        assert_eq!(DEFAULT_SESSIONS, 12);
+        for (n, ok) in [("0", false), ("1", true), ("24", true), ("25", false)] {
+            let r = parse(&[
+                "perf",
+                "resume",
+                "--home",
+                "D:/th",
+                "--phase",
+                "boot",
+                "--sessions",
+                n,
+            ]);
+            assert_eq!(r.is_ok(), ok, "{n}");
+        }
+    }
+
+    #[test]
+    fn launches_range_1_to_10() {
+        let o = parse(&["perf", "session-start", "--home", "D:/th"]).unwrap();
+        assert_eq!(o.launches, DEFAULT_LAUNCHES);
+        assert_eq!(DEFAULT_LAUNCHES, 5);
+        for (n, ok) in [("0", false), ("1", true), ("10", true), ("11", false)] {
+            let r = parse(&["perf", "session-start", "--home", "D:/th", "--launches", n]);
+            assert_eq!(r.is_ok(), ok, "{n}");
+        }
+        let o = parse(&[
+            "perf",
+            "session-start",
+            "--home",
+            "D:/th",
+            "--launches",
+            "3",
+            "--lane",
+            "proj-01/wt-1",
+        ])
+        .unwrap();
+        assert_eq!(o.launches, 3);
+        assert_eq!(
+            o.smoke_lane,
+            Some(("proj-01".to_string(), "wt-1".to_string()))
+        );
+    }
+
+    /// The scale-home suites' lines, as the perf runner sends them (its suite args, then
+    /// `--home`, the fork binary and the report).
+    #[test]
+    fn the_scale_home_command_lines_parse() {
+        let all = "proj-01,proj-02,proj-03,proj-04,proj-05,proj-06,proj-07,proj-08,proj-09,\
+                   proj-10,proj-11";
+        let runs: [&[&str]; 6] = [
+            &["perf", "startup", "--view", "rail", "--expanded", all],
+            &["perf", "startup", "--view", "focus", "--expanded", all],
+            &[
+                "perf",
+                "live",
+                "--view",
+                "rail",
+                "--expanded",
+                all,
+                "--seconds",
+                "10",
+            ],
+            &["perf", "session-start", "--launches", "5"],
+            &["perf", "resume", "--phase", "seed", "--sessions", "12"],
+            &["perf", "resume", "--phase", "boot", "--sessions", "12"],
+        ];
+        for run in runs {
+            let mut a = run.to_vec();
+            a.extend([
+                "--home",
+                "D:/scratch/scale-home",
+                "--herdr-patched-bin",
+                "D:/x/keitora-herdr.exe",
+                "--perf-out",
+                "report.json",
+            ]);
+            let o = parse(&a).unwrap_or_else(|e| panic!("{run:?}: {e}"));
+            assert!(o.takes_home(), "{run:?}");
+            assert!(o.measures(), "{run:?}");
+            assert_eq!(
+                o.home.herdr_bin,
+                Some(PathBuf::from("D:/x/keitora-herdr.exe"))
+            );
+        }
     }
 
     /// A screenshot of a home poses no demo: the demos pose the demo data.
@@ -1529,7 +2176,7 @@ mod tests {
     /// with the `--perf-out` it appends, parse as the runs they name.
     #[test]
     fn the_perf_runner_s_command_lines_parse() {
-        let runs: [&[&str]; 9] = [
+        let runs: [&[&str]; 14] = [
             &["perf", "startup", "--view", "rail", "--scenario", "large"],
             &[
                 "perf",
@@ -1581,6 +2228,63 @@ mod tests {
             &["perf", "diff", "--scenario", "large"],
             &["perf", "drag", "--view", "rail", "--scenario", "large"],
             &["smoke", "--terminals", "mock"],
+            &[
+                "perf",
+                "switch",
+                "--view",
+                "focus",
+                "--terminals",
+                "mock",
+                "--scenario",
+                "scale",
+                "--mode",
+                "cold",
+                "--switches",
+                "40",
+            ],
+            &[
+                "perf",
+                "rail-scroll",
+                "--view",
+                "rail",
+                "--scenario",
+                "scale",
+            ],
+            &[
+                "perf",
+                "resize",
+                "--view",
+                "focus",
+                "--terminals",
+                "mock",
+                "--load-panes",
+                "3",
+                "--steps",
+                "30",
+            ],
+            &[
+                "perf",
+                "typing",
+                "--terminals",
+                "mock",
+                "--screen",
+                "dense-stream",
+                "--pointer-over-pane",
+                "--font-size",
+                "8",
+            ],
+            &[
+                "perf",
+                "live",
+                "--view",
+                "focus",
+                "--terminals",
+                "mock",
+                "--flood-panes",
+                "1",
+                "--sample-secs",
+                "15",
+            ],
         ];
         for run in runs {
             let mut a = run.to_vec();
@@ -1679,7 +2383,7 @@ mod tests {
     #[test]
     fn only_the_measured_runs_and_the_smoke_are_unthrottled() {
         type Set = fn(&mut Options);
-        let cases: [(bool, Set); 9] = [
+        let cases: [(bool, Set); 12] = [
             (false, |_| {}),
             (false, |o| o.terminals = TerminalsChoice::IsolatedPatched),
             (false, |o| o.run = Run::Screenshot("a.png".into())),
@@ -1689,6 +2393,9 @@ mod tests {
             (true, |o| o.run = Run::Measure(Measure::Startup)),
             (true, |o| o.run = Run::Measure(Measure::Board)),
             (true, |o| o.run = Run::Measure(Measure::Typing)),
+            (true, |o| o.run = Run::Measure(Measure::Switch)),
+            (true, |o| o.run = Run::Measure(Measure::RailScroll)),
+            (true, |o| o.run = Run::Measure(Measure::Resize)),
         ];
         for (want, set) in cases {
             let mut o = Options::default();
@@ -2166,8 +2873,6 @@ mod tests {
             ],
             &["screenshot", "a.png", "--herdr-patched-bin", "herdr.exe"],
             &["--terminals", "isolated-patched", "--load-panes", "1"],
-            &["perf", "typing", "--terminals", "mock", "--load-panes", "1"],
-            &["perf", "typing", "--load-panes", "1"],
             &[
                 "perf",
                 "typing",
@@ -2658,11 +3363,249 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pane_agent_requires_isolated_terminals() {
+        let o = parse(&["perf", "typing"]).unwrap();
+        assert_eq!(o.pane_agent, PaneAgent::Shell);
+        let o = parse(&[
+            "perf",
+            "typing",
+            "--terminals",
+            "isolated-patched",
+            "--pane-agent",
+            "fake-redraw",
+        ])
+        .unwrap();
+        assert_eq!(o.pane_agent, PaneAgent::FakeRedraw);
+        // `shell` is the default and goes anywhere.
+        assert!(parse(&["perf", "typing", "--pane-agent", "shell"]).is_ok());
+        for a in [
+            &["perf", "typing", "--pane-agent", "fake-redraw"][..],
+            &[
+                "perf",
+                "typing",
+                "--terminals",
+                "mock",
+                "--pane-agent",
+                "fake-redraw",
+            ],
+        ] {
+            let e = parse(a).unwrap_err();
+            assert!(e.contains("--terminals isolated-patched"), "{e}");
+        }
+        assert!(parse(&["perf", "typing", "--pane-agent", "codex"]).is_err());
+        // Only on the typing run.
+        assert!(parse(&["smoke", "--pane-agent", "shell"]).is_err());
+    }
+
+    #[test]
+    fn load_label_validation() {
+        for good in ["cpu:16", "churn:100", "mem:1.5", "io", "mixed", "a_b-c.d"] {
+            assert_eq!(load_label(good).as_deref(), Ok(good), "{good}");
+        }
+        assert!(load_label(&"a".repeat(MAX_LOAD_LABEL)).is_ok());
+        for bad in [
+            "",
+            "CPU:16",
+            "cpu 16",
+            "cpu/16",
+            "mém",
+            &"a".repeat(MAX_LOAD_LABEL + 1),
+        ] {
+            assert!(load_label(bad).is_err(), "{bad:?}");
+        }
+        let o = parse(&["perf", "typing", "--load-label", "cpu:16"]).unwrap();
+        assert_eq!(o.load_label.as_deref(), Some("cpu:16"));
+        assert_eq!(parse(&["perf", "typing"]).unwrap().load_label, None);
+        assert!(parse(&["perf", "typing", "--load-label", "Bad"]).is_err());
+        assert!(parse(&["perf", "live", "--load-label", "io"]).is_err());
+    }
+
+    #[test]
+    fn cli_load_panes_accepts_mock() {
+        let o = parse(&["perf", "typing", "--terminals", "mock", "--load-panes", "1"]).unwrap();
+        assert_eq!((o.terminals, o.load_panes), (TerminalsChoice::Mock, 1));
+        // The mock is the default terminals.
+        assert_eq!(
+            parse(&["perf", "typing", "--load-panes", "3"])
+                .unwrap()
+                .load_panes,
+            3
+        );
+        let o = parse(&["perf", "resize", "--load-panes", "2"]).unwrap();
+        assert_eq!(o.load_panes, 2);
+        assert!(parse(&["perf", "typing", "--load-panes", "4"]).is_err());
+        assert!(parse(&["perf", "resize", "--load-panes", "4"]).is_err());
+        // Still not on a plain run or the smoke.
+        assert!(parse(&["--load-panes", "1"]).is_err());
+        assert!(parse(&["smoke", "--load-panes", "1"]).is_err());
+    }
+
+    #[test]
+    fn cli_screen_flags_and_pointer_rule() {
+        let o = parse(&["perf", "typing"]).unwrap();
+        assert_eq!(
+            (o.screen, o.pointer_over_pane),
+            (ScreenChoice::Normal, false)
+        );
+        let o = parse(&["perf", "typing", "--screen", "dense"]).unwrap();
+        assert_eq!(o.screen, ScreenChoice::Dense);
+        let o = parse(&[
+            "perf",
+            "typing",
+            "--screen",
+            "dense-stream",
+            "--pointer-over-pane",
+        ])
+        .unwrap();
+        assert_eq!(
+            (o.screen, o.pointer_over_pane),
+            (ScreenChoice::DenseStream, true)
+        );
+        assert!(parse(&["perf", "typing", "--screen", "dense", "--pointer-over-pane"]).is_ok());
+        // The pointer needs a dense screen to rest on.
+        let e = parse(&["perf", "typing", "--pointer-over-pane"]).unwrap_err();
+        assert!(
+            e.contains("--pointer-over-pane needs --screen dense"),
+            "{e}"
+        );
+        let e = parse(&[
+            "perf",
+            "typing",
+            "--screen",
+            "normal",
+            "--pointer-over-pane",
+        ])
+        .unwrap_err();
+        assert!(e.contains("--screen dense"), "{e}");
+        // The dense screens are the mock's.
+        assert!(parse(&[
+            "perf",
+            "typing",
+            "--terminals",
+            "isolated-patched",
+            "--screen",
+            "dense"
+        ])
+        .is_err());
+        assert!(parse(&["perf", "typing", "--screen", "sparse"]).is_err());
+        assert!(parse(&["smoke", "--screen", "dense"]).is_err());
+    }
+
+    #[test]
+    fn cli_measure_variants_and_refusals() {
+        let o = parse(&["perf", "switch", "--mode", "warm"]).unwrap();
+        assert!(o.measuring(Measure::Switch));
+        assert_eq!(o.switch_mode, Some(SwitchMode::Warm));
+        assert_eq!(
+            (o.switches, o.view()),
+            (DEFAULT_SWITCHES, ViewChoice::Focus)
+        );
+        let o = parse(&["perf", "switch", "--mode", "cold", "--switches", "8"]).unwrap();
+        assert_eq!((o.switch_mode, o.switches), (Some(SwitchMode::Cold), 8));
+        // The mode is required; the switches are bounded.
+        assert!(parse(&["perf", "switch"]).is_err());
+        assert!(parse(&["perf", "switch", "--mode", "hot"]).is_err());
+        assert!(parse(&["perf", "switch", "--mode", "warm", "--switches", "0"]).is_err());
+        assert!(parse(&["perf", "switch", "--mode", "warm", "--switches", "201"]).is_err());
+        let o = parse(&["perf", "rail-scroll"]).unwrap();
+        assert!(o.measuring(Measure::RailScroll));
+        assert_eq!(o.view(), ViewChoice::Rail);
+        let o = parse(&["perf", "resize"]).unwrap();
+        assert!(o.measuring(Measure::Resize));
+        assert_eq!((o.steps, o.view()), (DEFAULT_STEPS, ViewChoice::Focus));
+        assert_eq!(parse(&["perf", "resize", "--steps", "5"]).unwrap().steps, 5);
+        assert!(parse(&["perf", "resize", "--steps", "0"]).is_err());
+        // The focus-only runs refuse another view; the rail scroll refuses all but the rail.
+        for bad in [
+            &["perf", "switch", "--mode", "warm", "--view", "rail"][..],
+            &["perf", "switch", "--mode", "warm", "--view", "grid"],
+            &["perf", "resize", "--view", "rail"],
+            &["perf", "resize", "--view", "board"],
+            &["perf", "rail-scroll", "--view", "focus"],
+            &["perf", "rail-scroll", "--view", "grid"],
+            &["perf", "rail-scroll", "--view", "board"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse(&["perf", "rail-scroll", "--view", "rail"]).is_ok());
+        // They, and the live run, run on the mock terminals only.
+        for bad in [
+            &[
+                "perf",
+                "switch",
+                "--mode",
+                "warm",
+                "--terminals",
+                "isolated-patched",
+            ][..],
+            &["perf", "resize", "--terminals", "isolated-patched"],
+            &["perf", "live", "--terminals", "isolated-patched"],
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.contains("mock terminals"), "{bad:?}: {e}");
+        }
+        assert!(parse(&["perf", "rail-scroll", "--terminals", "mock"]).is_err());
+        // The soak's flood: the focus view only, bounded, with its sample interval.
+        let o = parse(&[
+            "perf",
+            "live",
+            "--view",
+            "focus",
+            "--flood-panes",
+            "1",
+            "--sample-secs",
+            "5",
+        ])
+        .unwrap();
+        assert_eq!((o.flood_panes, o.sample_secs), (1, 5));
+        assert_eq!(
+            parse(&["perf", "live"]).unwrap().sample_secs,
+            DEFAULT_SAMPLE_SECS
+        );
+        assert!(parse(&["perf", "live", "--flood-panes", "1"]).is_err());
+        assert!(parse(&["perf", "live", "--view", "focus", "--flood-panes", "4"]).is_err());
+        assert!(parse(&["perf", "live", "--sample-secs", "0"]).is_err());
+        assert!(parse(&["perf", "live", "--sample-secs", "61"]).is_err());
+    }
+
     /// Every flag the perf runner (`tools/keitora-perf/src/suites.rs`) forwards is one the
     /// harness takes, on the commands it forwards it to.
     #[test]
     fn the_perf_runner_flags_are_all_accepted() {
-        let lines: [(&str, &[&str]); 11] = [
+        let lines: [(&str, &[&str]); 24] = [
+            (
+                "--launches",
+                &[
+                    "perf",
+                    "session-start",
+                    "--home",
+                    "D:/th",
+                    "--launches",
+                    "5",
+                ],
+            ),
+            (
+                "--phase",
+                &["perf", "resume", "--home", "D:/th", "--phase", "seed"],
+            ),
+            (
+                "--sessions",
+                &[
+                    "perf",
+                    "resume",
+                    "--home",
+                    "D:/th",
+                    "--phase",
+                    "boot",
+                    "--sessions",
+                    "12",
+                ],
+            ),
+            (
+                "--home",
+                &["perf", "live", "--view", "rail", "--home", "D:/th"],
+            ),
             (
                 "--all-surfaces",
                 &["perf", "startup", "--view", "focus", "--all-surfaces"],
@@ -2687,6 +3630,30 @@ mod tests {
                 ],
             ),
             ("--perf-out", &["smoke", "--perf-out", "report.json"]),
+            ("--load-panes", &["perf", "typing", "--load-panes", "3"]),
+            ("--screen", &["perf", "typing", "--screen", "dense"]),
+            (
+                "--pointer-over-pane",
+                &[
+                    "perf",
+                    "typing",
+                    "--screen",
+                    "dense-stream",
+                    "--pointer-over-pane",
+                ],
+            ),
+            ("--mode", &["perf", "switch", "--mode", "cold"]),
+            (
+                "--switches",
+                &["perf", "switch", "--mode", "warm", "--switches", "40"],
+            ),
+            ("--steps", &["perf", "resize", "--steps", "30"]),
+            (
+                "--flood-panes",
+                &["perf", "live", "--view", "focus", "--flood-panes", "1"],
+            ),
+            ("--sample-secs", &["perf", "live", "--sample-secs", "15"]),
+            ("--font-size", &["perf", "typing", "--font-size", "8"]),
         ];
         for (flag, line) in lines {
             assert!(line.contains(&flag), "{flag}");

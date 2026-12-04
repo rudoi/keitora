@@ -69,6 +69,8 @@ mod perf_overlay;
 mod present;
 #[cfg(any(test, feature = "perf"))]
 mod proc_stats;
+#[cfg(feature = "perf")]
+mod process_metrics;
 mod rail;
 mod rail_controller;
 mod relaunch;

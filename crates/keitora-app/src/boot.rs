@@ -325,6 +325,11 @@ pub fn run_app(
     config: AppConfig,
     scenario: Option<Box<dyn Scenario>>,
 ) -> i32 {
+    // Perf builds: the lower crates' named moments (the home, the server, the status file,
+    // the first compute and poll) land in the startup phases. A stamp is skipped where the
+    // process's age can't be read (off Windows), as every startup phase is.
+    #[cfg(feature = "perf")]
+    keitora_probe_counters::stamps::set_sink(Some(crate::startup_phases::stamp));
     let Launch {
         env,
         console,
@@ -676,6 +681,7 @@ pub fn run_app(
                     } else {
                         Live::open(home, opener, host)
                     });
+                    keitora_probe_counters::stamps::stamp("live_open");
                     let source = pane_port.and_then(|port| real.pane_source(port, pane_timer));
                     live_world = Some(Arc::clone(&real));
                     let keitora = real.keitora(app_updates);

@@ -19,6 +19,7 @@ pub mod workflow;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -238,6 +239,8 @@ pub struct ActivityEngine {
     worktrees: Mutex<Option<(Vec<WtRef>, Instant)>>,
     drives: Mutex<DriveCache>,
     ubt: progress::UbtEngine,
+    /// Set by the first [`ActivityEngine::compute`], the one whose two ends are stamped.
+    computed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -255,6 +258,7 @@ impl ActivityEngine {
             worktrees: Mutex::default(),
             drives: Mutex::new(DriveCache::over(stores)),
             ubt,
+            computed: AtomicBool::new(false),
         }
     }
 
@@ -326,7 +330,26 @@ pub fn composite(project: &str, worktree: &str) -> String {
 impl ActivityEngine {
     /// Compute activity for each of `worktrees` this tick. `busy` holds the [`composite`]
     /// keys of the sessions the host reads as busy (they light the working dot).
+    /// The entry and the return of this engine's first compute (the startup one) are
+    /// stamped; later computes are not.
     pub fn compute(&self, worktrees: Vec<WtRef>, busy: &HashSet<String>) -> Vec<WorktreeActivity> {
+        use keitora_probe_counters::stamps;
+        let first = stamps::ACTIVE && !self.computed.swap(true, Ordering::Relaxed);
+        if first {
+            stamps::stamp("activity_compute_start");
+        }
+        let out = self.compute_unstamped(worktrees, busy);
+        if first {
+            stamps::stamp("activity_compute_done");
+        }
+        out
+    }
+
+    fn compute_unstamped(
+        &self,
+        worktrees: Vec<WtRef>,
+        busy: &HashSet<String>,
+    ) -> Vec<WorktreeActivity> {
         let now_ms = workflow::now_ms();
 
         // Read each worktree's branch and workflow state under the slot/cache lock.
@@ -612,6 +635,17 @@ mod tests {
         let same = normalize_either_separator("/Users/me/Proj")
             == normalize_either_separator("/users/me/proj");
         assert_eq!(same, keitora_tasks::path_key::FOLD_CASE);
+    }
+
+    #[test]
+    fn activity_compute_stamps_first_entry_and_return() {
+        use keitora_probe_counters::stamps::with_recorder;
+        let e = engine();
+        let (out, seen) = with_recorder(|| e.compute(Vec::new(), &HashSet::new()));
+        assert!(out.is_empty());
+        assert_eq!(seen, ["activity_compute_start", "activity_compute_done"]);
+        let (_, seen) = with_recorder(|| e.compute(Vec::new(), &HashSet::new()));
+        assert!(seen.is_empty(), "only the first compute is stamped");
     }
 
     #[test]

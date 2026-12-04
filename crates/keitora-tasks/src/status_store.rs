@@ -320,6 +320,7 @@ impl StatusWriter {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Error::Config(format!("cannot create {}: {e}", parent.display())))?;
         }
+        keitora_probe_counters::inc(keitora_probe_counters::Counter::SqliteOpen);
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_millis(1000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;

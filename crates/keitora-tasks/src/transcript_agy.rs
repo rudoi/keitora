@@ -372,6 +372,7 @@ pub mod fixture {
 
     /// A conversation file at `path` holding `rows`.
     pub fn write_conversation(path: &Path, rows: &[Row]) -> rusqlite::Result<()> {
+        keitora_probe_counters::inc(keitora_probe_counters::Counter::SqliteOpen);
         let conn = rusqlite::Connection::open(path)?;
         conn.execute_batch(STEPS_DDL)?;
         for (idx, kind, status, metadata, payload) in rows {

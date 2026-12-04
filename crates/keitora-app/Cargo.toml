@@ -14,6 +14,8 @@ name = "keitora-app"
 path = "src/main.rs"
 
 [features]
+# The opt-in Tracy build: keystroke-path zones (live only when built with ZTRACING=1).
+tracy = ["keitora-probe-counters/tracy", "keitora-stream/tracy"]
 # Only keitora-harness turns these on (it forwards its own `perf` and `screenshot`); the
 # shipping bin never does.
 #
@@ -27,6 +29,8 @@ perf = [
     "windows-sys/Win32_Graphics_Dwm",
     "windows-sys/Win32_System_Performance",
     "dep:keitora-probe",
+    "dep:sysinfo",
+    "keitora-probe-counters/enabled",
 ]
 
 [dependencies]
@@ -41,6 +45,12 @@ keitora-live = { path = "../keitora-live" }
 keitora-terminal = { path = "../keitora-terminal" }
 # The typing probe's measurement core (the perf feature).
 keitora-probe = { path = "../../tools/keitora-probe", optional = true }
+# The counter registry and Tracy zones (no features of its own: the perf feature turns the
+# counters on).
+keitora-probe-counters = { path = "../keitora-probe-counters" }
+# Process CPU time and memory for the perf reports (the perf feature); the same version and
+# features keitora-core uses.
+sysinfo = { version = "0.37", default-features = false, features = ["system"], optional = true }
 # The bundled keitora-herdr build and its discovery.
 keitora-core = { path = "../keitora-core" }
 # The byte stream a terminal pane is fed by.

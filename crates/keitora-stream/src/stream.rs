@@ -578,6 +578,7 @@ impl Shared {
     /// link is ended and that input and everything after it wait for the next
     /// Snapshot, in order.
     fn write_input(&self, link: &Arc<dyn Link>, inputs: impl IntoIterator<Item = Vec<u8>>) {
+        keitora_probe_counters::zone!("keitora.stream_write");
         let mut inputs = inputs.into_iter();
         while let Some(bytes) = inputs.next() {
             if link.send(ClientMsg::Input(bytes.clone())).is_err() {
@@ -950,6 +951,7 @@ impl ByteStream {
     /// budget. When work remains it re-arms the wake itself, so the caller
     /// pumps again on its next wake, never in a loop.
     pub fn pump(&mut self, screen: &mut dyn Screen) -> Pump {
+        keitora_probe_counters::zone!("keitora.stream_pump");
         if let Some(reason) = &self.ended {
             return Pump::Ended(reason.clone());
         }

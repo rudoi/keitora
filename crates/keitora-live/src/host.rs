@@ -217,6 +217,10 @@ impl SessionHost for LiveHost {
             Ensured::Adopted(_) => HostStart::Adopted,
             Ensured::Started(_) => HostStart::Started,
         };
+        keitora_probe_counters::stamps::stamp(match how {
+            HostStart::Adopted => "server_adopted",
+            HostStart::Started => "server_started",
+        });
         let started = ensured.into_started();
         eprintln!(
             "keitora-app: the home's terminal server runs as pid {} ({})",

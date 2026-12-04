@@ -2,6 +2,9 @@
 //! and the render-count tests; and the attention notifications the app posted, for the
 //! home's session run. Plain builds compile them out, so a render costs no atomic
 //! increment there.
+//!
+//! Also the perf reports' `counters` object ([`probe_json`]): the process-wide registry of
+//! backend and paint counters, histograms and gauges (`keitora-probe-counters`).
 
 #[cfg(any(test, feature = "perf"))]
 mod imp {
@@ -67,6 +70,60 @@ mod imp {
 #[cfg(any(test, feature = "perf"))]
 pub use imp::*;
 
+/// The registry now, as a report's `counters` object, with `since` (`"process_start"` or
+/// `"window_start"`) saying when it was last reset. `{"enabled": false}` in a build without
+/// the registry.
+#[cfg(any(test, feature = "perf"))]
+pub fn probe_json(since: &str) -> serde_json::Value {
+    snapshot_json(&keitora_probe_counters::snapshot(), since)
+}
+
+/// [`probe_json`] of a given snapshot. Histogram percentiles are bucket upper bounds
+/// (within a factor of two, never below the truth); `max` is exact.
+#[cfg(any(test, feature = "perf"))]
+fn snapshot_json(s: &keitora_probe_counters::Snapshot, since: &str) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+    if !s.enabled {
+        return json!({ "enabled": false });
+    }
+    let mut m = Map::new();
+    m.insert("enabled".into(), json!(true));
+    m.insert("since".into(), json!(since));
+    for (name, v) in &s.counters {
+        m.insert((*name).into(), json!(v));
+    }
+    for (name, v) in &s.gauges {
+        m.insert((*name).into(), json!(v));
+    }
+    let deliveries = s
+        .counters
+        .iter()
+        .find(|(n, _)| *n == "event_deliveries")
+        .map_or(0, |(_, v)| *v);
+    let peak = s
+        .gauges
+        .iter()
+        .find(|(n, _)| *n == "subscribers_peak")
+        .map_or(0, |(_, v)| *v);
+    let per = deliveries as f64 / peak.max(1) as f64;
+    m.insert(
+        "events_per_subscriber".into(),
+        json!((per * 100.0).round() / 100.0),
+    );
+    let hist: Map<String, Value> = s
+        .hists
+        .iter()
+        .map(|h| {
+            (
+                h.name.to_string(),
+                json!({ "n": h.n, "mean": h.mean_us, "p50": h.p50_us, "p95": h.p95_us, "max": h.max_us }),
+            )
+        })
+        .collect();
+    m.insert("hist".into(), Value::Object(hist));
+    Value::Object(m)
+}
+
 #[cfg(not(any(test, feature = "perf")))]
 #[inline(always)]
 pub fn group_rendered() {}
@@ -82,6 +139,69 @@ pub fn pane_rendered() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keitora_probe_counters::{Counter, Gauge, Hist, Registry};
+
+    #[test]
+    fn probe_json_has_every_key() {
+        let r = Registry::new();
+        r.inc_by(Counter::EventDeliveries, 10);
+        r.set_max(Gauge::SubscribersPeak, 3);
+        r.inc(Counter::LinkRowScan);
+        r.record_us(Hist::WorkerQueueWait, 600);
+        let v = snapshot_json(&r.snapshot(), "window_start");
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["since"], "window_start");
+        for key in [
+            "herdr_spawns",
+            "sqlite_opens",
+            "toml_parses",
+            "dir_reads",
+            "discover_walks",
+            "events_sent",
+            "event_deliveries",
+            "subscribers_peak",
+            "pane_wakes",
+            "rows_painted",
+            "rows_rebuilt",
+            "glyphs_painted",
+            "link_row_scans",
+        ] {
+            assert!(v[key].is_u64(), "{key}: {v}");
+        }
+        assert_eq!(v["link_row_scans"], 1);
+        // 10 / 3, to two decimals.
+        assert_eq!(v["events_per_subscriber"], 3.33);
+        for h in ["worker_queue_wait_us", "pump_visible_us", "pump_hidden_us"] {
+            for k in ["n", "mean", "p50", "p95", "max"] {
+                assert!(v["hist"][h][k].is_u64(), "{h}.{k}: {v}");
+            }
+        }
+        assert_eq!(v["hist"]["worker_queue_wait_us"]["max"], 600);
+        // No subscribers yet: divided by one, not by zero.
+        assert_eq!(
+            snapshot_json(&Registry::new().snapshot(), "process_start")["events_per_subscriber"],
+            0.0
+        );
+    }
+
+    #[test]
+    fn probe_json_disabled_shape() {
+        let off = keitora_probe_counters::Snapshot {
+            enabled: false,
+            counters: Vec::new(),
+            gauges: Vec::new(),
+            hists: Vec::new(),
+        };
+        assert_eq!(
+            snapshot_json(&off, "process_start"),
+            serde_json::json!({ "enabled": false })
+        );
+        // The live object says whether this build has the registry.
+        assert_eq!(
+            probe_json("process_start")["enabled"],
+            keitora_probe_counters::ENABLED
+        );
+    }
 
     #[test]
     fn renders_count_up() {

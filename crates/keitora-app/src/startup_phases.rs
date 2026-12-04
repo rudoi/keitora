@@ -64,10 +64,15 @@ mod imp {
     /// Stamp `name` now. A name already stamped returns before reading the clock, so a
     /// stamp in a render costs a lock and a short scan after its first time.
     pub fn stamp(name: &'static str) {
-        if PHASES.lock().is_ok_and(|p| p.has(name)) {
+        let Ok(mut p) = PHASES.lock() else {
+            return;
+        };
+        if p.has(name) {
             return;
         }
-        stamp_at(name, proc_stats::since_start());
+        if let Some(age) = proc_stats::since_start() {
+            p.record(name, age);
+        }
     }
 
     /// Stamp the first render of the window's root view, whichever view is the root (the
@@ -81,6 +86,18 @@ mod imp {
         }
         DONE.store(true, Ordering::Relaxed);
         stamp("first_root_render");
+    }
+
+    /// What opening the status file cost the thread that opened it: its end stamp minus its
+    /// start stamp in `phases` (a `startup.phases` object), in milliseconds. `None` unless
+    /// both stamps are there.
+    pub fn status_publisher_open_ms(phases: &Value) -> Option<f64> {
+        let at = |k: &str| phases.get(k).and_then(Value::as_f64);
+        let (start, end) = (
+            at("status_publisher_open_start")?,
+            at("status_publisher_open")?,
+        );
+        Some(((end - start) * 1000.0).round() / 1000.0)
     }
 
     /// Every stamp so far, as `startup.phases` reports them.
@@ -136,6 +153,21 @@ mod tests {
         assert_eq!(first.is_number(), clock_reads(), "{first}");
         stamp_first_root_render();
         assert_eq!(json()["first_root_render"], first);
+    }
+
+    #[test]
+    fn startup_status_publisher_open_ms_derived_only_when_both_stamps_exist() {
+        let both = serde_json::json!({
+            "main": 1.0,
+            "status_publisher_open_start": 40.25,
+            "status_publisher_open": 52.5,
+        });
+        assert_eq!(status_publisher_open_ms(&both), Some(12.25));
+        let start_only = serde_json::json!({ "status_publisher_open_start": 40.0 });
+        assert_eq!(status_publisher_open_ms(&start_only), None);
+        let end_only = serde_json::json!({ "status_publisher_open": 40.0 });
+        assert_eq!(status_publisher_open_ms(&end_only), None);
+        assert_eq!(status_publisher_open_ms(&serde_json::json!({})), None);
     }
 
     #[test]

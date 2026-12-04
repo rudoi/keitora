@@ -99,13 +99,19 @@ mod at {
 type Stamp = fn(&Joined) -> Option<Instant>;
 
 /// Every hop: `ui_<from>_to_<to>` (no dots: the harness splits paths on them).
-const HOPS: [(&str, Stamp, Stamp); 14] = [
+const HOPS: [(&str, Stamp, Stamp); 15] = [
     ("ui_read_to_wake", at::read, at::wake),
     ("ui_wake_to_applied", at::wake, at::applied),
     ("ui_applied_to_render", at::applied, at::render),
     ("ui_render_to_prepaint", at::render, at::prepaint_start),
     ("ui_prepaint", at::prepaint_start, at::prepaint_end),
     ("ui_prepaint_to_paint_end", at::prepaint_end, at::paint_end),
+    // The terminal element's whole paint: row shaping through the last glyph.
+    (
+        "ui_prepaint_start_to_paint_end",
+        at::prepaint_start,
+        at::paint_end,
+    ),
     ("ui_paint_end_to_presented", at::paint_end, at::presented),
     ("ui_render_to_presented", at::render, at::presented),
     ("ui_presented_to_painted", at::presented, at::painted),
@@ -302,6 +308,7 @@ mod tests {
         assert_eq!(one("ui_render_to_prepaint"), vec![1.0]);
         assert_eq!(one("ui_prepaint"), vec![1.0]);
         assert_eq!(one("ui_prepaint_to_paint_end"), vec![1.0]);
+        assert_eq!(one("ui_prepaint_start_to_paint_end"), vec![2.0]);
         assert_eq!(one("ui_paint_end_to_presented"), vec![1.0]);
         assert_eq!(one("ui_render_to_presented"), vec![4.0]);
         assert_eq!(one("ui_presented_to_painted"), vec![6.0]);
@@ -311,6 +318,21 @@ mod tests {
         assert_eq!(one("ui_presented_to_target"), vec![6.0]);
         assert_eq!(one("ui_read_to_target"), vec![20.0]);
         assert_eq!(one("ui_line_misses"), vec![1.0]);
+    }
+
+    #[test]
+    fn hops_array_has_15_entries_and_new_hop_named() {
+        assert_eq!(HOPS.len(), 15);
+        let names: Vec<&str> = HOPS.iter().map(|(n, _, _)| *n).collect();
+        assert!(names.contains(&"ui_prepaint_start_to_paint_end"));
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len());
+        // No dots: the harness splits metric paths on them.
+        assert!(names
+            .iter()
+            .all(|n| n.starts_with("ui_") && !n.contains('.')));
     }
 
     #[test]

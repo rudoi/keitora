@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use keitora_probe_counters::{Counter, Global, Probe};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -286,6 +287,12 @@ fn candidate_branch(path: &Path) -> Option<(String, i64)> {
 /// [`MAX_DIRS_VISITED`] dirs, skipping [`EXCLUDED_DIRS`] and dot-dirs. Only files named
 /// exactly `WORKFLOW_STATE.json` count.
 pub fn discover(worktree: &Path, current_branch: &str) -> Option<PathBuf> {
+    discover_counted(worktree, current_branch, Global)
+}
+
+/// [`discover`], counting the walk and every directory it reads into `probe`.
+fn discover_counted(worktree: &Path, current_branch: &str, probe: impl Probe) -> Option<PathBuf> {
+    probe.inc(Counter::DiscoverWalk);
     let mut best: Option<(i64, PathBuf)> = None;
     let mut visited = 0usize;
     let mut queue: Vec<(PathBuf, usize)> = vec![(worktree.to_path_buf(), 0)];
@@ -294,6 +301,7 @@ pub fn discover(worktree: &Path, current_branch: &str) -> Option<PathBuf> {
             break;
         }
         visited += 1;
+        probe.inc(Counter::DirRead);
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -678,6 +686,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(discover(root, "me/feat"), Some(sub.join(STATE_FILENAME)));
+    }
+
+    #[test]
+    fn discovery_counts_one_walk_and_every_directory_it_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sub = root.join("plans").join("wt");
+        write_state(&sub, "plan", "me/feat");
+        // Skipped dirs are never read.
+        write_state(&root.join("node_modules").join("pkg"), "plan", "me/feat");
+        write_state(&root.join(".hidden"), "plan", "me/feat");
+        let reg = keitora_probe_counters::Registry::new();
+        assert_eq!(
+            discover_counted(root, "me/feat", &reg),
+            Some(sub.join(STATE_FILENAME))
+        );
+        assert_eq!(reg.counter(Counter::DiscoverWalk), 1);
+        // The root, `plans` and `plans/wt`.
+        assert_eq!(reg.counter(Counter::DirRead), 3);
+        discover_counted(root, "me/other", &reg);
+        assert_eq!(reg.counter(Counter::DiscoverWalk), 2);
+        assert_eq!(reg.counter(Counter::DirRead), 6);
     }
 
     #[test]

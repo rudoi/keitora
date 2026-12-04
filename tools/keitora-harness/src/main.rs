@@ -24,17 +24,28 @@ mod drive;
 #[cfg(feature = "perf")]
 mod live_perf;
 #[cfg(feature = "perf")]
+mod mock_load;
+#[cfg(feature = "perf")]
 mod perf;
 #[cfg(feature = "perf")]
 mod platform_frames;
+#[cfg(feature = "perf")]
+mod resume_perf;
+#[cfg(feature = "perf")]
+mod scale_perf;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 #[cfg(any(feature = "perf", feature = "screenshot"))]
 mod scripted;
 #[cfg(feature = "perf")]
 mod session_smoke;
+#[cfg(feature = "perf")]
+mod session_start;
+#[cfg(feature = "perf")]
+mod stats;
 
 fn main() {
+    keitora_probe_counters::init_tracing();
     std::process::exit(run());
 }
 

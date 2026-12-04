@@ -26,7 +26,7 @@ pub use mock::{
     CLAIM_TICKS, DOWNLOAD_STEP, DOWNLOAD_STEPS, DOWNLOAD_TOTAL, MOCK_CURRENT_VERSION,
     PERF_FIRST_SAMPLE_STEPS, PERF_SAMPLE_STEPS, SCRIPT_STEP, TICK_MS,
 };
-pub use scenario::{Scenario, SCENARIOS};
+pub use scenario::{shape, Scenario, Shape, SCENARIOS};
 
 /// The mock under every Surface's contract.
 #[cfg(test)]

@@ -13,11 +13,6 @@ use keitora_live::server::scratch::{Ledger, LedgerEntry};
 use keitora_live::server::scratch_source::{fixed_ports, ScratchConfig, ScratchSource};
 use keitora_terminal::text::resolve_path;
 
-/// The folder under `%LOCALAPPDATA%` the fork's stream build is built into
-/// (with its `conpty\` folder copied beside the binary). The pane's byte stream
-/// needs the fork's stream mode, so this is the default private server.
-pub const FORK_BUILD_DIR: &str = r"keitora-gpui-poc\herdr-build\target-stream\release";
-
 /// The perf switches, set on the private server only: the forced attach
 /// render gated, attach input marked interactive, 1 ms timers.
 pub const FORK_SERVER_VARS: [(&str, &str); 3] = [

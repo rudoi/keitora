@@ -248,6 +248,7 @@ mod win {
         }
 
         fn kick(&self) {
+            keitora_probe_counters::zone!("keitora.present");
             let Some(hwnd) = self.target() else {
                 return;
             };

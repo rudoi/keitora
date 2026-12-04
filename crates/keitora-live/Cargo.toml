@@ -18,6 +18,8 @@ dirs = "6"
 futures = "0.3"
 keitora-core = { path = "../keitora-core" }
 keitora-tasks = { path = "../keitora-tasks" }
+# Perf counters and stamps (no features here: only the app's perf build turns them on).
+keitora-probe-counters = { path = "../keitora-probe-counters" }
 # The herdr variables a dependency probe never inherits (the terminal's own rule).
 keitora-terminal = { path = "../keitora-terminal" }
 keitora-surfaces = { path = "../keitora-surfaces" }
@@ -52,6 +54,7 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
+keitora-probe-counters = { path = "../keitora-probe-counters", features = ["record"] }
 keitora-core = { path = "../keitora-core", features = ["test-support"] }
 keitora-tasks = { path = "../keitora-tasks", features = ["live-path-guard"] }
 keitora-surfaces = { path = "../keitora-surfaces", features = ["contract"] }

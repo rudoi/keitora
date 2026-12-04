@@ -3232,3 +3232,37 @@ fn the_cli_on_path_is_ours_only_when_it_is_the_shipped_file() {
     assert!(!cli_is_shipped(Some(&other), &shipped));
     assert!(!cli_is_shipped(Some(&tmp.path().join("gone")), &shipped));
 }
+
+#[test]
+fn worker_queue_wait_is_recorded_for_queued_jobs() {
+    static REG: keitora_probe_counters::Registry = keitora_probe_counters::Registry::new();
+    let (worker, _thread) = Worker::spawn("keitora-test-queue-wait");
+    let a = worker.run_probed(|| Ok(1), &REG);
+    let b = worker.run_probed(|| Ok(2), &REG);
+    assert_eq!(block_on(a).unwrap() + block_on(b).unwrap(), 3);
+    // A job queued through the sender directly is not measured.
+    let (tx, rx) = mpsc::channel();
+    worker
+        .sender()
+        .send(Box::new(move || tx.send(()).unwrap()))
+        .unwrap();
+    rx.recv().unwrap();
+    assert_eq!(REG.hist(Hist::WorkerQueueWait).n, 2);
+}
+
+#[test]
+fn send_counts_events_and_deliveries() {
+    let reg = keitora_probe_counters::Registry::new();
+    let (a, _a_rx) = futures::channel::mpsc::unbounded::<Event>();
+    let (b, b_rx) = futures::channel::mpsc::unbounded::<Event>();
+    let (c, _c_rx) = futures::channel::mpsc::unbounded::<Event>();
+    let mut subs = vec![a, b, c];
+    broadcast(&mut subs, &Event::SessionsChanged, &reg);
+    // One subscriber goes away: the next event reaches two.
+    drop(b_rx);
+    broadcast(&mut subs, &Event::TasksChanged, &reg);
+    assert_eq!(subs.len(), 2);
+    assert_eq!(reg.counter(Counter::EventsSent), 2);
+    assert_eq!(reg.counter(Counter::EventDeliveries), 3 + 2);
+    assert_eq!(reg.gauge(Gauge::SubscribersPeak), 3);
+}

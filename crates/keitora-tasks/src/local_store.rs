@@ -104,6 +104,7 @@ fn open_ro(
     target: &std::ffi::OsStr,
     extra: rusqlite::OpenFlags,
 ) -> rusqlite::Result<rusqlite::Connection> {
+    keitora_probe_counters::inc(keitora_probe_counters::Counter::SqliteOpen);
     let conn = rusqlite::Connection::open_with_flags(
         target,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY

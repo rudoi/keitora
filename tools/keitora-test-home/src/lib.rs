@@ -17,6 +17,7 @@ mod home;
 pub mod launch;
 pub mod layout;
 pub mod rails;
+mod scale;
 mod seed;
 
 pub use agents::{built_fake_agents, fake_agents_not_built, FakeSource, PLACEHOLDER_AGENT};
@@ -28,3 +29,8 @@ pub use layout::{
     KEITORA_CLI_EXE, MARKER,
 };
 pub use rails::{registry_problems, LiveHomes};
+pub use scale::{
+    check_free_space, churn_offset, free_space_of, ChurnAction, ChurnTotals, FreeSpace,
+    ScaleSummary, SCALE_HOME_ENV, SCALE_MIN_FREE_BYTES,
+};
+pub use seed::{WIDE_DIRS_PER_WORKTREE, WIDE_TOPS};

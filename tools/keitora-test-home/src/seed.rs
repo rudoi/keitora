@@ -67,6 +67,28 @@ impl TestHome {
         Ok(th)
     }
 
+    /// Fill `dir` (an existing worktree) with the wide synthetic tree: empty directories
+    /// only, so git and the diff scan see nothing to track. Each of [`WIDE_TOPS`] holds
+    /// `g00`..`g09`, each `s00`..`s09`, each `a0`..`a8`: [`WIDE_DIRS_PER_WORKTREE`] folders
+    /// in all, nothing deeper, no dot-dir and no name workflow discovery skips.
+    pub fn fill_wide_tree(dir: &Path) -> Result<(), String> {
+        for top in WIDE_TOPS {
+            for g in 0..10 {
+                for s in 0..10 {
+                    for a in 0..9 {
+                        let path = dir
+                            .join(top)
+                            .join(format!("g{g:02}"))
+                            .join(format!("s{s:02}"))
+                            .join(format!("a{a}"));
+                        std::fs::create_dir_all(path).map_err(io)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn create_project(&self, project: &WorldProject) -> Result<PathBuf, String> {
         let main = &project.worktrees[0].name;
         let repo = self.root.join("repos").join(main);
@@ -95,15 +117,21 @@ impl TestHome {
             if wt.status == WorktreeStatus::Available {
                 let path = format!("../{main}-wt/{}", wt.name);
                 self.git(&repo, &["worktree", "add", "-q", "-b", &wt.name, &path])?;
+                let dir = self
+                    .root
+                    .join("repos")
+                    .join(format!("{main}-wt"))
+                    .join(&wt.name);
                 if wt.changes {
-                    let dir = self
-                        .root
-                        .join("repos")
-                        .join(format!("{main}-wt"))
-                        .join(&wt.name);
                     self.make_changes(&dir)?;
                 }
+                if wt.wide {
+                    TestHome::fill_wide_tree(&dir)?;
+                }
             }
+        }
+        if project.worktrees[0].wide {
+            TestHome::fill_wide_tree(&repo)?;
         }
         Ok(repo)
     }
@@ -129,16 +157,18 @@ impl TestHome {
             } else {
                 repo.join("..").join(format!("{main}-wt")).join(&wt.name)
             };
+            let branch = world
+                .workflow_branch(&project.key, &wt.name)
+                .unwrap_or_else(|| World::branch_of(project, &wt.name));
             let state = serde_json::json!({
                 "stage": stage,
-                "branch": World::branch_of(project, &wt.name),
+                "branch": branch,
             });
             std::fs::write(dir.join("WORKFLOW_STATE.json"), state.to_string()).map_err(io)?;
         }
         Ok(())
     }
 
-    /// Write `sessions` as the hook rows of `key`'s task DB (created when there are any).
     /// Write `key`'s sessions in `world` as their agents' hooks would: each lane's current
     /// task is the active task claimed by it, if any.
     fn write_sessions(&self, key: &str, world: &World) -> Result<(), String> {
@@ -381,6 +411,12 @@ impl TestHome {
         }
     }
 }
+
+/// The top-level folders of a wide worktree.
+pub const WIDE_TOPS: [&str; 3] = ["Content", "Plugins", "DerivedDataCache"];
+
+/// Folders in one wide worktree: per top, 1 + 10 + 100 + 900.
+pub const WIDE_DIRS_PER_WORKTREE: usize = 3 * 1011;
 
 /// The files a project with changed worktrees starts with, in its initial commit.
 const SEED_FILES: &[(&str, &str)] = &[
@@ -625,6 +661,81 @@ mod tests {
         let sb = standard(tmp.path());
         assert!(sb.bin().is_dir());
         assert_eq!(std::fs::read_dir(sb.bin()).unwrap().count(), 0);
+    }
+
+    /// Every directory below `dir` (not `dir` itself) with its depth.
+    fn dirs_below(dir: &Path, depth: usize, out: &mut Vec<(usize, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_dir(), "{:?}", entry.path());
+            out.push((depth, entry.file_name().to_string_lossy().into_owned()));
+            dirs_below(&entry.path(), depth + 1, out);
+        }
+    }
+
+    fn scratch_dir() -> tempfile::TempDir {
+        // Under the lane's scratch folder on D: when TMP points there (it does in a run).
+        tempfile::TempDir::new().unwrap()
+    }
+
+    #[test]
+    fn wide_tree_has_exactly_3033_directories_no_deeper_than_4() {
+        let tmp = scratch_dir();
+        TestHome::fill_wide_tree(tmp.path()).unwrap();
+        let mut all = Vec::new();
+        dirs_below(tmp.path(), 1, &mut all);
+        assert_eq!(all.len(), WIDE_DIRS_PER_WORKTREE);
+        assert_eq!(all.len(), 3033);
+        assert_eq!(all.iter().map(|(d, _)| *d).max(), Some(4));
+        assert_eq!(all.iter().filter(|(d, _)| *d == 1).count(), 3);
+    }
+
+    #[test]
+    fn wide_tree_names_are_not_excluded_by_discovery() {
+        // The names workflow discovery skips (a copy of its exclusion list, kept in step
+        // by hand): none may appear in a wide tree, and no name is a dot-dir.
+        const EXCLUDED: [&str; 5] = ["node_modules", "target", ".git", "Saved", "Intermediate"];
+        let tmp = scratch_dir();
+        TestHome::fill_wide_tree(tmp.path()).unwrap();
+        let mut all = Vec::new();
+        dirs_below(tmp.path(), 1, &mut all);
+        for (_, name) in &all {
+            assert!(!EXCLUDED.contains(&name.as_str()), "{name}");
+            assert!(!name.starts_with('.'), "{name}");
+        }
+    }
+
+    #[test]
+    fn mismatched_workflow_branch_differs_from_the_worktree_branch() {
+        let tmp = scratch_dir();
+        let mut world = World::standard();
+        world.workflows[0].branch = Some("old-work".into());
+        let sb = TestHome::create(&tmp.path().join("th"), &world).unwrap();
+        let alpha = sb.root().join("repos/proj-wt/alpha");
+        let state: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(alpha.join("WORKFLOW_STATE.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state["branch"], "old-work");
+        let head = git_out(&sb, &alpha, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert_eq!(head.trim(), "alpha");
+        assert_ne!(state["branch"].as_str().unwrap(), head.trim());
+    }
+
+    #[test]
+    fn write_workflows_writes_some_branch() {
+        let tmp = scratch_dir();
+        let mut world = World::standard();
+        world.workflows[0].branch = Some("stale".into());
+        let sb = TestHome::create(&tmp.path().join("th"), &world).unwrap();
+        let read = |rel: &str| -> serde_json::Value {
+            let text =
+                std::fs::read_to_string(sb.root().join(rel).join("WORKFLOW_STATE.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        assert_eq!(read("repos/proj-wt/alpha")["branch"], "stale");
+        // `None` still names the worktree's own branch.
+        assert_eq!(read("repos/shared-tools-wt/bravo")["branch"], "bravo");
     }
 
     #[test]

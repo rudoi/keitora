@@ -1,7 +1,8 @@
 //! The focus view's probe hooks for its scripted runs (a `--features perf` build, and
 //! tests): what wakes a run's waits ([`Wake`]: the shell's notifies and any pane's changes,
 //! shown or hidden), the waits on the shown pane and a lane, the typing probe hooked into a
-//! pane ([`TypingProbe`]), and the load panes a typing run keeps printing beside it.
+//! pane ([`TypingProbe`]), the lane switch's click-to-paint probe ([`SwitchProbe`]), and the
+//! load panes a typing run keeps printing beside it.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -16,7 +17,7 @@ use keitora_terminal::pane_status::Status;
 use super::frame_trace::{DrawStamps, FrameTrace};
 use super::pane::{PaneObserver, TerminalPane};
 use super::FocusShell;
-use crate::store::stage_lane;
+use crate::store::{stage_lane, GroupProps};
 
 /// How long the shown pane may take to be created and pass its ready gate.
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -262,10 +263,174 @@ impl TypingProbe {
     }
 }
 
+// ── The switch probe ─────────────────────────────────────────────────────────
+
+/// One lane switch, timed from the click (`stamp 1`) to the target's first paint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwitchSample {
+    /// To the frame callback after the target's first stamped paint.
+    pub to_painted: Duration,
+    /// To that paint's draw going through `Present`, when it was stamped.
+    pub to_presented: Option<Duration>,
+}
+
+/// The switch probe's decisions, with no pane or window: armed at the click, it takes the
+/// first paint that shows the target. A warm target already sits at its prompt, so its
+/// first paint counts; a cold one counts from the first version at its prompt on.
+#[derive(Debug, Default)]
+pub struct SwitchStamps {
+    /// The click, while armed.
+    clicked: Option<Instant>,
+    warm: bool,
+    /// The first model version at a bare prompt since the click.
+    prompt_version: Option<u64>,
+    /// Stamped draws since the click: `(version, presented)`, in order.
+    draws: Vec<(u64, Option<Instant>)>,
+    /// The first eligible paint: `(version, t)`.
+    painted: Option<(u64, Instant)>,
+}
+
+impl SwitchStamps {
+    /// Arm for one switch clicked at `clicked`, to a `warm` (already held) target.
+    pub fn arm(&mut self, clicked: Instant, warm: bool) {
+        *self = SwitchStamps {
+            clicked: Some(clicked),
+            warm,
+            ..SwitchStamps::default()
+        };
+    }
+
+    pub fn armed(&self) -> bool {
+        self.clicked.is_some()
+    }
+
+    fn counts(&self, version: u64) -> bool {
+        self.warm || self.prompt_version.is_some_and(|p| version >= p)
+    }
+
+    /// Whether an applied model's prompt state still matters: armed, with no prompt seen.
+    pub fn wants_prompt(&self) -> bool {
+        self.armed() && self.prompt_version.is_none()
+    }
+
+    /// A model was applied at `version`; `at_prompt` when it shows a bare prompt.
+    pub fn model_applied(&mut self, at_prompt: bool, version: u64) {
+        if self.wants_prompt() && at_prompt {
+            self.prompt_version = Some(version);
+        }
+    }
+
+    /// A stamped draw of `version` went through `Present` at `presented`. Draws come
+    /// before the frame callback that stamps their paint.
+    pub fn drawn(&mut self, version: u64, presented: Option<Instant>) {
+        if self.armed() && self.painted.is_none() && self.counts(version) {
+            self.draws.push((version, presented));
+        }
+    }
+
+    /// Model `version` reached the screen at `t`.
+    pub fn painted(&mut self, version: u64, t: Instant) {
+        if self.armed() && self.painted.is_none() && self.counts(version) {
+            self.painted = Some((version, t));
+        }
+    }
+
+    /// The switch's times, once its target has painted.
+    pub fn sample(&self) -> Option<SwitchSample> {
+        let clicked = self.clicked?;
+        let (version, t) = self.painted?;
+        let presented = self
+            .draws
+            .iter()
+            .find(|(v, _)| *v == version)
+            .and_then(|(_, p)| *p);
+        Some(SwitchSample {
+            to_painted: t.saturating_duration_since(clicked),
+            to_presented: presented.map(|p| p.saturating_duration_since(clicked)),
+        })
+    }
+}
+
+/// The lane switch probe, hooked into every pane (`FocusShell::observe_panes`, so a pane a
+/// cold switch opens is covered): paints are stamped only while it is armed.
+#[derive(Default)]
+#[cfg_attr(not(feature = "perf"), allow(dead_code))]
+pub struct SwitchProbe {
+    stamps: RefCell<SwitchStamps>,
+}
+
+#[cfg_attr(not(feature = "perf"), allow(dead_code))]
+impl SwitchProbe {
+    /// Arm for one switch: take this right before the click.
+    pub fn arm(&self, clicked: Instant, warm: bool) {
+        self.stamps.borrow_mut().arm(clicked, warm);
+    }
+
+    /// The switch's times so far (`None` until the target painted).
+    pub fn sample(&self) -> Option<SwitchSample> {
+        self.stamps.borrow().sample()
+    }
+
+    /// Stop stamping until the next switch.
+    pub fn disarm(&self) {
+        *self.stamps.borrow_mut() = SwitchStamps::default();
+    }
+}
+
+impl PaneObserver for SwitchProbe {
+    fn model_applied(&self, model: &TermModel, _at: Instant, version: u64) {
+        // Reading the prompt allocates the row's text: skip it when the answer can't count.
+        if !self.stamps.borrow().wants_prompt() {
+            return;
+        }
+        let at_prompt = typing_start(model).is_some();
+        self.stamps.borrow_mut().model_applied(at_prompt, version);
+    }
+
+    fn stamps_paints(&self) -> bool {
+        self.stamps.borrow().armed()
+    }
+
+    fn painted(&self, version: u64, t: Instant) {
+        self.stamps.borrow_mut().painted(version, t);
+    }
+
+    fn drawn(&self, stamps: &DrawStamps) {
+        self.stamps
+            .borrow_mut()
+            .drawn(stamps.version, stamps.presented);
+    }
+}
+
 /// Whether the pane's screen has a row starting with `marker`.
 #[cfg(feature = "perf")]
 pub fn has_row(pane: &Entity<TerminalPane>, cx: &mut AsyncApp, marker: &str) -> bool {
     pane.read_with(cx, |p, _| p.model().find_output_row(marker).is_some())
+}
+
+/// The lanes a run may open a pane on, in rail order, as `(project, worktree)`: every
+/// available lane of every group but the shown one, skipping a terminated lane (it waits
+/// for Launch) and one with no pane (a missing worktree). Selecting either would still
+/// take a pane slot and evict a held pane past the cap.
+pub fn eligible_lanes(shell: &Entity<FocusShell>, cx: &mut AsyncApp) -> Vec<(String, String)> {
+    let rail = shell.read_with(cx, |s, _| s.rail().clone());
+    let shown = shell.read_with(cx, |s, _| s.target().lane.as_ref().map(|l| l.key.clone()));
+    rail.read_with(cx, |r, _| eligible_in(r.store().props(), shown.as_deref()))
+}
+
+/// [`eligible_lanes`] over given groups, `shown` being the shown lane's key.
+pub fn eligible_in(groups: &[GroupProps], shown: Option<&str>) -> Vec<(String, String)> {
+    groups
+        .iter()
+        .flat_map(|p| {
+            let group = &p.group;
+            group.lanes.iter().filter_map(move |l| {
+                let lane = stage_lane(group, Some(&l.name))?;
+                (!lane.terminated && Some(lane.key.as_str()) != shown)
+                    .then_some((lane.project, lane.worktree))
+            })
+        })
+        .collect()
 }
 
 /// Open the load panes on other lanes that can run a shell, across every group,
@@ -282,27 +447,10 @@ pub async fn open_load_panes(
     wake: &Wake,
     cx: &mut AsyncApp,
 ) -> Result<Vec<Entity<TerminalPane>>, String> {
-    let rail = shell.read_with(cx, |s, _| s.rail().clone());
     let typed = shell
         .read_with(cx, |s, _| s.target().lane.clone())
         .ok_or("no lane is shown to type into")?;
-    // Only lanes that open a running pane: selecting a terminated or missing one
-    // would still take a pane slot and evict a load pane past the cap.
-    let typed_key = typed.key.as_str();
-    let lanes: Vec<(String, String)> = rail.read_with(cx, |r, _| {
-        r.store()
-            .props()
-            .iter()
-            .flat_map(|p| {
-                let group = &p.group;
-                group.lanes.iter().filter_map(move |l| {
-                    let lane = stage_lane(group, Some(&l.name))?;
-                    (!lane.terminated && lane.key != typed_key)
-                        .then_some((lane.project, lane.worktree))
-                })
-            })
-            .collect()
-    });
+    let lanes = eligible_lanes(shell, cx);
     let typed_lane = (typed.project.as_str(), typed.worktree.as_str());
     let mut panes = Vec::new();
     for (key, name) in lanes {
@@ -343,4 +491,68 @@ pub fn shows(pane: &Entity<TerminalPane>, cx: &mut AsyncApp, text: &str) -> bool
         let m = p.model();
         (0..usize::from(m.size().1)).any(|r| m.row_text(r).trim_end() == text)
     })
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn switch_probe_stamps_first_painted_after_prompt() {
+        let b = Instant::now();
+        let mut s = SwitchStamps::default();
+        // Not armed: nothing counts.
+        s.painted(1, at(b, 1));
+        assert!(s.sample().is_none());
+        assert!(
+            !s.wants_prompt(),
+            "unarmed, a model's prompt doesn't matter"
+        );
+        s.arm(at(b, 10), false);
+        assert!(s.wants_prompt());
+        // A cold pane: its first versions have no prompt yet, so their paints don't count.
+        s.model_applied(false, 1);
+        s.drawn(1, Some(at(b, 20)));
+        s.painted(1, at(b, 22));
+        assert!(s.sample().is_none());
+        s.model_applied(true, 2);
+        assert!(
+            !s.wants_prompt(),
+            "once the prompt is seen, later models don't matter"
+        );
+        s.model_applied(true, 3);
+        s.drawn(2, Some(at(b, 30)));
+        s.painted(2, at(b, 34));
+        // Later paints don't move it.
+        s.drawn(3, Some(at(b, 40)));
+        s.painted(3, at(b, 44));
+        let got = s.sample().unwrap();
+        assert_eq!(got.to_painted, Duration::from_millis(24));
+        assert_eq!(got.to_presented, Some(Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn switch_probe_stamps_first_painted_immediately_for_warm() {
+        let b = Instant::now();
+        let mut s = SwitchStamps::default();
+        s.arm(at(b, 0), true);
+        assert!(s.armed());
+        // A held pane is at its prompt already: its first paint is the switch.
+        s.drawn(7, Some(at(b, 5)));
+        s.painted(7, at(b, 9));
+        let got = s.sample().unwrap();
+        assert_eq!(got.to_painted, Duration::from_millis(9));
+        assert_eq!(got.to_presented, Some(Duration::from_millis(5)));
+        // A paint with no stamped draw has no presented time.
+        s.arm(at(b, 100), true);
+        s.painted(8, at(b, 110));
+        assert_eq!(s.sample().unwrap().to_presented, None);
+        // Re-arming forgets the last switch.
+        s.arm(at(b, 200), false);
+        assert!(s.sample().is_none());
+    }
 }

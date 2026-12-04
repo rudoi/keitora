@@ -2,8 +2,12 @@
 //! `tools/keitora-perf/baselines.json`, and exit non-zero on a regression.
 //!
 //! The app is spawned once per run with `--perf-out`; its window is shown (frames
-//! need one) and closes itself. Only the mock runs by default; `--live` adds one
-//! typing suite on a private keitora-herdr server, through the app's own guards.
+//! need one) and closes itself. Only the mock runs by default; `--live isolated-patched`
+//! adds one typing suite on a private keitora-herdr server, through the app's own guards;
+//! `--live scale-home` adds the scale Test home's suites, each run in a cleared environment
+//! on the home's own server (see `keitora_perf::scale_home`). `--load <profile>
+//! --confirm-quiet` runs the report-only loaded suites instead, with the load generator
+//! started before and stopped after every run (see `keitora_perf::load`).
 #![allow(clippy::disallowed_methods)] // this crate is its own process: it reads its environment
 
 use std::collections::BTreeMap;
@@ -14,9 +18,12 @@ use std::time::{Duration, Instant};
 
 use keitora_perf::baselines::{check_machine, machine_for_update, Baselines, BASELINES_PATH};
 use keitora_perf::cli::{absolute_out, parse_args, refresh_interval_ms, select, Options};
-use keitora_perf::path::lookup;
-use keitora_perf::report::{failed, render, Row};
-use keitora_perf::suites::{check_run, mock_suites, Source, Suite};
+use keitora_perf::load::{self, LoadRun, ProcessLoad};
+use keitora_perf::report::{failed, judge_metric, make_info_lines, memory_source, render, Row};
+use keitora_perf::scale_home::{self, ScaleHome};
+use keitora_perf::suites::{
+    self, check_run, is_memory_path, mock_suites, run_steps, Source, Step, Suite,
+};
 use keitora_probe::scrub::Scrubber;
 use serde_json::{json, Value};
 
@@ -34,6 +41,84 @@ impl From<String> for Broken {
 
 /// Each suite's reports, kept in run order.
 type Reports = BTreeMap<&'static str, Vec<Value>>;
+
+/// What every app run is started with: the harness, the results folder, and for a
+/// scale-home run the opened home and the churn's program and rate.
+struct Runs<'a> {
+    app: &'a Path,
+    out: &'a Path,
+    scale: Option<&'a ScaleHome>,
+    churn: Option<(PathBuf, u32)>,
+    /// `--load`: the load generator kept beside every run.
+    load: Option<LoadSpec>,
+    /// Each loaded run's load, in run order.
+    loads: std::cell::RefCell<Vec<LoadRun>>,
+}
+
+/// The load generator and how it is started.
+struct LoadSpec {
+    program: PathBuf,
+    profile: String,
+    scratch: Option<PathBuf>,
+}
+
+/// One run of `suite`: plain, or with `--load` beside the load generator (started before,
+/// its ready line read, the app run labelled with its canonical profile, then stopped on
+/// every path).
+fn run_one(runs: &Runs<'_>, suite: &Suite, tag: &str, timeout_s: u64) -> Result<Value, Broken> {
+    let Some(spec) = &runs.load else {
+        return run_once(runs, suite, tag, timeout_s);
+    };
+    let dir = runs.out.join(suite.name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let log = dir.join(format!("{tag}.loadgen.log"));
+    let args = load::loadgen_args(&spec.profile, timeout_s, spec.scratch.as_deref());
+    let (report, run) = load::loaded_run(
+        || ProcessLoad::start(&spec.program, &args, &log),
+        load::READY_TIMEOUT,
+        load::STOP_GRACE,
+        |profile| {
+            run_once(
+                runs,
+                &suites::with_load_label(suite, profile),
+                tag,
+                timeout_s,
+            )
+            .map_err(|Broken(why)| why)
+        },
+    )
+    .map_err(|why| format!("{} {tag}: {why} (load log: {})", suite.name, log.display()))?;
+    runs.loads.borrow_mut().push(run);
+    Ok(report)
+}
+
+/// The refusals in front of a scale-home run, in order: the bracket (or the unguarded
+/// flag), the fork binary, the Test home's rails and registry, and the churn's program.
+fn open_scale_home(opts: &Options) -> Result<(ScaleHome, Option<(PathBuf, u32)>), Broken> {
+    let bracketed =
+        scale_home::is_bracketed(std::env::var_os(scale_home::BRACKETED_ENV).as_deref());
+    scale_home::live_guard(std::env::consts::OS, bracketed, opts.allow_unguarded_live)?;
+    let bin = scale_home::resolve_fork_bin(
+        opts.patched_bin.as_deref(),
+        cfg!(windows),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        Path::is_file,
+    )?;
+    let dir = opts
+        .scale_home
+        .as_deref()
+        .ok_or_else(|| "--live scale-home needs --scale-home".to_string())?;
+    let home = ScaleHome::open(dir, bin)?;
+    let churn = match opts.churn {
+        Some(n) => {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("--churn: can't find this runner's own path: {e}"))?;
+            Some((scale_home::churn_program(&exe, Path::is_file)?, n))
+        }
+        None => None,
+    };
+    Ok((home, churn))
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,12 +148,8 @@ fn main() -> ExitCode {
 fn run(opts: &Options) -> Result<bool, Broken> {
     let suites = select(opts)?;
     if opts.list {
-        for s in &suites {
-            println!("{}  [{}]", s.name, s.args.join(" "));
-            for m in &s.metrics {
-                let gated = if m.gated { "gated" } else { "info" };
-                println!("    {} ({}, {gated})", m.path, m.unit.label());
-            }
+        for line in load::list_lines(&suites) {
+            println!("{line}");
         }
         return Ok(true);
     }
@@ -105,9 +186,44 @@ fn run(opts: &Options) -> Result<bool, Broken> {
             .into())
         }
     };
+    let scale = if opts.live == Source::ScaleHome {
+        Some(open_scale_home(opts)?)
+    } else {
+        None
+    };
+    let loadgen = match &opts.load {
+        Some(_) => {
+            let lg = opts.loadgen.clone().unwrap_or_else(load::default_loadgen);
+            if !lg.is_file() {
+                return Err(format!(
+                    "no load generator at {}: build it first (scripts/perf.ps1 builds and runs)",
+                    lg.display()
+                )
+                .into());
+            }
+            Some(lg)
+        }
+        None => None,
+    };
     prepare_out(&opts.out)?;
-    let scrubbers = scrubbers(&opts.out);
-    let result = measure(opts, &app, &suites, baselines, &baselines_path, &scrubbers);
+    let scale_root = scale.as_ref().map(|(h, _)| h.root());
+    let scrubbers = scrubbers(&opts.out, scale_root);
+    let runs = Runs {
+        app: &app,
+        out: &opts.out,
+        scale: scale.as_ref().map(|(h, _)| h),
+        churn: scale.as_ref().and_then(|(_, c)| c.clone()),
+        load: match (&opts.load, loadgen) {
+            (Some(profile), Some(program)) => Some(LoadSpec {
+                program,
+                profile: profile.clone(),
+                scratch: opts.load_scratch.clone(),
+            }),
+            _ => None,
+        },
+        loads: std::cell::RefCell::new(Vec::new()),
+    };
+    let result = measure(opts, &runs, &suites, baselines, &baselines_path, &scrubbers);
     // The run logs hold the app's raw stdout: scrub them however the run ended.
     scrub_logs(&opts.out, &suites, &scrubbers);
     result
@@ -117,17 +233,33 @@ fn run(opts: &Options) -> Result<bool, Broken> {
 /// the new baselines.
 fn measure(
     opts: &Options,
-    app: &Path,
+    runs: &Runs<'_>,
     suites: &[Suite],
     mut baselines: Baselines,
     baselines_path: &Path,
     scrubbers: &[Scrubber],
 ) -> Result<bool, Broken> {
-    if opts.live != Source::Mock {
+    if let Some(profile) = &opts.load {
         println!(
+            "keitora-perf: --load {profile}: report-only loaded suites, the load generator \
+             started before and stopped after every run."
+        );
+    }
+    match opts.live {
+        Source::Mock => {}
+        Source::IsolatedPatched => println!(
             "keitora-perf: --live runs real panes on a private keitora-herdr server, \
              through the app's guards and teardown checks."
-        );
+        ),
+        Source::ScaleHome => println!(
+            "keitora-perf: --live scale-home runs the scale Test home on its own keitora-herdr \
+             server, in a cleared environment (no HERDR_* or XDG_*), with the server killed when \
+             each run closes.{}",
+            match &runs.churn {
+                Some((_, n)) => format!(" Churn: {n} changes a second."),
+                None => String::new(),
+            }
+        ),
     }
 
     let rounds = opts.warmup + opts.runs;
@@ -145,7 +277,7 @@ fn measure(
             } else {
                 format!("run-{}", round + 1 - opts.warmup)
             };
-            let report = run_once(app, s, &opts.out, &tag, opts.timeout_s)?;
+            let report = run_one(runs, s, &tag, s.timeout_or(opts.timeout_s))?;
             if round >= opts.warmup {
                 reports.entry(s.name).or_default().push(report);
             }
@@ -165,8 +297,11 @@ fn measure(
             every_suite,
         )?)
     } else {
-        if let Some(warning) = check_machine(baselines.machine(), cpus, refresh)? {
-            println!("keitora-perf: {warning}");
+        // Report-only suites compare no baseline: another machine is no reason to refuse.
+        if load::needs_machine_check(suites) {
+            if let Some(warning) = check_machine(baselines.machine(), cpus, refresh)? {
+                println!("keitora-perf: {warning}");
+            }
         }
         None
     };
@@ -186,7 +321,7 @@ fn measure(
         for round in 0..opts.runs {
             for s in &again {
                 let tag = format!("confirm-{}", round + 1);
-                let report = run_once(app, s, &opts.out, &tag, opts.timeout_s)?;
+                let report = run_one(runs, s, &tag, s.timeout_or(opts.timeout_s))?;
                 reports.entry(s.name).or_default().push(report);
             }
         }
@@ -195,24 +330,43 @@ fn measure(
 
     println!();
     print!("{}", render(&rows, opts.threshold_pct));
+    let all_reports: Vec<Value> = reports.values().flatten().cloned().collect();
+    if let Some(source) = memory_source(&all_reports) {
+        println!("keitora-perf: memory source: {source}");
+    }
     let sha = git_sha();
+    let load = load::summarize(&runs.loads.borrow());
     write_summary(
         opts,
         suites,
         &reports,
         &rows,
-        (cpus, refresh),
-        &sha,
+        RunFacts {
+            cpus,
+            refresh,
+            sha: &sha,
+            load: load.as_ref(),
+        },
         scrubbers,
     )?;
     println!("keitora-perf: results in {}", opts.out.display());
 
     if opts.update {
+        for line in make_info_lines(&rows) {
+            println!("keitora-perf: {line}");
+        }
         let n = opts.runs;
-        for r in &rows {
+        // Never a report-only suite's row (a second guard: --load refuses an update).
+        for r in load::baselined(&rows) {
             if let Some(median) = r.median {
                 let source = format!("keitora-perf {sha}, median of {n} runs");
                 baselines.set(&r.suite, &r.metric, median, &source);
+                // A memory baseline records which definition it was measured with.
+                let suite_reports = reports.get(r.suite.as_str()).map_or(&[][..], Vec::as_slice);
+                if let (true, Some(mem)) = (is_memory_path(&r.metric), memory_source(suite_reports))
+                {
+                    baselines.set_memory_source(&r.suite, &r.metric, mem);
+                }
             }
         }
         if let Some(m) = fingerprint.flatten() {
@@ -253,58 +407,79 @@ fn prepare_out(out: &Path) -> Result<(), Broken> {
 }
 
 /// One run of `suite`: its report, checked. A non-zero exit, a timeout, no report
-/// or a failed check is a broken run, never a slow one.
-fn run_once(
-    app: &Path,
-    suite: &Suite,
-    out: &Path,
-    tag: &str,
-    timeout_s: u64,
-) -> Result<Value, Broken> {
-    let dir = out.join(suite.name);
+/// or a failed check is a broken run, never a slow one. A scale-home suite's run is
+/// started in the home's cleared environment, after its prepare run, beside the churn.
+fn run_once(runs: &Runs<'_>, suite: &Suite, tag: &str, timeout_s: u64) -> Result<Value, Broken> {
+    let dir = runs.out.join(suite.name);
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let report_path = dir.join(format!("{tag}.json"));
     let log_path = dir.join(format!("{tag}.log"));
-    let log = File::create(&log_path).map_err(|e| format!("can't create the run log: {e}"))?;
-    let err_log = log
-        .try_clone()
-        .map_err(|e| format!("can't share the run log: {e}"))?;
     let started = Instant::now();
-    let mut child = Command::new(app)
-        .args(&suite.args)
-        .arg("--perf-out")
-        .arg(&report_path)
-        // The run's own flags decide motion; a stray env var must not.
-        .env_remove("KEITORA_REDUCED_MOTION")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(err_log))
-        .spawn()
-        .map_err(|e| format!("can't start {}: {e}", app.display()))?;
-    let timeout = Duration::from_secs(timeout_s);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > timeout => {
-                // This child only, by its own handle.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{} {tag}: timed out after {timeout_s} s (log: {})",
-                    suite.name,
-                    log_path.display()
-                )
-                .into());
+    let code = if suite.source == Source::ScaleHome {
+        let home = runs
+            .scale
+            .ok_or_else(|| format!("{}: a scale-home suite with no scale home open", suite.name))?;
+        let env = home.env()?;
+        let churn_log = dir.join(format!("{tag}-churn.log"));
+        let mut churn = match &runs.churn {
+            Some((program, n)) => {
+                let args = scale_home::churn_args(*n, timeout_s, home.root());
+                Some(spawn_logged(
+                    scale_home::command(program, &args, &env),
+                    &churn_log,
+                )?)
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => {
-                return Err(format!("{} {tag}: can't wait on the app: {e}", suite.name).into())
-            }
+            None => None,
+        };
+        let result = run_steps(suite, |step| {
+            let (args, log, what) = match step {
+                Step::Prepare(a) => (
+                    scale_home::harness_args(a, home.root(), home.bin(), None),
+                    dir.join(format!("{tag}-prepare.log")),
+                    format!("{tag} prepare"),
+                ),
+                Step::Measured => (
+                    scale_home::harness_args(
+                        &suite.args,
+                        home.root(),
+                        home.bin(),
+                        Some(&report_path),
+                    ),
+                    log_path.clone(),
+                    tag.to_string(),
+                ),
+            };
+            let cmd = scale_home::command(runs.app, &args, &env);
+            wait_run(cmd, suite.name, &what, &log, timeout_s)
+        });
+        // The churn child only, by its own handle, however the run ended.
+        let mut churn_gone = None;
+        if let Some(c) = churn.as_mut() {
+            churn_gone = c.try_wait().ok().flatten();
+            let _ = c.kill();
+            let _ = c.wait();
         }
+        let code = result?;
+        if let Some(status) = churn_gone {
+            return Err(Broken(format!(
+                "{} {tag}: the churn child exited early ({status}); a run beside no churn is not a run (log: {})",
+                suite.name,
+                churn_log.display()
+            )));
+        }
+        code
+    } else {
+        let mut cmd = Command::new(runs.app);
+        cmd.args(&suite.args)
+            .arg("--perf-out")
+            .arg(&report_path)
+            // The run's own flags decide motion; a stray env var must not.
+            .env_remove("KEITORA_REDUCED_MOTION");
+        wait_run(cmd, suite.name, tag, &log_path, timeout_s)?
     };
     let took = started.elapsed().as_secs_f64();
     let text = std::fs::read_to_string(&report_path).ok();
-    let report = check_run(suite, status.code(), text.as_deref()).map_err(|why| {
+    let report = check_run(suite, code, text.as_deref()).map_err(|why| {
         format!(
             "{} {tag}: {why} (log: {}, report: {})",
             suite.name,
@@ -314,6 +489,50 @@ fn run_once(
     })?;
     println!("  {:<24} {tag:<10} ok ({took:.1} s)", suite.name);
     Ok(report)
+}
+
+/// Start `cmd` with its output in `log_path` and no input.
+fn spawn_logged(mut cmd: Command, log_path: &Path) -> Result<std::process::Child, String> {
+    let log = File::create(log_path).map_err(|e| format!("can't create the run log: {e}"))?;
+    let err_log = log
+        .try_clone()
+        .map_err(|e| format!("can't share the run log: {e}"))?;
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(err_log))
+        .spawn()
+        .map_err(|e| format!("can't start {program}: {e}"))
+}
+
+/// Run `cmd` to its end within `timeout_s`: its exit code (`None` when a signal ended it).
+/// A timeout kills this child only, by its own handle, and is a broken run.
+fn wait_run(
+    cmd: Command,
+    suite: &str,
+    tag: &str,
+    log_path: &Path,
+    timeout_s: u64,
+) -> Result<Option<i32>, String> {
+    let started = Instant::now();
+    let mut child = spawn_logged(cmd, log_path)?;
+    let timeout = Duration::from_secs(timeout_s);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code()),
+            Ok(None) if started.elapsed() > timeout => {
+                // This child only, by its own handle.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{suite} {tag}: timed out after {timeout_s} s (log: {})",
+                    log_path.display()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("{suite} {tag}: can't wait on the app: {e}")),
+        }
+    }
 }
 
 fn judge_all(
@@ -326,14 +545,12 @@ fn judge_all(
     for s in suites {
         let runs = reports.get(s.name).map(Vec::as_slice).unwrap_or(&[]);
         for m in &s.metrics {
-            let values: Vec<f64> = runs.iter().filter_map(|r| lookup(r, &m.path)).collect();
-            rows.push(Row::judge(
-                s.name,
-                m,
-                baselines.value(s.name, &m.path),
-                values,
-                threshold_pct,
-            ));
+            let row = judge_metric(s.name, m, runs, baselines, threshold_pct);
+            rows.push(if s.is_report_only() {
+                row.report_only()
+            } else {
+                row
+            });
         }
     }
     rows
@@ -345,18 +562,20 @@ fn logical_cpus() -> u64 {
 }
 
 /// The scrubbers for everything the harness writes: the username, the machine name,
-/// the (absolute) out dir, the repo root and the isolated servers' root (the app's
-/// stdout names their homes).
-fn scrubbers(out: &Path) -> [Scrubber; 3] {
+/// the (absolute) out dir, the repo root, the isolated servers' root (the app's
+/// stdout names their homes) and a scale-home run's Test home.
+fn scrubbers(out: &Path, scale_root: Option<&Path>) -> Vec<Scrubber> {
     let repo = std::env::current_dir().unwrap_or_default();
     let isolated = std::env::temp_dir().join(keitora_probe::PERF_DIR);
-    // Each scrubber also replaces the username, so the isolated root (no other root lies
-    // under it) goes first, before a username inside it is rewritten.
-    [
+    // Each scrubber also replaces the username, so the roots no other root lies under go
+    // first, before a username inside them is rewritten.
+    let mut s: Vec<Scrubber> = scale_root.map(Scrubber::for_process).into_iter().collect();
+    s.extend([
         Scrubber::for_process(&isolated),
         Scrubber::for_process(out),
         Scrubber::for_process(&repo),
-    ]
+    ]);
+    s
 }
 
 /// Scrub every run log in place. The per-run reports are already scrubbed: the app
@@ -394,6 +613,15 @@ fn git_sha() -> String {
     }
 }
 
+/// What the summary records about the invocation itself.
+struct RunFacts<'a> {
+    cpus: u64,
+    refresh: Option<f64>,
+    sha: &'a str,
+    /// `--load`'s load, absent without it.
+    load: Option<&'a LoadRun>,
+}
+
 /// `summary.json`: the facts, every run's values and the verdicts. Free text (the
 /// app's args, which can carry a path) is scrubbed of the username, the machine
 /// name, the out dir and the repo root; names from the suite table are not.
@@ -402,10 +630,15 @@ fn write_summary(
     suites: &[Suite],
     reports: &Reports,
     rows: &[Row],
-    (cpus, refresh): (u64, Option<f64>),
-    sha: &str,
+    facts: RunFacts<'_>,
     scrubbers: &[Scrubber],
 ) -> Result<(), Broken> {
+    let RunFacts {
+        cpus,
+        refresh,
+        sha,
+        load,
+    } = facts;
     let scrub = |mut v: Value| {
         for s in scrubbers {
             s.scrub_value(&mut v);
@@ -417,6 +650,7 @@ fn write_summary(
         .map(|s| {
             json!({
                 "name": s.name,
+                "report_only": s.is_report_only(),
                 "args": scrub(json!(s.args)),
                 "runs": reports.get(s.name).map_or(0, Vec::len),
             })
@@ -431,14 +665,16 @@ fn write_summary(
                 "unit": r.unit,
                 "gated": r.gated,
                 "budget": r.budget,
+                "budget_met": r.budget_met,
                 "baseline": r.baseline,
                 "median": r.median,
                 "runs": r.runs,
+                "spread_pct": r.spread_pct,
                 "verdict": r.verdict_text(),
             })
         })
         .collect();
-    let summary = json!({
+    let mut summary = json!({
         "app": "keitora-harness",
         "commit": sha,
         "os": std::env::consts::OS,
@@ -454,6 +690,7 @@ fn write_summary(
         "metrics": rows_json,
         "failed": failed(rows),
     });
+    load::add_load(&mut summary, load);
     let text = serde_json::to_string_pretty(&summary).unwrap_or_default() + "\n";
     std::fs::write(opts.out.join("summary.json"), text)
         .map_err(|e| format!("can't write the summary: {e}"))?;
@@ -474,7 +711,25 @@ mod tests {
             .join("1700000000-42")
             .join("scratch");
         let line = format!("pane cwd {}", home.display());
-        let clean = scrubbers(&out).iter().fold(line, |t, s| s.scrub_str(&t));
+        let clean = scrubbers(&out, None)
+            .iter()
+            .fold(line, |t, s| s.scrub_str(&t));
         assert!(clean.starts_with("pane cwd <run-root>"), "{clean}");
+    }
+
+    /// A scale-home run's logs name the Test home: its root is scrubbed too.
+    #[test]
+    fn the_scrubbers_cover_the_scale_home_root() {
+        let out = std::env::temp_dir().join("keitora-perf-out");
+        let root = std::env::temp_dir().join("scale-home-root");
+        let line = format!("registry {}", root.join("config").display());
+        let all = scrubbers(&out, Some(&root));
+        assert_eq!(all.len(), 4);
+        let clean = all.iter().fold(line.clone(), |t, s| s.scrub_str(&t));
+        assert!(!clean.contains("scale-home-root"), "{clean}");
+        let without = scrubbers(&out, None)
+            .iter()
+            .fold(line, |t, s| s.scrub_str(&t));
+        assert!(without.contains("scale-home-root"), "{without}");
     }
 }

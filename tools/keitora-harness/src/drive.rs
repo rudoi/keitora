@@ -16,6 +16,17 @@
 //! before and after; the typing run can keep `--load-panes` extra private panes
 //! printing while it types, as the live server's other panes would.
 //!
+//! On the mock, `--load-panes` keeps hidden panes redrawing like TUIs instead
+//! ([`crate::mock_load`]), and `--screen dense|dense-stream` fills the typed pane under its
+//! prompt (and keeps repainting its bottom rows), optionally with the pointer parked over
+//! it (`--pointer-over-pane`), so the hover's link rescan runs on every frame.
+//!
+//! With `--pane-agent fake-redraw` (the private server only) the typing run launches the
+//! fake agent in its redraw mode from the shown pane's shell before each repeat, from a
+//! throwaway Test home deleted at the end, and types into its frame instead of the shell
+//! ([`fake_agent`]). `--load-label` only names, in the report's `env.load_profile`, the load
+//! a runner keeps beside the run.
+//!
 //! Both only ever drive panes this process created. `pane list` (read-only) is the
 //! only call that sees anyone else's.
 //!
@@ -35,17 +46,20 @@ use keitora_harness::isolated::{live_target, pane_diff};
 use keitora_live::server::herdr::PaneInfo;
 use keitora_live::server::scratch::{canonical_root, scratch_root};
 use keitora_probe::inject::{self, Injected};
+use keitora_probe::round_ms;
 use keitora_probe::scrub::{identity, write_public_json, Scrubber};
 use keitora_probe::typing::{
     latency_result, pooled, typing_keys, Results, RunResult, TypingRun, DROP_TIMEOUT,
 };
 use keitora_probe::PERF_DIR;
-use keitora_probe::{duration_ms, round_ms};
 use keitora_terminal::source::{gate_cmd, gate_marker};
 use keitora_terminal::wheel::ScrollDirection;
 use serde_json::{json, Value};
 
-use crate::cli::{InjectorChoice, TerminalsChoice};
+use crate::cli::{value_name, InjectorChoice, PaneAgent, ScreenChoice, TerminalsChoice};
+use crate::mock_load::{dense_fill, Kind, MockLoad, PROMPT_ROWS};
+use crate::perf::{reset_counters, Since};
+use crate::stats::ms;
 use keitora_app::boot::{Scenario, ScenarioCtx};
 use keitora_app::harness::focus::pane::{PaneObserver, TerminalPane};
 use keitora_app::harness::focus::probe::{
@@ -55,6 +69,7 @@ use keitora_app::harness::focus::probe::{
 use keitora_app::harness::focus::FocusShell;
 use keitora_core::run::RunSettings;
 
+mod fake_agent;
 mod select_search;
 
 /// The spike's seed, so the keys typed are the same ones.
@@ -97,8 +112,18 @@ pub struct DriveOptions {
     pub out: Option<PathBuf>,
     /// The mock (a dry run), or Scratch panes on a private keitora-herdr server.
     pub terminals: TerminalsChoice,
-    /// Extra private panes printing while the typing run types.
+    /// Extra panes printing while the typing run types.
     pub load_panes: usize,
+    /// What the typed pane shows while keys are typed (the mock only).
+    pub screen: ScreenChoice,
+    /// Park the pointer over the dense screen before the first key.
+    pub pointer_over_pane: bool,
+    /// The Demo world's scenario, for the report's `env`.
+    pub scenario: String,
+    /// What runs in the typed pane: its shell, or the fake agent's redraw mode.
+    pub pane_agent: PaneAgent,
+    /// The load a runner keeps beside the run, for the report's `env.load_profile`.
+    pub load_label: Option<String>,
 }
 
 impl DriveOptions {
@@ -180,10 +205,6 @@ async fn sleep(cx: &AsyncApp, d: Duration) {
     cx.background_executor().timer(d).await;
 }
 
-pub(crate) fn ms(d: Duration) -> f64 {
-    round_ms(duration_ms(d), 2)
-}
-
 /// Why the typing run has no pane to type into.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoPane {
@@ -235,12 +256,13 @@ fn report_scrubber(terminals: TerminalsChoice) -> Scrubber {
 }
 
 /// Write a report: scrubbed of the run root, the username and the machine name.
-/// In perf builds its `env` gets the GPUI platform's patches and vsync mode.
-fn write_report(opts: &DriveOptions, value: &Value) {
-    #[cfg(any(test, feature = "perf"))]
+/// Its `env` gets the GPUI platform's patches and vsync mode, and it gets the counters
+/// (zeroed at `since`), the process metrics and the memory source.
+fn write_report(opts: &DriveOptions, value: &Value, since: Since) {
     let value = &{
         let mut v = value.clone();
         crate::platform_frames::add_env(&mut v);
+        crate::perf::add_probe_objects(&mut v, since, None);
         v
     };
     let path = opts.out.as_ref();
@@ -311,6 +333,121 @@ fn finish(shell: &Entity<FocusShell>, cx: &mut AsyncApp) {
     cx.update(|cx| cx.quit());
 }
 
+// ── The mock's load, dense screens and pointer ───────────────────────────────
+
+/// How long the dense fill may take to reach the typed pane's model.
+const FILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A registry counter's value now (0 in a build without the registry).
+fn counter(name: &str) -> u64 {
+    keitora_app::harness::counters::snapshot()
+        .counter(name)
+        .unwrap_or(0)
+}
+
+/// Where `--pointer-over-pane` parks the pointer, as a `(col, row)` cell of a
+/// `cols` x `rows` pane: the centre of the dense fill, or nowhere without the flag (then
+/// no pointer is over the pane and the hover's link rescan never runs).
+pub fn pointer_target(pointer_over_pane: bool, cols: u16, rows: u16) -> Option<(usize, usize)> {
+    pointer_over_pane.then(|| {
+        let top = usize::from(PROMPT_ROWS.min(rows));
+        (usize::from(cols) / 2, (top + usize::from(rows)) / 2)
+    })
+}
+
+/// What a typing run measured beside the keys, summed over its repeats, for the pooled
+/// row's `values`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ExtraValues {
+    /// Load panes opened, and the mock frames they were pushed.
+    pub load_panes: usize,
+    pub load_frames: u64,
+    /// The typed pane's grid.
+    pub grid: Option<(u16, u16)>,
+    /// Keys typed, and the grid rows rebuilt meanwhile.
+    pub keys: u64,
+    pub rows_rebuilt: u64,
+    /// Whether the pointer was parked over the pane, the link rows rescanned meanwhile and
+    /// the seconds they were counted over.
+    pub pointer_over_pane: bool,
+    pub link_row_scans: u64,
+    pub seconds: f64,
+}
+
+impl ExtraValues {
+    /// The pooled row's values: `load_panes`, `load_frames`, `grid_cols`, `grid_rows`,
+    /// `rows_rebuilt_per_key`, `link_row_scans_per_s` and `pointer_over_pane`.
+    pub fn values(&self) -> BTreeMap<String, f64> {
+        let mut v = BTreeMap::new();
+        v.insert("load_panes".into(), self.load_panes as f64);
+        v.insert("load_frames".into(), self.load_frames as f64);
+        if let Some((cols, rows)) = self.grid {
+            v.insert("grid_cols".into(), f64::from(cols));
+            v.insert("grid_rows".into(), f64::from(rows));
+        }
+        if self.keys > 0 {
+            let per_key = self.rows_rebuilt as f64 / self.keys as f64;
+            v.insert("rows_rebuilt_per_key".into(), round_ms(per_key, 2));
+        }
+        let per_s = if self.seconds > 0.0 {
+            self.link_row_scans as f64 / self.seconds
+        } else {
+            0.0
+        };
+        v.insert("link_row_scans_per_s".into(), round_ms(per_s, 2));
+        v.insert(
+            "pointer_over_pane".into(),
+            if self.pointer_over_pane { 1.0 } else { 0.0 },
+        );
+        v
+    }
+}
+
+/// Fill the typed pane under its prompt rows and wait for the fill to reach its model.
+async fn fill_dense(
+    mock: &keitora_terminal::source::mock::MockSource,
+    pane: &Entity<TerminalPane>,
+    wake: &Wake,
+    cx: &mut AsyncApp,
+) -> bool {
+    let (lane, (cols, rows)) = pane.read_with(cx, |p, _| (p.lane().to_string(), p.model().size()));
+    mock.push_bytes(&lane, &dense_fill(cols, rows));
+    let last = usize::from(rows.saturating_sub(1));
+    wait_for(cx, wake, FILL_TIMEOUT, |cx| {
+        pane.read_with(cx, |p, _| p.model().row_text(last).starts_with('r')) && at_prompt(pane, cx)
+    })
+    .await
+}
+
+/// Park the pointer over the pane's cell `(col, row)`: one window mouse move, as a real
+/// pointer resting there sends.
+fn park_pointer(
+    handle: AnyWindowHandle,
+    pane: &Entity<TerminalPane>,
+    (col, row): (usize, usize),
+    cx: &mut AsyncApp,
+) -> bool {
+    let Some(at) = pane.read_with(cx, |p, _| p.cell_center(col, row)) else {
+        return false;
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(crate::scripted::input_move(at, false), cx);
+        window.refresh();
+    })
+    .is_ok()
+}
+
+/// The lanes and sizes of `panes`, for the mock's pushing tasks.
+pub(crate) fn lane_sizes(
+    panes: &[Entity<TerminalPane>],
+    cx: &mut AsyncApp,
+) -> Vec<(String, (u16, u16))> {
+    panes
+        .iter()
+        .map(|p| p.read_with(cx, |p, _| (p.lane().to_string(), p.model().size())))
+        .collect()
+}
+
 // ── The typing run ───────────────────────────────────────────────────────────
 
 /// Start `perf typing` on the shown pane.
@@ -325,10 +462,14 @@ pub fn start_typing(
         let mut runs = Vec::new();
         let mut repeats = Vec::new();
         let mut notes = Vec::new();
+        let mut since = Since::ProcessStart;
         let keys = typing_keys(SEED, opts.keys);
         let mut grid = String::new();
+        let mut extra = ExtraValues::default();
         let wake = Wake::new(&shell, cx);
         let stage_error = shell.read_with(cx, |s, _| s.stage_error().map(str::to_string));
+        // The fake agent's Test home, kept until the panes are closed, then deleted.
+        let mut fake_home = None;
         let load = match (&stage_error, opts.load_panes) {
             (None, n) if n > 0 => match open_load_panes(&shell, n, &wake, cx).await {
                 Ok(panes) => Ok(panes),
@@ -355,7 +496,23 @@ pub fn start_typing(
             Ok((pane, load)) => {
                 let (cols, rows) = pane.read_with(cx, |p, _| p.model().size());
                 grid = format!("{cols}x{rows}");
-                for r in 1..=opts.runs {
+                extra.grid = Some((cols, rows));
+                extra.load_panes = load.len();
+                let mock = shell.read_with(cx, |s, _| s.mock().cloned());
+                let mut parked = false;
+                // No repeat runs without the fake agent it was asked to type into.
+                let mut repeats_to_run = opts.runs;
+                if opts.pane_agent == PaneAgent::FakeRedraw {
+                    match fake_agent::FakeHome::create() {
+                        Ok(home) => fake_home = Some(home),
+                        Err(e) => {
+                            notes.push(format!("the fake agent's Test home: {e}"));
+                            FAILED.store(true, Ordering::SeqCst);
+                            repeats_to_run = 0;
+                        }
+                    }
+                }
+                for r in 1..=repeats_to_run {
                     if let Err(screen) = gate(&pane, &wake, cx, GATE_BASE + r).await {
                         notes.push(format!(
                             "repeat {r}: the ready gate never passed; screen tail {screen}"
@@ -363,19 +520,91 @@ pub fn start_typing(
                         repeats.push((true, BTreeMap::new()));
                         continue;
                     }
-                    let ends = if load.is_empty() {
-                        None
-                    } else {
-                        match start_load(&load, keys.len(), r, &wake, cx).await {
+                    if let Some(home) = &fake_home {
+                        if let Err(e) = fake_agent::launch(home, &pane, &wake, cx).await {
+                            notes.push(format!("repeat {r}: {e}"));
+                            repeats.push((true, BTreeMap::new()));
+                            continue;
+                        }
+                    }
+                    if opts.screen != ScreenChoice::Normal {
+                        let filled = match &mock {
+                            Some(m) => fill_dense(m, &pane, &wake, cx).await,
+                            None => false,
+                        };
+                        if !filled {
+                            notes.push(format!("repeat {r}: the dense fill never showed"));
+                            repeats.push((true, BTreeMap::new()));
+                            continue;
+                        }
+                    }
+                    // The pointer is parked once, before the first key, and never moves.
+                    if let (false, Some(cell)) =
+                        (parked, pointer_target(opts.pointer_over_pane, cols, rows))
+                    {
+                        parked = park_pointer(handle, &pane, cell, cx);
+                        extra.pointer_over_pane = parked;
+                        if !parked {
+                            notes.push("the pointer could not be parked over the pane".into());
+                        }
+                    }
+                    // On the mock, the load panes redraw like TUIs; on the private server
+                    // they run a bounded loop.
+                    let mut mock_load = None;
+                    let ends = match (&mock, load.is_empty()) {
+                        (_, true) => None,
+                        (Some(m), false) => {
+                            mock_load =
+                                Some(MockLoad::start(m, Kind::Tui, lane_sizes(&load, cx), cx));
+                            None
+                        }
+                        (None, false) => match start_load(&load, keys.len(), r, &wake, cx).await {
                             Ok(ends) => Some(ends),
                             Err(e) => {
                                 notes.push(format!("repeat {r}: {e}"));
                                 None
                             }
-                        }
+                        },
                     };
+                    let stream = match (&mock, opts.screen) {
+                        (Some(m), ScreenChoice::DenseStream) => Some(MockLoad::start(
+                            m,
+                            Kind::Stream,
+                            lane_sizes(std::slice::from_ref(&pane), cx),
+                            cx,
+                        )),
+                        _ => None,
+                    };
+                    // The counters cover the typing: from just before the first key of the
+                    // first repeat, the pane ready and the load panes up.
+                    if since == Since::ProcessStart {
+                        since = reset_counters();
+                    }
+                    let (rebuilt, scans, t0) = (
+                        counter("rows_rebuilt"),
+                        counter("link_row_scans"),
+                        Instant::now(),
+                    );
                     let (mut result, samples) =
                         typing_once(&pane, &wake, cx, &opts, r, &keys).await;
+                    extra.seconds += t0.elapsed().as_secs_f64();
+                    // Back to the shell for the next gate: the agent ends on a typed `exit`.
+                    if fake_home.is_some() {
+                        if let Err(e) = fake_agent::quit(&pane, &wake, cx).await {
+                            result.notes.push(e);
+                        }
+                    }
+                    extra.keys += keys.len() as u64;
+                    extra.rows_rebuilt += counter("rows_rebuilt").saturating_sub(rebuilt);
+                    extra.link_row_scans += counter("link_row_scans").saturating_sub(scans);
+                    if let Some(s) = stream {
+                        s.stop();
+                    }
+                    if let Some(l) = mock_load {
+                        let frames = l.stop();
+                        extra.load_frames += frames;
+                        result.values.insert("load_frames".into(), frames as f64);
+                    }
                     if let Some(ends) = ends {
                         if let Err(e) = wait_load(&load, ends, r, &wake, cx).await {
                             result.notes.push(e);
@@ -391,6 +620,7 @@ pub fn start_typing(
         runs.push(pooled("typing", &repeats));
         if let Some(r) = runs.last_mut() {
             r.notes.append(&mut notes);
+            r.values.extend(extra.values());
         }
         let mut env = typing_env(handle, &opts, &grid, &shell, cx).await;
         // Close the panes now, so a private server's teardown goes in the report.
@@ -399,6 +629,11 @@ pub fn start_typing(
             env.insert("private_server_teardown".into(), report.summary.clone());
             if !report.clean {
                 FAILED.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(home) = fake_home {
+            if let Err(e) = home.remove(cx).await {
+                eprintln!("keitora-harness: {e}");
             }
         }
         let processes = match opts.terminals {
@@ -424,10 +659,20 @@ pub fn start_typing(
             "keitora-harness: typing done in {:.1} s",
             started.elapsed().as_secs_f64()
         );
-        write_report(&opts, &serde_json::to_value(&results).unwrap_or_default());
+        let mut report = serde_json::to_value(&results).unwrap_or_default();
+        with_load_profile(&mut report, opts.load_label.as_deref());
+        write_report(&opts, &report, since);
         finish(&shell, cx);
     })
     .detach();
+}
+
+/// Record the load a runner kept beside the run (`--load-label`) as the report's
+/// `env.load_profile`: the label, or `null` without one.
+fn with_load_profile(report: &mut Value, label: Option<&str>) {
+    if let Some(env) = report.get_mut("env").and_then(Value::as_object_mut) {
+        env.insert("load_profile".into(), json!(label));
+    }
 }
 
 /// Between repeats, as the spike did: Ctrl+C (through the key path), a pause, then
@@ -633,18 +878,19 @@ async fn typing_env(
                 format!("{} (patched)", field("version")),
             );
             env.insert("herdr_server_vars".into(), field("server_vars"));
-            env.insert("load_panes".into(), opts.load_panes.to_string());
         }
     }
+    env.insert("load_panes".into(), opts.load_panes.to_string());
+    env.insert("pane_agent".into(), value_name(opts.pane_agent));
+    env.insert("scenario".into(), opts.scenario.clone());
+    let rail = shell.read_with(cx, |s, _| s.rail().clone());
+    let expanded = rail.read_with(cx, |r, _| {
+        r.store().props().iter().filter(|p| p.expanded).count()
+    });
+    env.insert("expanded_groups".into(), expanded.to_string());
+    env.insert("screen".into(), value_name(opts.screen));
     env.insert("terminals".into(), opts.terminals_name().into());
-    env.insert(
-        "injector".into(),
-        match opts.injector {
-            InjectorChoice::Hires => "hires",
-            InjectorChoice::Gpui => "gpui",
-        }
-        .into(),
-    );
+    env.insert("injector".into(), value_name(opts.injector));
     if let Some((current, finest, coarsest)) = inject::timer_resolution() {
         env.insert(
             "timer_resolution_ms".into(),
@@ -781,6 +1027,7 @@ pub fn start_smoke(
             write_report(
                 &opts,
                 &json!({ "terminals": opts.terminals_name(), "stage_error": e, "clean": false }),
+                Since::ProcessStart,
             );
             finish(&shell, cx);
             return;
@@ -871,7 +1118,7 @@ pub fn start_smoke(
         if !clean {
             FAILED.store(true, Ordering::SeqCst);
         }
-        write_report(&opts, &report);
+        write_report(&opts, &report, Since::ProcessStart);
         cx.update(|cx| cx.quit());
     })
     .detach();
@@ -906,6 +1153,60 @@ mod tests {
         );
         let e = no_pane_note(&NoPane::StageError("gone".into())).unwrap();
         assert!(e.contains("error state: gone") && !e.contains("bare prompt"));
+    }
+
+    #[test]
+    fn pointer_over_pane_flag_sets_values_without_a_window() {
+        // Without the flag nothing is parked, so no pointer is over the pane.
+        assert_eq!(pointer_target(false, 220, 70), None);
+        // With it, the centre of the dense fill: below the prompt rows, mid-width.
+        let (col, row) = pointer_target(true, 220, 70).unwrap();
+        assert_eq!(col, 110);
+        assert!(row >= usize::from(PROMPT_ROWS) && row < 70, "{row}");
+        assert_eq!(row, (usize::from(PROMPT_ROWS) + 70) / 2);
+        // The pooled values say whether it was parked, and the rescans per second.
+        let quiet = ExtraValues {
+            keys: 300,
+            seconds: 20.0,
+            ..ExtraValues::default()
+        };
+        let v = quiet.values();
+        assert_eq!(v["pointer_over_pane"], 0.0);
+        assert_eq!(v["link_row_scans_per_s"], 0.0);
+        let hover = ExtraValues {
+            pointer_over_pane: true,
+            link_row_scans: 1_200,
+            keys: 300,
+            rows_rebuilt: 450,
+            seconds: 20.0,
+            grid: Some((220, 70)),
+            load_panes: 3,
+            load_frames: 1_800,
+        };
+        let v = hover.values();
+        assert_eq!(v["pointer_over_pane"], 1.0);
+        assert_eq!(v["link_row_scans_per_s"], 60.0);
+        assert_eq!(v["rows_rebuilt_per_key"], 1.5);
+        assert_eq!((v["grid_cols"], v["grid_rows"]), (220.0, 70.0));
+        assert_eq!((v["load_panes"], v["load_frames"]), (3.0, 1_800.0));
+        // No keys typed: no per-key number at all, rather than a division by zero.
+        assert!(!ExtraValues::default()
+            .values()
+            .contains_key("rows_rebuilt_per_key"));
+    }
+
+    #[test]
+    fn load_label_writes_env_load_profile_and_null_without() {
+        let report = || json!({ "app": "keitora-harness", "env": { "load_panes": "0" } });
+        let mut with = report();
+        with_load_profile(&mut with, Some("cpu:16"));
+        assert_eq!(with["env"]["load_profile"], json!("cpu:16"));
+        assert_eq!(with["env"]["load_panes"], json!("0"));
+        let mut without = report();
+        with_load_profile(&mut without, None);
+        let env = without["env"].as_object().unwrap();
+        assert!(env.contains_key("load_profile"), "{without}");
+        assert!(env["load_profile"].is_null(), "{without}");
     }
 
     #[test]

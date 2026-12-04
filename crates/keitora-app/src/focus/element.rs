@@ -276,6 +276,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        keitora_probe_counters::zone!("keitora.prepaint");
         #[cfg(any(test, feature = "perf"))]
         let traced = self.stamp.zip(self.rendered_at).map(|(v, r)| {
             (
@@ -333,6 +334,7 @@ impl Element for TerminalElement {
             let font = &self.font;
             // The text and runs are only built when the shape is not cached.
             let shaped = cache.get_or_insert_with(mix_keys(row, frame), || {
+                keitora_probe_counters::inc(keitora_probe_counters::Counter::RowsRebuilt);
                 let (text, spans) = row_text_runs(cells);
                 (!text.is_empty()).then(|| {
                     let runs: Vec<TextRun> = spans
@@ -447,6 +449,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        keitora_probe_counters::zone!("keitora.paint");
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(fill(bounds, color(self.colors.background)));
             for (b, c) in pp.bgs.drain(..) {
@@ -457,9 +460,16 @@ impl Element for TerminalElement {
             for b in pp.selection.drain(..) {
                 window.paint_quad(fill(b, sel));
             }
+            keitora_probe_counters::inc_by(
+                keitora_probe_counters::Counter::RowsPainted,
+                pp.lines.len() as u64,
+            );
+            let mut glyphs = 0;
             for (origin, line) in &pp.lines {
+                glyphs += line.len() as u64;
                 let _ = line.paint(*origin, pp.line_h, TextAlign::Left, None, window, cx);
             }
+            keitora_probe_counters::inc_by(keitora_probe_counters::Counter::GlyphsPainted, glyphs);
             let fg = color(self.colors.foreground);
             for b in pp.underline.drain(..) {
                 window.paint_quad(fill(b, fg));
@@ -623,5 +633,32 @@ mod tests {
         assert_eq!(base, cursor_key('a', plain));
         assert_ne!(base, cursor_key('b', plain));
         assert_ne!(base, cursor_key('a', bold));
+    }
+
+    /// Every keystroke-path zone, once, in the file the profiling notes name. Without a
+    /// profiler this pins the zone names the notes list.
+    #[test]
+    fn zone_names_match_the_documented_set() {
+        const PANE: &str = include_str!("pane.rs");
+        const ELEMENT: &str = include_str!("element.rs");
+        const PRESENT: &str = include_str!("../present.rs");
+        const STREAM: &str = include_str!("../../../keitora-stream/src/stream.rs");
+        let zones: [(&str, &str); 8] = [
+            ("keitora.key_down", PANE),
+            ("keitora.send_input", PANE),
+            ("keitora.stream_write", STREAM),
+            ("keitora.service", PANE),
+            ("keitora.stream_pump", STREAM),
+            ("keitora.prepaint", ELEMENT),
+            ("keitora.paint", ELEMENT),
+            ("keitora.present", PRESENT),
+        ];
+        for (name, source) in zones {
+            // Built at run time so this test's own text never matches.
+            // The source text is the whole file on every OS, so a zone in Windows-only
+            // code (the eager present) is still counted once.
+            let call = format!("zone!(\"{name}\")");
+            assert_eq!(source.matches(&call).count(), 1, "{name}");
+        }
     }
 }

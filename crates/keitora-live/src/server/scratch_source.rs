@@ -103,7 +103,9 @@ impl StreamPort for OwnedPort {
         if !self.owned.owns_terminal(&pane.0) {
             return Err(LinkError::NotFound);
         }
-        self.inner.open(pane, size, history_rows)
+        let link = self.inner.open(pane, size, history_rows)?;
+        keitora_probe_counters::stamps::stamp("pipe_open");
+        Ok(link)
     }
 }
 
