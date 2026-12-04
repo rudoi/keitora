@@ -19,6 +19,7 @@ pub mod layout;
 pub mod rails;
 mod scale;
 mod seed;
+mod template;
 
 pub use agents::{built_fake_agents, fake_agents_not_built, FakeSource, PLACEHOLDER_AGENT};
 pub use cli::{built_keitora_cli, keitora_cli_not_built, CliSource};

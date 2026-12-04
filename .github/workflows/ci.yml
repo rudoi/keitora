@@ -1,8 +1,13 @@
 name: CI
 
-# This repo uses only GitHub-authored actions (actions/*), so the Rust toolchain comes
-# from the runner's preinstalled rustup and caching is done with actions/cache directly. The shared
-# setup lives in local composite actions (.github/actions), which follow the same rule.
+# This runs on every PR and is deliberately Linux-only, the cheap fast runner. The Windows and macOS
+# test suites are slow and expensive, so they are on-demand in .github/workflows/native-tests.yml
+# (trigger them before a release or when touching platform-specific code), not part of the PR gate.
+#
+# Third-party actions are allowed only when pinned to a full commit SHA (with the version in a trailing
+# comment). Today that is Swatinem/rust-cache (cargo caching, which prunes and bounds the cache) and
+# taiki-e/install-action (installs cargo-nextest). Everything else is a GitHub-authored action
+# (actions/*); the release workflows still use the local composite setup-rust/save-rust-cache actions.
 
 on:
   pull_request:
@@ -37,15 +42,14 @@ jobs:
       - run: rustup toolchain install
       - run: cargo fmt --all --check
 
-  rust-os:
-    name: rust-os (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    # Linux is informational until promoted: Keitora doesn't ship there yet.
-    continue-on-error: ${{ matrix.os == 'ubuntu-latest' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+  # The Rust gate that runs on every PR. Linux only: it is the cheap (1x minutes), fast runner and
+  # catches compile and logic regressions continuously. The Windows and macOS suites are expensive
+  # and slow, so they do NOT run on every PR — they run on demand via the native-tests workflow
+  # (.github/workflows/native-tests.yml). Run those before a release or when touching
+  # platform-specific code (PTY/ConPTY, process spawning, path handling, the perf/screenshot Windows
+  # tooling, or the GPUI macOS backend), since Linux cannot cover those paths.
+  rust-linux:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -54,83 +58,77 @@ jobs:
       # Wayland needs nothing: wayland-sys is built with `dlopen`, so its build script links nothing.
       # The image already has build-essential and pkg-config. No test opens a window: no Xvfb.
       - name: Install Linux prerequisites
-        if: runner.os == 'Linux'
         run: >-
           sudo apt-get update && sudo apt-get install -y
           libdbus-1-dev libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
 
-      # Dependency builds are the expensive part, so the action caches the cargo registry/git checkouts and
-      # target/. PRs only restore; pushes to main save, so PR runs don't churn the repo's cache
-      # quota and evict main's entry.
-      - uses: ./.github/actions/setup-rust
-        id: cargo-cache
+      # The toolchain pinned in rust-toolchain.toml (profile = minimal, rustfmt + clippy).
+      - run: rustup toolchain install
+
+      # Dependency builds are the expensive part. rust-cache caches the cargo registry/git checkouts
+      # and target/, keyed on the rustc version, Cargo.lock, lockfiles and the job; it prunes the
+      # workspace crates and stale deps before saving, so the cache stays bounded against the repo's
+      # ~10 GB Actions quota. save-if keeps the old policy: PRs only restore, pushes to main save.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # nextest runs every test binary in one pool, so the slow crates overlap instead of running one
+      # after another. install-action downloads a prebuilt, checksum-verified nextest; the tool version
+      # is pinned here and the action itself is pinned to a commit SHA above. The `ci` profile lives in
+      # .config/nextest.toml.
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: nextest@0.9.150
 
       # The workspace already denies warnings via [workspace.lints]; the flag keeps that explicit.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # #[ignore]d tests (real herdr, helper children) are never run here.
-      # --no-fail-fast: one run reports every crate's failures, not just the first's.
-      - run: cargo test --workspace --locked --no-fail-fast
-
-      # Keep only third-party dependency artifacts: workspace crates rebuild every run anyway.
-      - name: Save cargo cache
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: ./.github/actions/save-rust-cache
-        with:
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-          trim: >-
-            target/debug/build/keitora-* target/debug/deps/keitora* target/debug/deps/libkeitora*
-            target/debug/.fingerprint/keitora* target/debug/keitora*
-
-      # The GPUI app's other feature sets. `--all-targets` above unifies the dev-dependency
-      # test-support into the bins, so the shipping bins (no test-support) are only compiled here,
-      # on every OS. These run after the save on purpose, so the cache keeps the workspace build only.
-      - name: "GPUI: shipping bins"
+      # The shipping bins on their own. `--all-targets` above unifies the dev-dependency test-support
+      # into the bins, so the shipping bins (no test-support) are only compiled here.
+      - name: "Lint: shipping bins"
         run: cargo clippy --workspace --bins --locked -- -D warnings
+      # #[ignore]d tests (real herdr, helper children) are never run here. The `ci` profile sets
+      # fail-fast = false, so one run reports every crate's failures, not just the first's.
+      - run: cargo nextest run --workspace --locked --profile ci
+      # nextest does not run doctests; this does. `if: always()` so a failing nextest step still
+      # reports doctest failures in the same run, as the old single `cargo test` did.
+      - name: Doctests
+        if: always()
+        run: cargo test --doc --workspace --locked
+      - name: Upload nextest results
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: nextest-junit-linux
+          path: target/nextest/ci/junit.xml
+          # warn (not ignore): if the junit path ever breaks, the log says so instead of the timing
+          # artifact silently vanishing. Still never fails the job.
+          if-no-files-found: warn
 
-      - name: "Perf feature: type-check (macOS and Linux)"
-        if: runner.os != 'Windows'
+      # The perf/tracy harness features and the probe crates are not Windows-only tooling, so a
+      # cheap type-check here keeps them compiling on every PR. (The perf+screenshot feature *tests*
+      # need Windows — DWM/QPC — and run in the on-demand native-tests workflow.)
+      - name: "Perf feature: type-check"
         run: cargo check -p keitora-harness --features perf --locked
-
-      - name: "Probe crates: every feature (macOS and Linux)"
-        if: runner.os != 'Windows'
+      - name: "Probe crates: every feature"
         run: cargo check -p keitora-loadgen -p keitora-probe-counters --all-features --locked
-
-      - name: "Tracy feature: type-check (macOS and Linux)"
-        if: runner.os != 'Windows'
+      - name: "Tracy feature: type-check"
         run: cargo check -p keitora-harness --features tracy --locked
 
-      # The perf and screenshot features are Windows tooling (perf reads DWM and QPC), and Windows
-      # is the shipping platform, so their lint and tests run there only. Only the harness turns
-      # them on (it forwards them to keitora-app); the shipping bins never do. Every feature at once
-      # lints every feature-gated line; the one thing a single-feature build could add is a
-      # dead-code warning for code only the other feature uses, a gap accepted to save two builds.
-      - name: "GPUI: every feature, all targets"
-        if: runner.os == 'Windows'
-        run: cargo clippy --workspace --all-targets --features keitora-harness/perf,keitora-harness/screenshot --locked -- -D warnings
-      # The lib and bin targets' tests: every feature gate lives in the keitora-app lib, whose
-      # tests are its lib target's (`--lib`; without it the feature-gated tests would silently stop
-      # running), and the bins' (the harness's runners and CLI). `--workspace` keeps the feature resolution of the workspace test
-      # build; `-p keitora-app` resolves shared dependencies (serde, futures, windows, the gpui
-      # stack) differently and rebuilds dozens of crates.
-      - name: "GPUI: feature-gated tests"
-        if: runner.os == 'Windows'
-        run: cargo test --workspace --lib --bins --features keitora-harness/perf,keitora-harness/screenshot --locked
-
-  # The required check. Its name stays `rust` however the matrix changes. Informational legs carry
-  # continue-on-error, so a failure there doesn't fail rust-os; promote a leg by dropping it from that condition.
+  # The required check. Its name stays `rust` however the jobs change.
   rust:
-    needs: [fmt, rust-os, scripts]
+    needs: [fmt, rust-linux, scripts]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require fmt, the scripts and every required leg
+      - name: Require fmt, the scripts and the Linux suite
         env:
           FMT_RESULT: ${{ needs.fmt.result }}
-          RUST_OS_RESULT: ${{ needs.rust-os.result }}
+          RUST_LINUX_RESULT: ${{ needs.rust-linux.result }}
           SCRIPTS_RESULT: ${{ needs.scripts.result }}
         run: |
-          echo "fmt: $FMT_RESULT, rust-os: $RUST_OS_RESULT, scripts: $SCRIPTS_RESULT"
-          [ "$FMT_RESULT" = success ] && [ "$RUST_OS_RESULT" = success ] && [ "$SCRIPTS_RESULT" = success ]
+          echo "fmt: $FMT_RESULT, rust-linux: $RUST_LINUX_RESULT, scripts: $SCRIPTS_RESULT"
+          [ "$FMT_RESULT" = success ] && [ "$RUST_LINUX_RESULT" = success ] && [ "$SCRIPTS_RESULT" = success ]
 
   # The release and CI scripts (scripts/*.ts) and their tests. Nothing here is platform-specific, so
   # it runs on the cheaper, faster Linux runner.

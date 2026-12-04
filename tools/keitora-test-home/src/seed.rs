@@ -47,9 +47,16 @@ impl TestHome {
             default_cli: Some(CliKind::Claude),
             ..UserConfig::default()
         };
+        // The git repos are the expensive, path-independent part. Seed them once into a shared
+        // template and copy them here; a world with no projects has nothing to copy. The cheap,
+        // path-dependent part (registry, task stores, home dirs) is written per home below.
+        if !world.projects.is_empty() {
+            let template = crate::template::ensure_template(world)?;
+            crate::template::clone_repos_into(&th, &template, world)?;
+        }
         for project in &world.projects {
-            let repo = th.create_project(project)?;
-            th.write_workflows(project, world, &repo)?;
+            let repo = th.root.join("repos").join(&project.worktrees[0].name);
+            std::fs::create_dir_all(th.home().join(&project.key)).map_err(io)?;
             registry.register(&project.key, repo);
             th.write_tasks(&project.key, world)?;
             th.write_sessions(&project.key, world)?;
@@ -89,7 +96,7 @@ impl TestHome {
         Ok(())
     }
 
-    fn create_project(&self, project: &WorldProject) -> Result<PathBuf, String> {
+    pub(crate) fn create_project(&self, project: &WorldProject) -> Result<PathBuf, String> {
         let main = &project.worktrees[0].name;
         let repo = self.root.join("repos").join(main);
         std::fs::create_dir_all(&repo).map_err(io)?;
@@ -138,7 +145,7 @@ impl TestHome {
 
     /// Write each of `project`'s worktrees' workflow stage in `world` as the
     /// `WORKFLOW_STATE.json` a `/workflow` run leaves, naming the worktree's branch.
-    fn write_workflows(
+    pub(crate) fn write_workflows(
         &self,
         project: &WorldProject,
         world: &World,
@@ -382,7 +389,7 @@ impl TestHome {
     }
 
     /// Run `git` in `cwd` with no user or system configuration and no inherited repo.
-    fn git(&self, cwd: &Path, args: &[&str]) -> Result<(), String> {
+    pub(crate) fn git(&self, cwd: &Path, args: &[&str]) -> Result<(), String> {
         let out = git_command()
             .current_dir(cwd)
             .env("GIT_CONFIG_GLOBAL", self.root.join(".gitconfig"))

@@ -1,0 +1,131 @@
+name: Native tests (Windows + macOS)
+
+# The Windows and macOS test suites, run on demand rather than on every PR: they are slow and the
+# runners are expensive (Windows is billed 2x, macOS 10x), so the PR gate (ci.yml) stays Linux-only.
+# Trigger this before a release, or after changing platform-specific code — PTY/ConPTY, process
+# spawning, path/canonicalization, file-locking, the perf/screenshot Windows tooling, or the GPUI
+# macOS backend — none of which Linux exercises.
+#
+# Run it from the Actions tab ("Run workflow") or: gh workflow run native-tests.yml [-f os=windows|macos|both]
+#
+# Third-party actions are pinned to a full commit SHA, same policy as ci.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Which platform(s) to test
+        type: choice
+        options: [both, windows, macos]
+        default: both
+
+permissions:
+  contents: read
+
+env:
+  HUSKY: 0
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  windows:
+    if: ${{ inputs.os == 'both' || inputs.os == 'windows' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Windows Defender real-time scanning taxes the compiler's and git's many small-file reads and
+      # writes. Exclude the build and tool dirs, and the per-user TEMP: the test suite builds every
+      # Test home there (std::env::temp_dir()), so the Test-home copies and git runs land in it too.
+      # Fail-soft: the cmdlet may be absent or need admin, and scanning may already be off.
+      - name: Exclude the build dirs from Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath `
+              "$env:GITHUB_WORKSPACE", "$env:RUNNER_TEMP", "$env:TEMP", "$HOME\.cargo", "$HOME\.rustup"
+            Add-MpPreference -ExclusionProcess "cargo.exe", "rustc.exe", "link.exe", "git.exe"
+            Write-Host "Defender exclusions added."
+          } catch {
+            Write-Host "Could not add Defender exclusions (continuing): $_"
+          }
+
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: nextest@0.9.150
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: "Lint: shipping bins"
+        run: cargo clippy --workspace --bins --locked -- -D warnings
+      - run: cargo nextest run --workspace --locked --profile ci
+      - name: Doctests
+        if: always()
+        run: cargo test --doc --workspace --locked
+      - name: Upload nextest results
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: nextest-junit-windows
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+
+      # The perf and screenshot features are Windows-only tooling (perf reads DWM and QPC); only the
+      # harness turns them on. Every feature at once lints every feature-gated line; the build stays
+      # workspace-wide (feature unification unchanged) while the -E filterset runs only the two
+      # packages that carry feature-gated tests.
+      - name: "Lint: perf + screenshot features, all targets"
+        run: cargo clippy --workspace --all-targets --features keitora-harness/perf,keitora-harness/screenshot --locked -- -D warnings
+      - name: "Tests: perf + screenshot features"
+        run: >-
+          cargo nextest run --workspace --lib --bins
+          --features keitora-harness/perf,keitora-harness/screenshot --locked --profile ci
+          --no-tests=warn -E 'package(keitora-app) + package(keitora-harness)'
+      - name: Upload nextest results (feature-gated)
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: nextest-junit-windows-features
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+
+  macos:
+    if: ${{ inputs.os == 'both' || inputs.os == 'macos' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: nextest@0.9.150
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: "Lint: shipping bins"
+        run: cargo clippy --workspace --bins --locked -- -D warnings
+      - run: cargo nextest run --workspace --locked --profile ci
+      - name: Doctests
+        if: always()
+        run: cargo test --doc --workspace --locked
+      - name: Upload nextest results
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: nextest-junit-macos
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+
+      # The perf/tracy harness features and the probe crates build on non-Windows too; a cheap
+      # type-check keeps them honest on macOS (ci.yml covers the Linux side on every PR).
+      - name: "Perf feature: type-check"
+        run: cargo check -p keitora-harness --features perf --locked
+      - name: "Probe crates: every feature"
+        run: cargo check -p keitora-loadgen -p keitora-probe-counters --all-features --locked
+      - name: "Tracy feature: type-check"
+        run: cargo check -p keitora-harness --features tracy --locked

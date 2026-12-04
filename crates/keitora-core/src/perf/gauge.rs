@@ -77,17 +77,30 @@ mod tests {
         assert!(first.mem_bytes > 0, "{first:?}");
         // Started this run: well under a day.
         assert!(first.uptime_secs < 86_400, "{first:?}");
-        // Burn a core for a while: the next reading sees it.
-        let until = Instant::now() + Duration::from_millis(600);
-        let mut n = 0u64;
-        while Instant::now() < until {
-            n = std::hint::black_box(n.wrapping_add(1));
-        }
-        let second = g.read(std::process::id()).expect("this process runs");
-        assert!(
-            second.cpu_percent.is_some_and(|c| c > 0.0 && c <= 100.0),
-            "{second:?}"
-        );
+        // Burn CPU and re-read until a nonzero rate registers. One burst is plenty on an idle
+        // machine; a CI box saturated by the rest of the run (under nextest every test is its own
+        // process, so all cores are busy) can preempt this thread enough that a single burst rounds
+        // to 0.0. So keep burning up to a generous deadline rather than demanding the first
+        // post-burn read already be nonzero. Every reading past the first is still a rate in range.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let cpu = loop {
+            let until = Instant::now() + Duration::from_millis(300);
+            let mut n = 0u64;
+            while Instant::now() < until {
+                n = std::hint::black_box(n.wrapping_add(1));
+            }
+            let r = g.read(std::process::id()).expect("this process runs");
+            let c = r.cpu_percent.expect("a later reading is a rate");
+            assert!((0.0..=100.0).contains(&c), "{r:?}");
+            if c > 0.0 {
+                break c;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "burning a core registered no CPU after 20s: {r:?}"
+            );
+        };
+        assert!(cpu > 0.0);
     }
 
     #[test]
