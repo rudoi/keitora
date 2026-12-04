@@ -5,14 +5,17 @@
 //! `packaging/README.md`. `scripts/bundle.ps1`
 //! runs it. The release's other steps:
 //!
-//! - `keitora-bundle check-release <dir> <version> [--updater-pubkey KEY]`: check a release
-//!   folder's Windows installer and its signature with the updater's own code.
+//! - `keitora-bundle check-release <dir> <version> [--platform windows|macos|all]
+//!   [--updater-pubkey KEY]`: check a release folder with the updater's own code: the Windows
+//!   installer and its signature, and the Mac DMG, update archive and its signature, the archive
+//!   unpacked as an update unpacks it (all five files by default).
 //! - `keitora-bundle keygen --out <dir>`: a throwaway updater key pair for a dry run
 //!   (`updater.key`, `updater.pub`; the password is `dry-run`). Never a release key.
 #![allow(clippy::disallowed_methods)] // this crate is its own process: it reads its environment
 
 use std::path::PathBuf;
 
+use keitora_bundle::release_check::Platforms;
 use keitora_bundle::run::{run, Options};
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -50,17 +53,55 @@ const DRY_RUN_PASSWORD: &str = "dry-run";
 /// `keitora-bundle <subcommand> ...`, or `None` when `cmd` is not one (a bundle run).
 fn subcommand(cmd: &str, rest: &[String]) -> Option<Result<(), String>> {
     Some(match (cmd, rest) {
-        ("check-release", [dir, version]) => check_release(dir, version, None),
-        ("check-release", [dir, version, flag, key]) if flag == "--updater-pubkey" => {
-            check_release(dir, version, Some(key_arg(key)))
-        }
-        ("check-release", _) => {
-            Err("check-release wants <dir> <version> [--updater-pubkey KEY]".into())
-        }
+        ("check-release", rest) => parse_check_release(rest).and_then(|c| {
+            check_release(
+                &c.dir,
+                &c.version,
+                c.key.as_deref().map(key_arg),
+                c.platforms,
+            )
+        }),
         ("keygen", [flag, out]) if flag == "--out" => keygen(out),
         ("keygen", _) => Err("keygen wants --out <dir>".into()),
         _ => return None,
     })
+}
+
+const CHECK_RELEASE_USAGE: &str =
+    "check-release wants <dir> <version> [--platform windows|macos|all] [--updater-pubkey KEY]";
+
+/// `check-release`'s arguments, the key as given (text or a file).
+#[derive(Debug, PartialEq, Eq)]
+struct CheckRelease {
+    dir: String,
+    version: String,
+    key: Option<String>,
+    platforms: Platforms,
+}
+
+fn parse_check_release(rest: &[String]) -> Result<CheckRelease, String> {
+    let [dir, version, flags @ ..] = rest else {
+        return Err(CHECK_RELEASE_USAGE.into());
+    };
+    let mut c = CheckRelease {
+        dir: dir.clone(),
+        version: version.clone(),
+        key: None,
+        platforms: Platforms::default(),
+    };
+    let mut it = flags.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or(CHECK_RELEASE_USAGE)?;
+        match flag.as_str() {
+            "--updater-pubkey" if c.key.is_none() => c.key = Some(value.clone()),
+            "--platform" => {
+                c.platforms = Platforms::parse(value)
+                    .ok_or_else(|| format!("unknown platform {value:?}; {CHECK_RELEASE_USAGE}"))?
+            }
+            _ => return Err(CHECK_RELEASE_USAGE.into()),
+        }
+    }
+    Ok(c)
 }
 
 fn keygen(out: &str) -> Result<(), String> {
@@ -76,16 +117,22 @@ fn keygen(out: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_release(dir: &str, version: &str, key: Option<String>) -> Result<(), String> {
+fn check_release(
+    dir: &str,
+    version: &str,
+    key: Option<String>,
+    platforms: Platforms,
+) -> Result<(), String> {
     let check = keitora_bundle::release::check_key(key.as_deref())?;
     let files = keitora_bundle::release_check::check_release(
         PathBuf::from(dir).as_path(),
         version,
         &check,
+        platforms,
     )?;
     println!(
         "keitora-bundle: the release's {} check out",
-        files.join(" and ")
+        files.join(", ")
     );
     Ok(())
 }
@@ -145,5 +192,52 @@ mod tests {
         // The dry run's public key, given as text (or as the file holding it).
         let o = parse(&args(&["--updater-pubkey", "UFVCS0VZ"])).unwrap();
         assert_eq!(o.updater_pubkey.as_deref(), Some("UFVCS0VZ"));
+    }
+
+    #[test]
+    fn check_release_reads_its_platform_and_key_in_any_order() {
+        let c = parse_check_release(&args(&["out", "0.6.0"])).unwrap();
+        assert_eq!(
+            c,
+            CheckRelease {
+                dir: "out".into(),
+                version: "0.6.0".into(),
+                key: None,
+                platforms: Platforms::All,
+            }
+        );
+        let c = parse_check_release(&args(&[
+            "out",
+            "0.6.0",
+            "--platform",
+            "macos",
+            "--updater-pubkey",
+            "k.pub",
+        ]))
+        .unwrap();
+        assert_eq!(
+            (c.platforms, c.key.as_deref()),
+            (Platforms::MacOs, Some("k.pub"))
+        );
+        let c = parse_check_release(&args(&[
+            "out",
+            "0.6.0",
+            "--updater-pubkey",
+            "k.pub",
+            "--platform",
+            "windows",
+        ]))
+        .unwrap();
+        assert_eq!(c.platforms, Platforms::Windows);
+    }
+
+    #[test]
+    fn check_release_refuses_another_platform_and_stray_arguments() {
+        let e = parse_check_release(&args(&["out", "0.6.0", "--platform", "linux"])).unwrap_err();
+        assert!(e.contains("linux"), "{e}");
+        assert!(parse_check_release(&args(&["out"])).is_err());
+        assert!(parse_check_release(&args(&["out", "0.6.0", "--platform"])).is_err());
+        assert!(parse_check_release(&args(&["out", "0.6.0", "--sign", "x"])).is_err());
+        assert!(parse_check_release(&args(&["out", "0.6.0", "extra"])).is_err());
     }
 }

@@ -120,6 +120,15 @@ pub trait SessionHost: Send + Sync {
     /// Start the server; refused when anything already answers its pipe.
     fn start(&self) -> Result<HostStatus, HostError>;
     fn status(&self) -> Result<HostStatus, HostError>;
+    /// Why the shell of this host's panes can't start an agent, when it can't; the worktree
+    /// then opens a plain shell.
+    fn no_agent_shell(&self) -> Option<String> {
+        None
+    }
+    /// The `PATH` this host's server starts with, when it isn't the app's own.
+    fn login_path(&self) -> Option<crate::login_env::LoginPath> {
+        None
+    }
     /// A new pane in `cwd` whose shell gets `env`, for the agent at `agent` (`None`: a plain
     /// shell). On a live lane the server vets `agent` and puts its folder first on the
     /// pane's `PATH`; a home only vets it (its `bin` is already first).

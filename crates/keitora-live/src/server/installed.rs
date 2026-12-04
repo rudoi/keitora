@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use keitora_core::herdr_bundle::bundled_or_pinned;
+use keitora_core::herdr_bundle::{bundled_dir_for, bundled_or_pinned, BUNDLED_EXE_NAME};
 use keitora_core::run::RunSettings;
 
 use super::lifecycle::{Server, ServerHome, StopFound};
@@ -49,21 +49,36 @@ pub fn installed_server(
 pub fn stop_installed(settings: &RunSettings, pin: Option<PathBuf>, exe: Option<&Path>) -> i32 {
     let server = match installed_server(settings, pin, exe) {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("keitora-app: no terminal server to stop ({e})");
-            return STOPPED;
-        }
+        Err(e) => match unnamed_server(settings, exe) {
+            Some(s) => s,
+            None => {
+                eprintln!("keitora-app: no terminal server to stop ({e})");
+                return STOPPED;
+            }
+        },
     };
     stop_on(server, settings.spawn_env.pairs(), real_ops())
 }
 
+/// On a Mac, the home's server when no build is there to name it: one may still run from a
+/// deleted build, and is then reported as not stopped. Named by where the build would be.
+fn unnamed_server(settings: &RunSettings, exe: Option<&Path>) -> Option<ServerSettings> {
+    let homes = settings
+        .homes
+        .as_ref()
+        .filter(|_| cfg!(target_os = "macos"))?;
+    let dir = exe.and_then(Path::parent).unwrap_or(Path::new("/"));
+    let bin = bundled_dir_for(dir).join(BUNDLED_EXE_NAME);
+    Some(ServerSettings::from_homes(homes, &bin))
+}
+
 /// The OS calls a real stop makes; `None` where this build starts no server.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn real_ops() -> Option<Arc<dyn ServerOps>> {
     Some(Arc::new(super::lifecycle::RealServerOps))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn real_ops() -> Option<Arc<dyn ServerOps>> {
     None
 }

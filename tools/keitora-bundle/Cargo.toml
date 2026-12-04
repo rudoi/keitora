@@ -21,6 +21,8 @@ cargo-packager = { version = "=0.11.8", default-features = false, features = ["r
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# check-release unpacks the Mac update archive into a temporary folder, as an update does.
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 # Reading the built exe's icon and version resources back.
@@ -38,7 +40,9 @@ minisign-verify = "0.3"
 # Its copies of the bundled build's names, ConPTY set and pin are checked against the app's.
 keitora-core = { path = "../../crates/keitora-core" }
 semver = "1"
-tempfile = "3"
+# Mac update archives for the release check's tests, made as the updater's own tests make them.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
 
 [lints]
 workspace = true

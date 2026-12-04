@@ -9,7 +9,9 @@
 //! and every folder it touches are in a temp folder; it is started with no inherited
 //! `HERDR_*`, inside its own kill-on-close Job, and stopped (its PID checked gone)
 //! before the test ends, also when an assertion fails. The live server is never touched.
-#![allow(clippy::disallowed_methods)] // tests of a crate that is its own process: they read their environment
+#![allow(clippy::disallowed_methods)]
+// tests of a crate that is its own process: they read their environment
+// It launches agents, which start on Windows only for now.
 #![cfg(windows)]
 
 use std::ffi::OsString;
@@ -160,6 +162,7 @@ fn home_with(bin: PathBuf, life: ServerLife) -> Rig {
         app_dir: None,
         update_home: None,
         cli_dir: None,
+        login_path: None,
     };
     let gate = || Ok(LiveGate::new(Arc::new(FakeLive::with_panes(Vec::new()))));
     let server =
@@ -676,7 +679,7 @@ fn echoes(
 #[test]
 fn a_restarted_detached_server_lets_a_pane_source_reconnect() {
     use keitora_live::server::herdr::RealRunner;
-    use keitora_live::server::isolation::{pipe_name, PipeProbe};
+    use keitora_live::server::isolation::{pipe_name, EndpointProbe, ProcessId};
     use keitora_live::server::scratch_source::{fixed_ports, ScratchConfig, ScratchSource};
     use keitora_live::server::ServerOps;
     use keitora_terminal::source::TerminalSource;
@@ -707,8 +710,18 @@ fn a_restarted_detached_server_lets_a_pane_source_reconnect() {
     );
 
     // The crash: the server ends by PID, as a crash would end it.
+    let start_time = RealServerOps
+        .process(first)
+        .expect("the server's facts")
+        .start_time;
     RealServerOps
-        .kill(first, home.bin())
+        .kill(
+            ProcessId {
+                pid: first,
+                start_time,
+            },
+            home.bin(),
+        )
         .expect("the server is ended");
     let deadline = Instant::now() + WAIT;
     while runs(first) && Instant::now() < deadline {
@@ -721,7 +734,7 @@ fn a_restarted_detached_server_lets_a_pane_source_reconnect() {
     let deadline = Instant::now() + WAIT;
     while pipes
         .iter()
-        .any(|p| RealServerOps.pipe_probe(p) != PipeProbe::Absent)
+        .any(|p| RealServerOps.endpoint_probe(p) != EndpointProbe::Absent)
         && Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(50));

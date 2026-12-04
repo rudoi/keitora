@@ -68,6 +68,8 @@ pub const HOST_SHELLS: [ShellFamily; 3] = [
 ];
 /// The shells the home's own server writes the update for: its panes run `cmd.exe`.
 pub const UPDATE_PANE_SHELLS: [ShellFamily; 1] = [ShellFamily::Cmd];
+/// The shells the home's own server writes the update for on Unix.
+pub const UPDATE_PANE_SHELLS_UNIX: [ShellFamily; 2] = [ShellFamily::Posix, ShellFamily::Fish];
 
 impl AgentUpdates {
     /// Start updating `cli` in `pane`: begin the run, let the host `vet` the command,
@@ -595,6 +597,21 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("pwsh.exe"), "{err}");
         assert!(pane.typed().is_empty());
+    }
+
+    #[test]
+    fn a_unix_pane_takes_posix_shells_and_fish_only() {
+        let family = |shell: &str| {
+            let pane = FakePane::with_shell(Some(shell));
+            pane_shell_family(&pane, false, &UPDATE_PANE_SHELLS_UNIX)
+        };
+        assert_eq!(family("/bin/zsh"), Ok(ShellFamily::Posix));
+        assert_eq!(family("bash"), Ok(ShellFamily::Posix));
+        assert_eq!(family("/opt/homebrew/bin/fish"), Ok(ShellFamily::Fish));
+        for shell in ["pwsh", "cmd", "cmd.exe", "nu"] {
+            let err = family(shell).unwrap_err();
+            assert!(err.contains(&format!("runs {shell}, which")), "{err}");
+        }
     }
 
     #[test]

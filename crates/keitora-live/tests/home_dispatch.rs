@@ -7,19 +7,19 @@
 //! it, for another lane: the poll serves it, types it into that lane's fake, and answers the
 //! row `applied`. The server's Job must be empty once it is stopped.
 //!
-//! Runs only with `KEITORA_TEST_HERDR_BIN` naming a built `keitora-herdr.exe` (with its
-//! `conpty\` folder beside it), and skips with a note otherwise. It installs the build's fake
+//! Runs only with `KEITORA_TEST_HERDR_BIN` naming a built `keitora-herdr` (on Windows with
+//! its `conpty\` folder beside it), and skips with a note otherwise. It installs the build's fake
 //! agents and `keitora` CLI (`cargo build -p keitora-fake-agents -p keitora-cli` first). Everything it touches is in
-//! a temp Test home; the server starts from an env with no inherited `HERDR_*`, inside its own
-//! kill-on-close Job, and is stopped before the test ends (also when an assertion fails).
+//! a temp Test home; the server starts from an env with no inherited `HERDR_*`, ending
+//! with this test (on Windows inside its own kill-on-close Job), and is stopped before the test ends (also when an assertion fails).
 //! The live server is never touched, and no real agent CLI ever runs.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 
 use std::time::Duration;
 
-use common::{herdr_bin, idle_by_itself, start, unhex, until, KEY};
+use common::{herdr_bin, idle_by_itself, start, unhex, until, ENTER, KEY};
 use futures::executor::block_on;
 use keitora_surfaces::tasks::Priority;
 use keitora_surfaces::World;
@@ -76,7 +76,7 @@ fn a_board_dispatch_and_a_cli_request_type_into_the_fake_agent_on_a_real_server(
 
     // The line and its Enter reached the agent's input, and it answered on its own row.
     let input = sb.bin().join("claude.input");
-    let want: Vec<u8> = [LINE_1.as_bytes(), b"\r"].concat();
+    let want: Vec<u8> = [LINE_1.as_bytes(), ENTER].concat();
     let typed = until(|| {
         std::fs::read_to_string(&input)
             .map(|log| unhex(&log).windows(want.len()).any(|w| w == want))
@@ -164,7 +164,8 @@ fn a_board_dispatch_and_a_cli_request_type_into_the_fake_agent_on_a_real_server(
     let id = task.id;
     let line = format!(
         "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then \
-         implement it: Ship the change. . When finished, run `./keitora task done {id}`.\r"
+         implement it: Ship the change. . When finished, run `./keitora task done {id}`.{}",
+        std::str::from_utf8(ENTER).unwrap()
     );
     let typed = until(|| {
         std::fs::read_to_string(&input)

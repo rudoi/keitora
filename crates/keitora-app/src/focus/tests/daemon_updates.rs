@@ -524,6 +524,14 @@ fn another_clis_outcome_does_not_hide_this_runs(cx: &mut TestAppContext) {
     assert!(!r.shows(cx, UPDATING));
 }
 
+/// Only Windows asks to stop sessions before an agent update.
+#[gpui::test]
+fn a_new_shell_asks_before_an_agent_update_on_windows_only(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    let asks = cx.read(|cx| r.shell.read(cx).agent_update_asks());
+    assert_eq!(asks, cfg!(windows));
+}
+
 /// On Windows with live sessions it asks first: stop then run, update anyway, or cancel.
 #[gpui::test]
 fn on_windows_with_live_sessions_it_asks_first(cx: &mut TestAppContext) {

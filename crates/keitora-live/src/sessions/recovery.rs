@@ -59,6 +59,8 @@ pub struct SessionTuning {
     /// Where a live launch's hook fill finds the live binaries and the global Antigravity
     /// files, looked up per launch: the real ones by default (a test gives its own).
     pub(crate) hook_live: HookLive,
+    /// Whether the sessions start held ([`super::hold`]); not by default.
+    pub(crate) hold: bool,
 }
 
 /// A test's tuning: the production sources, the hook fill looking on the test's own host.
@@ -77,6 +79,7 @@ impl SessionTuning {
             headroom: Arc::new(SystemHeadroom),
             live_launcher: Arc::new(Unlaunchable),
             hook_live: crate::hooks::LivePaths::lookup(host),
+            hold: false,
         }
     }
 }

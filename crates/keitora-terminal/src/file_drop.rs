@@ -10,20 +10,51 @@ fn is_js_space(c: char) -> bool {
     c.is_whitespace() || c == '\u{feff}'
 }
 
-/// Quote a path for an agent's input line. Control characters are stripped
-/// first: a newline in a filename would become `\r` in the paste and submit the
-/// prompt half-way through the path. A path with whitespace is wrapped in
-/// double quotes (embedded quotes escaped); anything else passes through.
-/// Separators are never rewritten.
+/// Quote a path for an agent's input line, the way this system's shell reads it (see
+/// [`quote_path`]).
 pub fn quote_path_for_injection(path: &str) -> String {
-    let safe: String = path
-        .chars()
-        .filter(|&c| !(c <= '\u{1f}' || c == '\u{7f}'))
-        .collect();
-    if !safe.chars().any(is_js_space) {
+    quote_path(path, cfg!(unix))
+}
+
+/// Characters a POSIX shell reads as themselves anywhere in a word.
+fn posix_plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "_/.-+,:@%".contains(c)
+}
+
+/// Quote a path for an agent's input line. Control characters are stripped first: a
+/// newline in a filename would become `\r` in the paste and submit the prompt half-way
+/// through the path. Separators are never rewritten.
+///
+/// `posix: false` (Windows): a path with whitespace is wrapped in double quotes (embedded
+/// quotes escaped); anything else passes through.
+///
+/// `posix: true` (Mac and Linux): C1 controls are stripped too. A path made only of plain
+/// characters (letters, digits, `_ / . - + , : @ %`) that doesn't start with `-` passes
+/// through; any other is wrapped in single quotes, with `'` written `'\''` and `\` written
+/// `'\\'`, which zsh, bash and fish all read back as the same path.
+pub fn quote_path(path: &str, posix: bool) -> String {
+    let control =
+        |c: char| c <= '\u{1f}' || c == '\u{7f}' || (posix && ('\u{80}'..='\u{9f}').contains(&c));
+    let safe: String = path.chars().filter(|&c| !control(c)).collect();
+    if !posix {
+        if !safe.chars().any(is_js_space) {
+            return safe;
+        }
+        return format!("\"{}\"", safe.replace('"', "\\\""));
+    }
+    if !safe.is_empty() && !safe.starts_with('-') && safe.chars().all(posix_plain) {
         return safe;
     }
-    format!("\"{}\"", safe.replace('"', "\\\""))
+    let mut out = String::from("'");
+    for c in safe.chars() {
+        match c {
+            '\'' => out.push_str("'\\''"),
+            '\\' => out.push_str("'\\\\'"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// The text to paste for a set of dropped paths: each quoted, space separated,
@@ -134,56 +165,53 @@ mod tests {
         Point { x, y }
     }
 
-    // ---- quote_path_for_injection
+    // ---- quote_path, Windows
 
     #[test]
     fn leaves_a_path_without_whitespace_untouched() {
         assert_eq!(
-            quote_path_for_injection(r"C:\repos\proj\shot.png"),
+            quote_path(r"C:\repos\proj\shot.png", false),
             r"C:\repos\proj\shot.png"
         );
-        assert_eq!(quote_path_for_injection("/tmp/shot.png"), "/tmp/shot.png");
+        assert_eq!(quote_path("/tmp/shot.png", false), "/tmp/shot.png");
     }
 
     #[test]
     fn wraps_a_path_with_spaces_in_double_quotes() {
         assert_eq!(
-            quote_path_for_injection(r"C:\My Pictures\shot.png"),
+            quote_path(r"C:\My Pictures\shot.png", false),
             r#""C:\My Pictures\shot.png""#
         );
     }
 
     #[test]
     fn keeps_windows_backslashes() {
-        assert!(quote_path_for_injection(r"C:\a b\c.png").contains(r"\a b\"));
+        assert!(quote_path(r"C:\a b\c.png", false).contains(r"\a b\"));
     }
 
     #[test]
     fn escapes_embedded_double_quotes() {
         assert_eq!(
-            quote_path_for_injection(r#"/tmp/od"d name.png"#),
+            quote_path(r#"/tmp/od"d name.png"#, false),
             r#""/tmp/od\"d name.png""#
         );
     }
 
     #[test]
     fn strips_an_embedded_newline_rather_than_quoting_it() {
-        assert_eq!(quote_path_for_injection("/tmp/a\nb.png"), "/tmp/ab.png");
-        assert_eq!(quote_path_for_injection("/tmp/a\rb.png"), "/tmp/ab.png");
+        assert_eq!(quote_path("/tmp/a\nb.png", false), "/tmp/ab.png");
+        assert_eq!(quote_path("/tmp/a\rb.png", false), "/tmp/ab.png");
     }
 
     #[test]
     fn strips_other_control_characters() {
-        assert_eq!(
-            quote_path_for_injection("/tmp/a\u{7}b\u{0}c.png"),
-            "/tmp/abc.png"
-        );
-        assert_eq!(quote_path_for_injection("/tmp/a\u{7f}b.png"), "/tmp/ab.png");
+        assert_eq!(quote_path("/tmp/a\u{7}b\u{0}c.png", false), "/tmp/abc.png");
+        assert_eq!(quote_path("/tmp/a\u{7f}b.png", false), "/tmp/ab.png");
     }
 
     #[test]
     fn a_tab_is_stripped_before_quoting_is_decided() {
-        assert_eq!(quote_path_for_injection("/tmp/a\tb.png"), "/tmp/ab.png");
+        assert_eq!(quote_path("/tmp/a\tb.png", false), "/tmp/ab.png");
     }
 
     // ---- injection_text_for_paths
@@ -208,10 +236,63 @@ mod tests {
 
     #[test]
     fn only_the_paths_that_need_it_are_quoted() {
+        let quoted = if cfg!(unix) {
+            "'/tmp/a b.png'"
+        } else {
+            "\"/tmp/a b.png\""
+        };
         assert_eq!(
             injection_text_for_paths(&["/tmp/a b.png", "/tmp/c.png"]),
-            "\"/tmp/a b.png\" /tmp/c.png "
+            format!("{quoted} /tmp/c.png ")
         );
+    }
+
+    // ---- quote_path, POSIX
+
+    #[test]
+    fn a_plain_posix_path_is_left_alone() {
+        for p in ["/tmp/shot.png", "/Users/me/a_b-c+d,e:f@g%h.txt", "rel/x.y"] {
+            assert_eq!(quote_path(p, true), p);
+        }
+    }
+
+    #[test]
+    fn a_posix_path_with_anything_else_is_single_quoted() {
+        let cases = [
+            ("/tmp/a b", "'/tmp/a b'"),
+            ("/tmp/$HOME", "'/tmp/$HOME'"),
+            ("/tmp/a`b`", "'/tmp/a`b`'"),
+            ("/tmp/it's", r"'/tmp/it'\''s'"),
+            ("/tmp/say \"hi\"", "'/tmp/say \"hi\"'"),
+            (r"/tmp/a\b", r"'/tmp/a'\\'b'"),
+            ("/tmp/a;b", "'/tmp/a;b'"),
+            ("/tmp/a&b", "'/tmp/a&b'"),
+            ("/tmp/*", "'/tmp/*'"),
+            ("~/x", "'~/x'"),
+            ("/tmp/wow!", "'/tmp/wow!'"),
+            ("/tmp/#1", "'/tmp/#1'"),
+            ("a=b", "'a=b'"),
+            ("-rf", "'-rf'"),
+            ("/tmp/café", "'/tmp/café'"),
+            ("/tmp/🎉.png", "'/tmp/🎉.png'"),
+            ("", "''"),
+        ];
+        for (path, want) in cases {
+            assert_eq!(quote_path(path, true), want, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn posix_quoting_strips_every_control_character() {
+        assert_eq!(quote_path("/tmp/a\nb", true), "/tmp/ab");
+        assert_eq!(quote_path("/tmp/a\u{7}\u{7f}b", true), "/tmp/ab");
+        assert_eq!(quote_path("/tmp/a\u{85}\u{9b}b", true), "/tmp/ab");
+        assert_eq!(quote_path("/tmp/a\tb c", true), "'/tmp/ab c'");
+    }
+
+    #[test]
+    fn windows_quoting_keeps_c1_characters_as_today() {
+        assert_eq!(quote_path("/tmp/a\u{9b}b", false), "/tmp/a\u{9b}b");
     }
 
     #[test]

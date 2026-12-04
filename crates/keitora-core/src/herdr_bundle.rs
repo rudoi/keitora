@@ -191,6 +191,23 @@ pub fn bundled_or_pinned(pin: Option<PathBuf>, current_exe: Option<&Path>) -> Op
     })
 }
 
+/// Whether the build at `bin` can be run: a plain file, and on Unix one with a run
+/// permission. Asked before a server is started, never to find or stop one.
+pub fn runnable(bin: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", bin.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!("{} can't be run (chmod 755)", bin.display()));
+        }
+    }
+    Ok(())
+}
+
 /// Find the herdr to run: the explicit override, then **the bundled build**, then the stock
 /// candidates in their order (`PATH`, install folders), first hit wins.
 pub fn discover(
@@ -227,6 +244,24 @@ mod tests {
     }
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn only_a_file_that_may_run_is_runnable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join(BUNDLED_EXE_NAME);
+        assert!(runnable(&bin).is_err(), "missing");
+        assert!(runnable(tmp.path()).unwrap_err().contains("not a file"));
+        std::fs::write(&bin, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| std::fs::set_permissions(&bin, PermissionsExt::from_mode(m)).unwrap();
+            mode(0o644);
+            assert!(runnable(&bin).unwrap_err().contains("can't be run"));
+            mode(0o755);
+        }
+        assert_eq!(runnable(&bin), Ok(()));
+    }
 
     #[test]
     fn the_committed_pin_is_valid() {

@@ -7,13 +7,13 @@
 //! reach the fake as one bracketed paste, and the second send must not wait out the settle
 //! hold.
 //!
-//! Runs only with `KEITORA_TEST_HERDR_BIN` naming a built `keitora-herdr.exe` (with its
-//! `conpty\` folder beside it), and skips with a note otherwise. It installs the build's fake
+//! Runs only with `KEITORA_TEST_HERDR_BIN` naming a built `keitora-herdr` (on Windows with
+//! its `conpty\` folder beside it), and skips with a note otherwise. It installs the build's fake
 //! agents and `keitora` CLI (`cargo build -p keitora-fake-agents -p keitora-cli` first). Everything it touches is in
-//! a temp Test home; the server starts from an env with no inherited `HERDR_*`, inside its own
-//! kill-on-close Job, and is stopped before the test ends (also when an assertion fails).
+//! a temp Test home; the server starts from an env with no inherited `HERDR_*`, ending
+//! with this test (on Windows inside its own kill-on-close Job), and is stopped before the test ends (also when an assertion fails).
 //! The live server is never touched, and no real agent CLI ever runs.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 mod common;
 

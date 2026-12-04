@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use keitora_core::locks::lock;
+use keitora_tasks::CliKind;
 use serde::{Deserialize, Serialize};
 
 /// The store's file name, in the home server's home.
@@ -42,6 +43,19 @@ pub struct SavedPane {
     pub via_shim: bool,
 }
 
+/// How a session brought over from the old app comes back. One without a saved launch comes
+/// back as any other session does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedLaunch {
+    /// A plain shell.
+    Shell,
+    /// `cli` in exactly this conversation; never a new one.
+    Agent { cli: CliKind, session_id: String },
+    /// `cli`, whose conversation isn't known: the person is asked.
+    Ask { cli: CliKind },
+}
+
 /// One session, keyed by registry key and worktree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlagEntry {
@@ -51,6 +65,9 @@ pub struct FlagEntry {
     /// The pane it runs in while live; `None` in a first-format file, and once it isn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<SavedPane>,
+    /// How it comes back, until it once has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<SavedLaunch>,
 }
 
 /// Every session's flags.
@@ -77,13 +94,27 @@ impl SessionFlags {
             .find(|e| e.key == key && e.worktree == wt)
     }
 
-    /// Set the flags of `key`/`wt`. A session no longer live has no pane.
+    /// Set the flags of `key`/`wt`. A session no longer live has no pane, and one the user
+    /// ended no saved launch.
     pub fn set(&mut self, key: &str, wt: &str, flag: Flag) {
         let e = self.entry_mut(key, wt);
         e.flag = flag;
         if !flag.live {
             e.pane = None;
         }
+        if flag.terminated {
+            e.launch = None;
+        }
+    }
+
+    /// How `key`/`wt` comes back (`None`: as any session does).
+    pub fn set_launch(&mut self, key: &str, wt: &str, launch: Option<SavedLaunch>) {
+        self.entry_mut(key, wt).launch = launch;
+    }
+
+    /// See [`SessionFlags::set_launch`].
+    pub fn launch(&self, key: &str, wt: &str) -> Option<&SavedLaunch> {
+        self.entry(key, wt).and_then(|e| e.launch.as_ref())
     }
 
     /// Record the pane `key`/`wt` runs in (`None`: none to take back).
@@ -116,6 +147,7 @@ impl SessionFlags {
                     worktree: wt.to_string(),
                     flag: Flag::default(),
                     pane: None,
+                    launch: None,
                 });
                 self.entries.len() - 1
             }
@@ -381,6 +413,83 @@ mod tests {
             store.load().unwrap().pane("proj", "alpha"),
             Some(&saved("p7", 2))
         );
+    }
+
+    /// Entries without a saved launch are written byte for byte as before it existed.
+    #[test]
+    fn an_entry_without_a_saved_launch_keeps_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = r#"  "entries": [
+    {
+      "key": "proj",
+      "worktree": "alpha",
+      "flag": {
+        "live": true,
+        "terminated": false
+      },
+      "pane": {
+        "pane_id": "p1",
+        "terminal_id": "t1",
+        "generation": 3,
+        "unsendable": false,
+        "via_shim": false
+      }
+    },
+    {
+      "key": "proj",
+      "worktree": "bravo",
+      "flag": {
+        "live": false,
+        "terminated": true
+      }
+    }
+  ]
+}"#;
+        for version in [1, 2] {
+            let text = |v: u32| format!("{{\n  \"version\": {v},\n{entries}");
+            std::fs::write(dir.path().join(FILE), text(version)).unwrap();
+            let (store, note) = FlagStore::open(dir.path());
+            assert_eq!(note, None);
+            store.update(|_| {}).unwrap();
+            let back = std::fs::read_to_string(store.path()).unwrap();
+            assert_eq!(back, text(2));
+        }
+    }
+
+    #[test]
+    fn a_saved_launch_round_trips_and_goes_when_the_user_ends_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        let all = [
+            SavedLaunch::Shell,
+            SavedLaunch::Agent {
+                cli: CliKind::Codex,
+                session_id: "c-1".into(),
+            },
+            SavedLaunch::Ask {
+                cli: CliKind::Claude,
+            },
+        ];
+        for (i, l) in all.iter().enumerate() {
+            let wt = format!("w{i}");
+            store
+                .update(|f| f.set_launch("proj", &wt, Some(l.clone())))
+                .unwrap();
+        }
+        let back = store.load().unwrap();
+        for (i, l) in all.iter().enumerate() {
+            assert_eq!(back.launch("proj", &format!("w{i}")), Some(l));
+        }
+        let ended = Flag {
+            live: false,
+            terminated: true,
+        };
+        store.update(|f| f.set("proj", "w0", ended)).unwrap();
+        let quit = Flag::default();
+        store.update(|f| f.set("proj", "w1", quit)).unwrap();
+        let back = store.load().unwrap();
+        assert_eq!(back.launch("proj", "w0"), None);
+        assert_eq!(back.launch("proj", "w1"), Some(&all[1]));
     }
 
     #[test]

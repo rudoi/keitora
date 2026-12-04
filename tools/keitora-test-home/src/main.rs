@@ -3,8 +3,8 @@
 //!
 //! - `create` (the default) `[--reset] [--fake <exe>] [--cli <exe>] [--world standard|tasks|bare]`:
 //!   build the Test home from the World (`tasks`, the standard world with its task stores, by
-//!   default) with the fake agents from `--fake`, else the `keitora-fake-agents.exe` beside
-//!   this binary, and the `keitora` CLI its hooks run from `--cli`, else the `keitora.exe`
+//!   default) with the fake agents from `--fake`, else the `keitora-fake-agents` beside
+//!   this binary (`.exe` on Windows), and the `keitora` CLI its hooks run from `--cli`, else the `keitora`
 //!   beside this binary (copied into its `bin`, and named by its registry's `[cli] path`).
 //!   Without either nothing is built, reset or reported. An existing Test home is not rebuilt
 //!   (unless `--reset`): its fake agents and CLI are refreshed and it is re-checked.
@@ -189,10 +189,12 @@ fn create(root: &Path, opts: &Opts) -> Result<(), String> {
         "its env         keitora-test-home env {}",
         th.root().display()
     );
-    println!(
-        "run the app     pwsh scripts/test-home.ps1 -Dir {} -Launch app",
-        th.root().display()
-    );
+    let root = th.root().display();
+    if cfg!(windows) {
+        println!("run the app     pwsh scripts/test-home.ps1 -Dir {root} -Launch app");
+    } else {
+        println!("run the app     scripts/test-home.sh --dir {root} --launch app");
+    }
     Ok(())
 }
 

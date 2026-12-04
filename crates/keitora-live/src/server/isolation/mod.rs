@@ -129,26 +129,52 @@ impl std::error::Error for IsolationError {}
 
 // ---- OS seam ----------------------------------------------------------------
 
-/// What `WaitNamedPipeW(name, 1)` said about a pipe name.
+/// What a probe of an endpoint said: a pipe name on Windows (`WaitNamedPipeW(name, 1)`), a
+/// socket on a Mac.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PipeProbe {
-    /// `ERROR_FILE_NOT_FOUND`: nothing listens on the name.
+pub enum EndpointProbe {
+    /// Nothing listens there (Windows: `ERROR_FILE_NOT_FOUND`).
     Absent,
-    /// An instance exists (available, or busy: `ERROR_SEM_TIMEOUT`).
+    /// Something does (Windows: an instance exists, available or busy:
+    /// `ERROR_SEM_TIMEOUT`).
     Present,
-    /// Any other error code.
+    /// Doubt: any other error code.
     Other(u32),
 }
 
-/// One process, read with `PROCESS_QUERY_LIMITED_INFORMATION`.
+/// [`EndpointProbe`] under the name the Windows protocol uses.
+pub type PipeProbe = EndpointProbe;
+
+/// One process, as the system reports it (Windows: read with
+/// `PROCESS_QUERY_LIMITED_INFORMATION`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessFacts {
-    /// Still running (`GetExitCodeProcess` says `STILL_ACTIVE`).
+    /// Still running (Windows: `GetExitCodeProcess` says `STILL_ACTIVE`).
     pub alive: bool,
-    /// The full Win32 image path.
+    /// The program's full path; empty when it runs but its path can't be read.
     pub image: String,
-    /// The creation time, as a `FILETIME` in 100 ns units.
+    /// When it started, in the system's own unit: a `FILETIME` in 100 ns units on Windows,
+    /// microseconds since 1970 on a Mac. Never compared across systems.
     pub start_time: u64,
+    /// The user it runs as, where the system says (`None` on Windows).
+    pub uid: Option<u32>,
+}
+
+/// One process for as long as it runs: its PID, and when it started, so a PID that now
+/// belongs to another process never passes as it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessId {
+    pub pid: u32,
+    /// In the unit of [`ProcessFacts::start_time`].
+    pub start_time: u64,
+}
+
+/// What is at the other end of an endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    pub pid: u32,
+    /// The user it runs as (`None` on Windows).
+    pub uid: Option<u32>,
 }
 
 /// One directory entry, read without following links.
@@ -286,6 +312,8 @@ pub fn spawn_suspended_in_job<S: SuspendedSpawn>(s: &mut S) -> Result<S::Child, 
 
 #[cfg(windows)]
 mod live_reads;
+#[cfg(target_os = "macos")]
+mod mac_reads;
 mod rules;
 mod target;
 #[cfg(windows)]
@@ -293,11 +321,12 @@ mod win;
 
 #[cfg(windows)]
 pub use live_reads::RealLiveReads;
+#[cfg(target_os = "macos")]
+pub use mac_reads::RealLiveReads;
 pub use rules::*;
 pub use target::*;
 #[cfg(windows)]
 pub use win::{pipe_server_pid, process_exit_waiter, RealOs};
 
-// The fixtures are Windows paths, so the tests run on Windows only.
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests;

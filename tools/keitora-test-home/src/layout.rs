@@ -8,9 +8,21 @@ pub const MARKER: &str = "keitora-test-home.toml";
 /// The default Test home folder's name, under the temp dir.
 pub const DEFAULT_DIR: &str = "keitora-test-home";
 
+/// What an exe's file name ends with on this OS.
+pub const EXE_SUFFIX: &str = if cfg!(windows) { ".exe" } else { "" };
+
+/// `base`'s exe file name on this OS.
+pub fn exe_name(base: &str) -> String {
+    format!("{base}{EXE_SUFFIX}")
+}
+
 /// The fake agent CLIs' binary, built beside the app (`cargo build -p keitora-fake-agents`)
 /// and copied into a Test home's `bin` under each CLI's name.
-pub const FAKE_AGENTS_EXE: &str = "keitora-fake-agents.exe";
+pub const FAKE_AGENTS_EXE: &str = if cfg!(windows) {
+    "keitora-fake-agents.exe"
+} else {
+    "keitora-fake-agents"
+};
 
 /// The `keitora` CLI's binary (package `keitora-cli`), built beside the app
 /// (`cargo build -p keitora-cli`) and copied into a Test home's `bin` under this name, where
@@ -26,14 +38,18 @@ pub const FAKE_AGENT_BANNER: &str = "keitora fake agent";
 
 /// Where the fake goes under each name, relative to `bin`: the CLIs a pane launches, then
 /// the npm install tree an agent update finds (an `npm` folder marks an npm install, and
-/// its `npm.exe` updates it).
-pub const FAKE_NAMES: [&str; 5] = [
-    "codex.exe",
-    "claude.exe",
-    "agy.exe",
-    "npm/codex.exe",
-    "npm/npm.exe",
-];
+/// its `npm` updates it).
+pub const FAKE_NAMES: [&str; 5] = if cfg!(windows) {
+    [
+        "codex.exe",
+        "claude.exe",
+        "agy.exe",
+        "npm/codex.exe",
+        "npm/npm.exe",
+    ]
+} else {
+    ["codex", "claude", "agy", "npm/codex", "npm/npm"]
+};
 
 /// The default Test home: `<temp dir>/keitora-test-home`.
 pub fn default_root() -> PathBuf {
@@ -43,6 +59,23 @@ pub fn default_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exe_names_carry_the_suffix_only_on_windows() {
+        let want = if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        };
+        assert_eq!(exe_name("claude"), want);
+        assert_eq!(FAKE_NAMES.len(), 5);
+        for name in FAKE_NAMES {
+            assert!(name.ends_with(EXE_SUFFIX), "{name}");
+            assert_eq!(name.contains(".exe"), cfg!(windows), "{name}");
+            let known = ["codex", "claude", "agy", "npm"];
+            assert!(known.iter().any(|k| name.starts_with(k)), "{name}");
+        }
+    }
 
     /// The fakes' pane launch prints the fake agent banner, then a prompt a pane smoke
     /// waits at.

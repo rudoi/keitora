@@ -121,6 +121,7 @@ mod tests {
             timestamp_url: "http://ts.example.com".into(),
             mac_identity: Some("SECRETIDENTITY".into()),
             notarize: true,
+            mac_team: Some("ABCDE12345".into()),
             updater: Some(UpdaterKey {
                 key: "SECRETKEY".into(),
                 password: "SECRETPW".into(),

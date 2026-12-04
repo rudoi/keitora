@@ -20,6 +20,8 @@ use crate::health::{HealthMonitor, HealthParts};
 use crate::hooks::{HookParts, HookWriter};
 use crate::opener::Opener;
 use crate::poll::{Poller, PERIOD as POLL_PERIOD};
+use crate::sessions::hold::MoveHold;
+use crate::sessions::moved::{MovedChoice, MovedWaiting};
 use crate::sessions::recovery::{self as rec, Recovery};
 use crate::sessions::{HostParts, SessionMap, SessionTuning, Sessions};
 use crate::settings::{Settings, SettingsParts};
@@ -96,7 +98,8 @@ impl Exec {
             (Some(paths), Some(host)) => Some(Arc::new(
                 Sessions::new(host, paths)
                     .with_launcher(launcher)
-                    .with_hooks(launch_hooks),
+                    .with_hooks(launch_hooks)
+                    .with_hold(tuning.hold),
             )),
             _ => None,
         };
@@ -265,10 +268,27 @@ impl Exec {
         self.sessions.as_ref().and_then(|(se, _)| se.recovery())
     }
 
+    /// [`Exec::recovery`], `None` while the sessions are held.
+    pub(crate) fn recovery_unheld(&self) -> Option<&Recovery> {
+        let (se, _) = self.sessions.as_ref()?;
+        se.recovery().filter(|_| !se.held())
+    }
+
+    /// Refuses while the sessions are held.
+    pub(crate) fn refuse_held(&self) -> Result<(), BackendError> {
+        match &self.sessions {
+            Some((se, _)) => se.refuse_held(),
+            None => Ok(()),
+        }
+    }
+
     /// The gate on a user launch or restart: refused while recovery runs.
     pub(crate) fn admit_user(&self) -> Result<(), BackendError> {
         match &self.sessions {
-            Some((se, _)) => rec::admit_user(&se.gate_view()),
+            Some((se, _)) => {
+                se.refuse_held()?;
+                rec::admit_user(&se.gate_view())
+            }
             None => Ok(()),
         }
     }
@@ -283,6 +303,37 @@ impl Exec {
         };
         let (se, state) = (Arc::clone(se), Arc::clone(&self.state));
         worker.run(move || f(&se, &state))
+    }
+
+    /// Holds the sessions of a backend opened held ([`super::Live::open_held`]) until dropped;
+    /// `None` without a host.
+    pub fn move_hold(&self) -> Option<MoveHold> {
+        let (se, worker) = self.sessions.as_ref()?;
+        Some(MoveHold::new(se, &self.state, worker.sender()))
+    }
+
+    /// The sessions brought over from the old app that didn't reopen and wait for the
+    /// person's choice; none without a host.
+    pub fn moved_waiting(&self) -> BackendFuture<Vec<MovedWaiting>> {
+        if self.sessions.is_none() {
+            return future::ready(Ok(Vec::new())).boxed();
+        }
+        self.session_job(|se, s| Ok(se.moved_waiting(s)))
+    }
+
+    /// The person's `choice` for such a session of the project resolved as `project`; its
+    /// generation. Refused while recovery runs.
+    pub fn moved_choose(
+        &self,
+        project: &str,
+        worktree: &str,
+        choice: MovedChoice,
+    ) -> BackendFuture<u64> {
+        if let Err(e) = self.admit_user() {
+            return future::ready(Err(e)).boxed();
+        }
+        let (p, w) = (project.to_string(), worktree.to_string());
+        self.session_job(move |se, s| se.moved_choose(s, &p, &w, choice))
     }
 
     /// Read every project's session revision now on the worker, as the poll does on its
@@ -300,7 +351,7 @@ impl Exec {
     /// queued behind any pass already on the worker, then the drive serve those passes
     /// start. Windows refuses to delete a file one of them still has open (only Windows'
     /// tests delete one).
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn settle_background_reads(&self) {
         self.poll_sessions_once();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -333,7 +384,7 @@ impl Exec {
 
     /// Stop the session poll's timer, leaving the poller reading: no tick is queued from
     /// then on, but [`Exec::poll_sessions_once`] and the health monitor still run.
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn stop_poll_timer(&self) {
         let _ = self._stop_poll.send(());
         if let Some(poll) = self.take_poll_thread() {

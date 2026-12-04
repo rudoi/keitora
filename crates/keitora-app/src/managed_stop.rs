@@ -28,7 +28,7 @@ pub fn stop_installed(settings: &RunSettings, pin: Option<PathBuf>) -> i32 {
 /// Refuse the managed server for an app bundle run from a disk image or translocated by
 /// Gatekeeper: its path is read-only or changes per launch, so the server it starts would look
 /// like another program's after a relaunch. The same check the updater makes, and its message.
-fn check_managed_location(exe: &std::path::Path) -> Result<(), String> {
+pub(crate) fn check_managed_location(exe: &std::path::Path) -> Result<(), String> {
     use keitora_updater::bundle::{bundle_of, check_location};
     match bundle_of(exe) {
         Some(bundle) => check_location(&bundle).map_err(|e| e.to_string()),

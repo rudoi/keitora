@@ -264,7 +264,8 @@ fn a_request_is_refused_by_the_lanes_gate_after_the_tasks_own_refusals() {
 
 // ── On a Test home with its fake agents launched, over the fake host ──────────────────
 
-#[cfg(windows)]
+// It launches agents, which start on Windows only for now.
+#[cfg(any(windows, target_os = "macos"))]
 mod launched {
     use keitora_surfaces::{Sessions as _, Tasks as _};
     use std::sync::Arc;
@@ -759,7 +760,8 @@ mod launched {
 
 // ── On real projects (a Test home), over the fake host ─────────────────────────────────
 
-#[cfg(windows)]
+// It launches agents, which start on Windows only for now.
+#[cfg(any(windows, target_os = "macos"))]
 mod real_projects {
     use keitora_surfaces::{Sessions as _, Tasks as _};
     use std::sync::Arc;
@@ -775,7 +777,7 @@ mod real_projects {
 
     use crate::opener::RecordingOpener;
     use crate::real::{Home, Live};
-    use crate::sessions::fake::{FakeHost, Procs};
+    use crate::sessions::fake::{FakeHost, Procs, BARE_SHELL};
     use crate::sessions::pane_io::PaneProcesses;
     use crate::sessions::HostParts;
 
@@ -785,7 +787,17 @@ mod real_projects {
     /// The pid a scripted agent runs as in a pane.
     const AGENT: u32 = 7001;
     /// Where a user's own agent CLI might be installed.
-    const CLAUDE: &str = r"C:\Users\x\.local\bin\claude.exe";
+    const CLAUDE: &str = if cfg!(unix) {
+        "/Users/x/.local/bin/claude"
+    } else {
+        r"C:\Users\x\.local\bin\claude.exe"
+    };
+    /// A program that is no agent.
+    const NODE: &str = if cfg!(unix) {
+        "/opt/homebrew/bin/node"
+    } else {
+        r"C:\Program Files\nodejs\node.exe"
+    };
 
     struct Rig {
         b: Live,
@@ -822,7 +834,7 @@ mod real_projects {
         /// The pane's foreground process is the program at `image` (besides its shell).
         fn runs(&self, image: &str) {
             *keitora_core::locks::lock(&self.host.procs) = Procs::Fixed(Ok(PaneProcesses {
-                shell_pid: Some(1001),
+                shell_pid: Some(BARE_SHELL),
                 pids: vec![AGENT],
             }));
             keitora_core::locks::lock(&self.host.images).insert(AGENT, image.to_string());
@@ -876,15 +888,24 @@ mod real_projects {
         let r = rig_with(
             |h| h,
             |th| {
-                let bin = th.root().join("hook-bin").join("keitora.exe");
+                let bin = th
+                    .root()
+                    .join("hook-bin")
+                    .join(keitora_test_home::exe_name("keitora"));
                 std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-                std::fs::write(&bin, "").unwrap();
+                keitora_core::hooks::claude::write_executable(&bin, "");
                 let bin = bin.display().to_string();
+                // On Unix an npm shim is a script.
+                let shims = th.root().join("live-bin");
+                std::fs::create_dir_all(&shims).unwrap();
+                #[cfg(unix)]
+                keitora_core::hooks::claude::write_executable(
+                    &shims.join("claude"),
+                    "#!/usr/bin/env node\n",
+                );
                 Some(crate::sessions::SessionTuning {
                     live_launcher: Arc::new(
-                        crate::sessions::launcher::FakeLauncher::with_cmd_shims(
-                            th.root().join("live-bin"),
-                        ),
+                        crate::sessions::launcher::FakeLauncher::with_cmd_shims(shims),
                     ),
                     hook_live: Arc::new(move || crate::hooks::LivePaths {
                         on_path: Some(bin.clone()),
@@ -899,7 +920,7 @@ mod real_projects {
     }
 
     /// The pid of `MAIN`'s shell in a shim rig's pane (the fake host's first pane).
-    const SHIM_SHELL: u32 = 1001;
+    const SHIM_SHELL: u32 = BARE_SHELL;
 
     /// `MAIN`'s lane launched with its agent through a shim, idle; its pane's foreground
     /// is then `node.exe` (the CLI's interpreter) beside the shell.
@@ -919,8 +940,7 @@ mod real_projects {
                 shell_pid: Some(SHIM_SHELL),
                 pids: vec![SHIM_SHELL, AGENT],
             }));
-            keitora_core::locks::lock(&self.host.images)
-                .insert(AGENT, r"C:\Program Files\nodejs\node.exe".to_string());
+            keitora_core::locks::lock(&self.host.images).insert(AGENT, NODE.to_string());
         }
 
         /// The pane's foreground: its shell alone.
@@ -2585,7 +2605,7 @@ mod real_projects {
         r.shell(MAIN, SessionState::Idle);
         let out = block_on(r.b.dispatch_apply(MAIN, 1)).unwrap();
         assert!(!out.dispatched, "{out:?}");
-        r.runs(r"C:\Program Files\nodejs\node.exe");
+        r.runs(NODE);
         assert!(!block_on(r.b.dispatch_apply(MAIN, 1)).unwrap().dispatched);
         assert!(r.typed().is_empty(), "{:?}", r.typed());
         r.runs(CLAUDE);
@@ -2610,12 +2630,19 @@ mod real_projects {
         assert!(r.typed().is_empty(), "{:?}", r.typed());
         let t = block_on(r.store().get(1)).unwrap().unwrap();
         assert_eq!(t.task.assigned_to.as_deref(), Some(MAIN), "reserved");
-        for image in [
-            r"C:\Program Files\nodejs\node.exe",
-            r"C:\Windows\System32\cmd.exe",
-            r"C:\Users\x\bin\claude-helper.exe",
-            r"C:\Users\x\bin\codex.exe",
-        ] {
+        let others = match cfg!(unix) {
+            true => [
+                "/bin/zsh",
+                "/Users/x/bin/claude-helper",
+                "/Users/x/bin/codex",
+            ],
+            false => [
+                r"C:\Windows\System32\cmd.exe",
+                r"C:\Users\x\bin\claude-helper.exe",
+                r"C:\Users\x\bin\codex.exe",
+            ],
+        };
+        for image in [NODE].into_iter().chain(others) {
             r.runs(image);
             let out = block_on(r.b.dispatch_apply(MAIN, 1)).unwrap();
             assert!(!out.dispatched, "{image}: {out:?}");

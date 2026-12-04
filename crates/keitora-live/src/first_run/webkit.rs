@@ -119,7 +119,7 @@ fn read_one(file: &Path, scratch: &Path) -> Result<Vec<(String, String)>, String
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod fixture {
     use std::path::Path;
 

@@ -471,3 +471,35 @@ fn a_plain_launch_of_the_installed_build_migrates_at_start() {
         assert_eq!(state["theme"], "nord");
     }
 }
+
+#[test]
+fn a_mac_webviews_settings_come_over() {
+    let w = World::new();
+    let webkit = webkit_dir(&w.sb.user(), brand::MAIN.app_id);
+    fixtures::webkit(
+        &webkit,
+        &[
+            ("keitora.theme", "gruvbox"),
+            ("keitora:termFontSize", "13"),
+            ("keitora:diffSbs", "1"),
+            ("unrelated", "x"),
+        ],
+    );
+    let mut before = BTreeMap::new();
+    files(&webkit, &mut before);
+    let mut sources = w.sources();
+    sources.webview2 = None;
+    sources.webkit = Some(webkit.clone());
+    let probe = SocketProbe::for_keitora_home(&w.sb.home());
+    let started = run(&w.data(), &sources, Some(&probe)).expect("the first run runs");
+    for name in [state_file::LIVE_FILE_NAME, state_file::FILE_NAME] {
+        let v = json_at(&w.data().join(name));
+        assert_eq!(v["theme"], "gruvbox", "{name}: {v}");
+        assert_eq!(v["termFontSize"], json!(13.0), "{name}");
+        assert_eq!(v["diffSbs"], json!(true), "{name}");
+    }
+    assert!(!step(&started, "prefs").is_empty());
+    let mut after = BTreeMap::new();
+    files(&webkit, &mut after);
+    assert_eq!(before, after, "the webview's files are left as they were");
+}

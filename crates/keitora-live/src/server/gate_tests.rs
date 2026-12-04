@@ -183,6 +183,7 @@ fn other_home_herdr() -> (u32, ProcessFacts) {
             alive: true,
             image: r"D:\tools\herdr\herdr.exe".into(),
             start_time: START,
+            uid: None,
         },
     )
 }
@@ -321,4 +322,157 @@ fn a_running_old_herdr_with_a_pane_in_or_above_the_worktree_refuses() {
     let facts = lane_gate(&f, Path::new(LANE)).unwrap();
     assert_eq!(facts.pane_count, 2);
     assert_eq!(facts.server.map(|s| s.pid), Some(PID));
+}
+
+/// The gate with socket peers, on every system.
+mod peers {
+    use std::sync::atomic::Ordering;
+
+    use super::super::*;
+    use crate::server::live_fakes::{pane, FakePeers, PID};
+
+    const LANE: &str = "/r/proj-wt/main";
+
+    fn gate(f: &FakePeers) -> Result<LaneFacts, String> {
+        lane_gate(f, Path::new(LANE))
+    }
+
+    fn proc(f: &mut FakePeers) -> &mut ProcessFacts {
+        f.process[0].as_mut().unwrap()
+    }
+
+    #[test]
+    fn a_healthy_server_with_panes_elsewhere_passes_with_its_count() {
+        let f = FakePeers::healthy();
+        let facts = gate(&f).unwrap();
+        assert_eq!(facts.pane_count, 2);
+        let server = facts.server.unwrap();
+        assert_eq!(
+            (server.pid, server.start_time, server.protocol),
+            (PID, 77, 22)
+        );
+        assert_eq!(f.live.calls(), 2, "one status, one pane list");
+        assert!(!old_herdr_is_down(&f));
+    }
+
+    #[test]
+    fn a_doubtful_server_is_refused_before_any_herdr_call() {
+        type Spoil = fn(&mut FakePeers);
+        let spoil: [(&str, Spoil); 16] = [
+            ("a silent API socket", |f| f.probes[0] = PipeProbe::Absent),
+            ("a silent client socket", |f| {
+                f.probes[1] = PipeProbe::Absent
+            }),
+            ("an API error", |f| f.probes[0] = PipeProbe::Other(13)),
+            ("a client error", |f| f.probes[1] = PipeProbe::Other(13)),
+            ("no API peer", |f| f.peers[0] = None),
+            ("no client peer", |f| f.peers[1] = None),
+            ("two peers", |f| {
+                f.peers[1] = Some(Peer {
+                    pid: PID + 1,
+                    uid: Some(501),
+                })
+            }),
+            ("another user's socket", |f| {
+                f.peers[1] = Some(Peer {
+                    pid: PID,
+                    uid: Some(0),
+                })
+            }),
+            ("this user unknown", |f| f.user = None),
+            ("the process gone", |f| f.process[0] = None),
+            ("another user's process", |f| proc(f).uid = Some(0)),
+            ("the process dead", |f| proc(f).alive = false),
+            ("not herdr", |f| proc(f).image = "/b/keitora-herdr".into()),
+            ("another case of herdr", |f| {
+                proc(f).image = "/b/Herdr".into()
+            }),
+            ("no start time", |f| proc(f).start_time = 0),
+            ("a process that changes", |f| {
+                let mut next = f.process[0].clone().unwrap();
+                next.start_time += 1;
+                f.process.push(Some(next));
+            }),
+        ];
+        for (what, spoil) in spoil {
+            let mut f = FakePeers::healthy();
+            spoil(&mut f);
+            let e = gate(&f).expect_err(what);
+            assert_eq!(f.live.calls(), 0, "{what}: {e}");
+            assert!(!old_herdr_is_down(&f), "{what}");
+            f.reads.store(0, Ordering::SeqCst);
+            assert!(live_server(&f).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_status_must_vouch_for_exactly_the_live_socket() {
+        for socket in [
+            None,
+            Some("/Users/x/.keitora/other.sock"),
+            Some("/users/x/.keitora/herdr/config/herdr/herdr.sock"),
+        ] {
+            let mut f = FakePeers::healthy();
+            f.live.status.as_mut().unwrap().socket = socket.map(str::to_string);
+            assert!(gate(&f).is_err(), "{socket:?}");
+            assert_eq!(f.live.calls(), 1);
+        }
+    }
+
+    #[test]
+    fn a_pane_in_above_or_under_the_lane_is_refused() {
+        for cwd in [LANE, "/r/proj-wt", "/r/proj-wt/main/src"] {
+            let mut f = FakePeers::healthy();
+            f.live.panes = Ok((1, vec![pane("p1", Some(cwd))]));
+            assert!(gate(&f).unwrap_err().contains("p1"), "{cwd}");
+        }
+        // Wrongly refusing is safe, so case never tells two folders apart here.
+        let mut f = FakePeers::healthy();
+        f.live.panes = Ok((1, vec![pane("p1", Some("/R/Proj-WT/Main"))]));
+        assert!(gate(&f).is_err());
+    }
+
+    /// With no socket file at all, another home's herdr is never looked for.
+    #[test]
+    fn no_socket_files_leave_a_lane_clear_with_nothing_listed() {
+        let mut f = FakePeers::stopped();
+        f.stock = Ok(Some(99));
+        assert_eq!(gate(&f).unwrap().server, None);
+        assert_eq!(live_server(&f), Ok(None));
+        assert!(old_herdr_is_down(&f));
+        assert_eq!(f.listed.load(Ordering::SeqCst), 0);
+        assert_eq!(f.live.calls(), 0);
+    }
+
+    /// A busy server's socket reads as a leftover file: any stock herdr server may be it.
+    #[test]
+    fn leftover_socket_files_are_clear_only_while_no_stock_herdr_server_runs() {
+        let mut f = FakePeers::stopped();
+        f.missing = false;
+        assert!(gate(&f).is_ok());
+        assert_eq!(f.listed.load(Ordering::SeqCst), 1);
+        f.stock = Ok(Some(99));
+        assert!(gate(&f).unwrap_err().contains("process 99"));
+        assert!(!old_herdr_is_down(&f));
+        f.stock = Err("no list".into());
+        assert!(gate(&f).unwrap_err().contains("no list"));
+        assert_eq!(f.live.calls(), 0);
+    }
+
+    #[test]
+    fn a_stock_herdr_is_told_by_each_systems_own_spelling() {
+        use crate::server::platform::WindowsRules;
+        assert!(is_stock_herdr_image(r"C:\x\HERDR.exe", &WindowsRules));
+        assert!(!is_stock_herdr_image("/b/herdr", &WindowsRules));
+        assert!(is_stock_herdr_image("/b/herdr", &MacRules));
+        for not in [
+            "",
+            "/b/herdr/",
+            "/b/HERDR",
+            "/b/herdr.exe",
+            "/b/keitora-herdr",
+        ] {
+            assert!(!is_stock_herdr_image(not, &MacRules), "{not}");
+        }
+    }
 }

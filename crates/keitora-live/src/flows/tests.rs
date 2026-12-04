@@ -3,37 +3,37 @@
 //! the pane seam's own files type into a pane.
 
 use keitora_surfaces::Sessions as _;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_surfaces::{AgentUpdates as _, Events as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::Duration;
 
 use futures::executor::block_on;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_core::agent_updates::fakes::Call;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_core::agent_updates::UpdatePane;
 use keitora_core::session::SessionKey;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_core::transfer::PaneError;
 use keitora_core::transfer::{TransferFailure, TransferOutcome};
 use keitora_surfaces::transfer::TransferOutcome as ModelOutcome;
 use keitora_surfaces::CliKind;
 use keitora_surfaces::{BackendError, World};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use keitora_tasks::UserConfig;
 
 use super::fakes::FakeLauncher;
 use super::transfer::map_outcome;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use super::FlowParts;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::opener::RecordingOpener;
 use crate::real::tests::flows::{backend, fixture, Fakes, Fixture, THREAD};
 use crate::real::Live;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::test_util::unavailable;
 
 /// The text before a file's test module.
@@ -398,18 +398,18 @@ fn a_world_s_drives_are_seeded_in_the_test_home() {
 
 // ── The Test home's sessions: the send rule, the hold, launch by CLI ──────────
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::real::tests::flows::backend_on_sessions;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::sessions::fake::FakeHost;
-#[cfg(windows)]
-use crate::sessions::fake::{Procs, CMD_IMAGE};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+use crate::sessions::fake::{Procs, BARE_SHELL, CMD_IMAGE};
+#[cfg(any(windows, target_os = "macos"))]
 use crate::sessions::{HostError, PaneProcesses};
 
 /// A backend whose flows type into and read the Test home's sessions on a fake host (the
 /// strict send rule included); imports run straight through.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn on_sessions(f: &Fixture) -> (Arc<Live>, Arc<FakeHost>, Fakes) {
     let fakes = Fakes::new(FakeLauncher::new(THREAD));
     let host = Arc::new(FakeHost::default());
@@ -418,7 +418,7 @@ fn on_sessions(f: &Fixture) -> (Arc<Live>, Arc<FakeHost>, Fakes) {
 
 /// Enter failing after the handoff was typed clears the typed line (Escape), so a retry
 /// doesn't type it twice; the write fails.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_failed_enter_clears_the_typed_line() {
     let f = fixture(&World::standard());
@@ -459,13 +459,13 @@ fn no_panes_keeps_no_resume_record() {
 
 /// A launch runs the worktree's registry CLI found in the home's agents folder; without it
 /// the launch is refused before any pane, naming the CLI.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_launch_runs_the_cli_in_the_agents_folder_or_names_it_missing() {
     let f = fixture(&World::standard());
     let (b, host, _fakes) = on_sessions(&f);
     block_on(b.session_launch(PROJECT, MAIN, false)).unwrap();
-    let claude = f.sb.bin().join("claude.exe");
+    let claude = f.sb.bin().join(keitora_test_home::exe_name("claude"));
     // The fixture's worktree holds a Claude transcript: the launch resumes it.
     assert_eq!(
         host.runs(),
@@ -483,7 +483,7 @@ fn a_launch_runs_the_cli_in_the_agents_folder_or_names_it_missing() {
 }
 
 /// A pane never seen running the vetted fake is closed and the launch fails.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_pane_never_seen_running_its_fake_is_closed() {
     let f = fixture(&World::standard());
@@ -509,7 +509,7 @@ fn launches_require_seeing_the_fake_by_default() {
 }
 
 /// `b`'s launches keep a pane whose process list names no process, unsendable.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn keep_unsendable(b: &Live) {
     b.sessions_for_test()
         .unwrap()
@@ -518,7 +518,7 @@ fn keep_unsendable(b: &Live) {
 
 /// Under `KeepUnsendable`, a missing process list keeps the pane too; one whose pids run
 /// another image is still closed and the launch fails.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn keep_unsendable_keeps_a_missing_list_and_closes_other_images() {
     let f = fixture(&World::standard());
@@ -537,7 +537,7 @@ fn keep_unsendable_keeps_a_missing_list_and_closes_other_images() {
     );
     keitora_core::locks::lock(&host.images).insert(7, CMD_IMAGE.to_string());
     *keitora_core::locks::lock(&host.procs) = Procs::Fixed(Ok(PaneProcesses {
-        shell_pid: Some(1001),
+        shell_pid: Some(BARE_SHELL),
         pids: vec![7],
     }));
     host.clear();
@@ -552,7 +552,7 @@ fn keep_unsendable_keeps_a_missing_list_and_closes_other_images() {
 }
 
 /// Under `Require` (today's), a seen binding is sendable.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_seen_launch_is_sendable() {
     let f = fixture(&World::standard());
@@ -572,12 +572,12 @@ fn a_seen_launch_is_sendable() {
 // ── The prompt watch ─────────────────────────────────────────────────────────
 
 /// Codex's own update screen, as a read shows it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const UPDATE_SCREEN: &str =
     "  Update available! 0.1.0 -> 0.2.0\n  1. Update now\n  2. Skip\n  3. Skip until next version\n";
 
 /// `alpha` set to Codex in the Test home's registry.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn alpha_on_codex(f: &Fixture) {
     let config = UserConfig::load_from(&f.sb.registry())
         .unwrap()
@@ -595,7 +595,7 @@ fn alpha_on_codex(f: &Fixture) {
 }
 
 /// A Codex launch whose pane shows the update screen tells the rail once.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_codex_launch_on_its_update_screen_tells_the_rail_once() {
     use keitora_surfaces::Event;
@@ -628,7 +628,7 @@ fn a_codex_launch_on_its_update_screen_tells_the_rail_once() {
 /// Codex's update screen parks the agent and never ends it: a Codex launch that comes
 /// back to its conversation and sits on that screen is no early exit. It runs once, falls
 /// back to nothing, and the screen is left to the prompt watch.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_codex_update_screen_is_no_early_exit() {
     use keitora_surfaces::Event;
@@ -643,7 +643,7 @@ fn a_codex_update_screen_is_no_early_exit() {
     let codex =
         f.sb.bin()
             .join("npm")
-            .join("codex.exe")
+            .join(keitora_test_home::exe_name("codex"))
             .display()
             .to_string();
     assert_eq!(runs.len(), 1, "{runs:?}");
@@ -673,7 +673,7 @@ fn a_codex_update_screen_is_no_early_exit() {
 }
 
 /// A launch of a worktree that isn't on Codex starts no watch.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_non_codex_launch_starts_no_watch() {
     let f = fixture(&World::standard());
@@ -689,7 +689,7 @@ fn a_non_codex_launch_starts_no_watch() {
 
 /// The watch stops without telling on a new generation, on a terminate, on a failed read,
 /// and once the backend is gone; it reads no more than its count.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn the_watch_stops_on_a_new_generation_a_terminate_a_failed_read_or_no_backend() {
     use super::agent_update::{watch_prompt_now, WatchTimes};
@@ -828,7 +828,7 @@ fn a_transfer_preview_refuses_a_name_two_projects_resolve_to() {
 
 // ── Transfers, handoffs and holds on the home ────────────────────────────────
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod on_the_home {
     use std::time::Instant;
 
@@ -839,7 +839,7 @@ mod on_the_home {
     use crate::flows::transfer::HANDOFF_MAX;
     use crate::real::tests::flows::{backend_on_sessions, home_of};
     use crate::real::State;
-    use crate::sessions::fake::{FakeHost, Procs, CMD_IMAGE};
+    use crate::sessions::fake::{FakeHost, Procs, BARE_SHELL, CMD_IMAGE};
     use crate::sessions::{HostError, PaneProcesses};
     use crate::test_util::wait_until;
     use keitora_surfaces::rules::TRANSFER_IN_PROGRESS;
@@ -876,8 +876,13 @@ mod on_the_home {
 
     /// No Codex installed in the home's agents folder.
     fn no_codex(f: &Fixture) {
-        std::fs::remove_file(f.sb.bin().join("npm").join("codex.exe")).unwrap();
-        std::fs::remove_file(f.sb.bin().join("codex.exe")).unwrap();
+        std::fs::remove_file(
+            f.sb.bin()
+                .join("npm")
+                .join(keitora_test_home::exe_name("codex")),
+        )
+        .unwrap();
+        std::fs::remove_file(f.sb.bin().join(keitora_test_home::exe_name("codex"))).unwrap();
     }
 
     /// A transfer whose Codex isn't installed is refused before anything runs: no import, no
@@ -1260,7 +1265,10 @@ mod on_the_home {
         .unwrap();
         assert!(matches!(out, ModelOutcome::Imported { .. }), "{out:?}");
         block_on(b.session_restart(PROJECT, MAIN, false)).unwrap();
-        let codex = f.sb.bin().join("npm").join("codex.exe");
+        let codex =
+            f.sb.bin()
+                .join("npm")
+                .join(keitora_test_home::exe_name("codex"));
         let runs = host.runs();
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert!(
@@ -1336,7 +1344,7 @@ mod on_the_home {
         let (b, host, _fakes) = on_sessions(&f);
         keep_unsendable(&b);
         *keitora_core::locks::lock(&host.procs) = Procs::Fixed(Ok(PaneProcesses {
-            shell_pid: Some(1001),
+            shell_pid: Some(BARE_SHELL),
             pids: vec![],
         }));
         block_on(b.session_launch(PROJECT, MAIN, false)).unwrap();
@@ -1451,7 +1459,7 @@ mod on_the_home {
         block_on(b.session_launch(PROJECT, MAIN, false)).unwrap();
         let file = write_handoff(&b, "carry on");
         *keitora_core::locks::lock(&host.procs) = Procs::Fixed(Ok(PaneProcesses {
-            shell_pid: Some(1001),
+            shell_pid: Some(BARE_SHELL),
             pids: vec![],
         }));
         unavailable(block_on(b.inject_handoff_summary(PROJECT, MAIN)));
@@ -1482,7 +1490,7 @@ mod on_the_home {
         ))));
         keitora_core::locks::lock(&host.images).insert(7, CMD_IMAGE.to_string());
         refused(Procs::Fixed(Ok(PaneProcesses {
-            shell_pid: Some(1001),
+            shell_pid: Some(BARE_SHELL),
             pids: vec![7],
         })));
     }
@@ -1840,8 +1848,15 @@ mod on_the_home {
 
     // ── Agent updates ────────────────────────────────────────────────────────
 
-    /// The update line for `npm` with `args`, as the core renders it for `cmd.exe`.
+    /// The update line for `npm` with `args`, as the core renders it for `cmd.exe`, on Unix
+    /// for a POSIX shell.
     fn update_line(npm: &Path, args: &str) -> String {
+        if cfg!(unix) {
+            return format!(
+                "'{}'{args}; echo \"__KEITORA_AGENT_UPDATE_DONE:$?\"",
+                npm.display()
+            );
+        }
         format!(
             "\"{}\"{args} & call echo __KEITORA_AGENT_UPDATE_DONE:%^ERRORLEVEL%",
             npm.display()
@@ -1850,10 +1865,15 @@ mod on_the_home {
 
     /// The npm beside the home's Codex.
     fn npm_of(f: &Fixture) -> PathBuf {
-        f.sb.bin().join("npm").join("npm.exe")
+        f.sb.bin()
+            .join("npm")
+            .join(keitora_test_home::exe_name("npm"))
     }
 
-    /// The update line typed into a `cmd.exe` pane: the npm beside the lane's Codex,
+    /// The shell of the home's panes.
+    const PANE_SHELL: &str = if cfg!(unix) { "zsh" } else { "cmd.exe" };
+
+    /// The update line typed into a `cmd.exe` pane (on Unix, a `zsh` one): the npm beside the lane's Codex,
     /// quoted, its arguments, then the exit code echoed after it ran.
     #[test]
     fn a_cmd_pane_runs_the_update_line() {
@@ -1877,7 +1897,7 @@ mod on_the_home {
         assert_eq!(block_on(b.agent_updates_status()).unwrap().running, None);
     }
 
-    /// A pane whose shell isn't `cmd.exe` is refused and closed; nothing typed.
+    /// A pane whose shell isn't one the update is written for is refused and closed; nothing typed.
     #[test]
     fn a_wrong_shell_is_refused() {
         let f = fixture(&World::standard());
@@ -2003,7 +2023,7 @@ mod on_the_home {
         (pane, host, npm_of(f), b)
     }
 
-    /// Its own pane in the user home, `cmd.exe` as its shell, the vetted line typed then
+    /// Its own pane in the user home, the panes' own shell, the vetted line typed then
     /// Enter, its history read, and closed by its generation only.
     #[test]
     fn the_home_update_pane_types_only_the_vetted_line() {
@@ -2012,7 +2032,7 @@ mod on_the_home {
         assert_eq!(pane.shell().unwrap(), None);
         let gen = pane.open(&f.sb.user().to_string_lossy()).unwrap();
         assert_eq!(gen, 1);
-        assert_eq!(pane.shell().unwrap().as_deref(), Some("cmd.exe"));
+        assert_eq!(pane.shell().unwrap().as_deref(), Some(PANE_SHELL));
         let line = update_line(&npm, " install -g @openai/codex@latest");
         pane.type_line(gen, &line).unwrap();
         assert_eq!(host.sent(), [("p1".to_string(), line.clone())]);
@@ -2088,7 +2108,7 @@ mod on_the_home {
         let f = fixture(&World::standard());
         let (pane, host, npm, _b) = update_pane(&f);
         let gen = pane.open(&f.sb.user().to_string_lossy()).unwrap();
-        let agy = f.sb.bin().join("agy.exe");
+        let agy = f.sb.bin().join(keitora_test_home::exe_name("agy"));
         for line in [
             format!("\"{}\" install & del x", npm.display()),
             format!(
@@ -2099,7 +2119,7 @@ mod on_the_home {
             update_line(&npm, " "),
             update_line(&npm, "install"),
             update_line(&agy, " install"),
-            update_line(Path::new("npm.exe"), " install"),
+            update_line(Path::new(&keitora_test_home::exe_name("npm")), " install"),
             "echo hi".to_string(),
         ] {
             assert!(pane.type_line(gen, &line).is_err(), "{line}");
@@ -2133,7 +2153,7 @@ mod on_the_home {
         block_on(b.wait_for_sessions()).unwrap();
         let pane = cell.get().expect("the home's update pane");
         let gen = pane.open(&f.sb.user().to_string_lossy()).unwrap();
-        assert_eq!(pane.shell().unwrap().as_deref(), Some("cmd.exe"));
+        assert_eq!(pane.shell().unwrap().as_deref(), Some(PANE_SHELL));
         pane.kill(gen).unwrap();
         assert!(host.calls().iter().any(|c| c.starts_with("create ")));
     }
@@ -2308,7 +2328,10 @@ mod on_the_home {
         assert_eq!(row.status, "applied", "{}", row.reason);
         let result: serde_json::Value = serde_json::from_str(&row.result).unwrap();
         assert_eq!(result["provider"], "codex", "{}", row.result);
-        let codex = f.sb.bin().join("npm").join("codex.exe");
+        let codex =
+            f.sb.bin()
+                .join("npm")
+                .join(keitora_test_home::exe_name("codex"));
         assert!(
             runs(&host)
                 .last()
@@ -2328,7 +2351,7 @@ mod on_the_home {
         assert_eq!(row.status, "applied", "{}", row.reason);
         let result: serde_json::Value = serde_json::from_str(&row.result).unwrap();
         assert_eq!(result["provider"], "antigravity", "{}", row.result);
-        let agy = f.sb.bin().join("agy.exe");
+        let agy = f.sb.bin().join(keitora_test_home::exe_name("agy"));
         assert!(
             runs(&host)
                 .last()

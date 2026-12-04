@@ -256,6 +256,9 @@ impl PaneOverlayStore {
                 }
                 self.set_notice(key, resume_notice_line(outcome, fell_back), cx);
             }
+            Event::PlainShellNotice { worktree, why, .. } => {
+                toast::show(cx, Toast::info(plain_shell_message(&worktree, &why)));
+            }
             Event::DriveSwap(ask) => self.drive_swap(ask, cx),
             _ => {}
         }
@@ -838,6 +841,11 @@ async fn log_swap_report(request_id: i64, fut: BackendFuture<()>) {
     if let Err(e) = fut.await {
         eprintln!("keitora-app: drive swap {request_id}: {}", e.message());
     }
+}
+
+/// The toast for a worktree that opened a plain shell instead of its agent.
+fn plain_shell_message(worktree: &str, why: &str) -> String {
+    format!("@{worktree} opened a plain shell: {why}")
 }
 
 /// The toast for a confirmed swap the backend wouldn't start: expired, or why.

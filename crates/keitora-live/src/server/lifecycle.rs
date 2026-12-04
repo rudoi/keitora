@@ -49,6 +49,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use keitora_core::locks::lock;
 use std::time::Duration;
@@ -56,12 +57,13 @@ use std::time::Duration;
 use keitora_stream::{PipePort, StreamPort};
 use serde_json::Value;
 
+use crate::login_env::LoginPath;
 pub use crate::server::agent::{
     agent_pane_path, check_live_agent_path, is_plain_drive_dir, live_agent_forbidden, live_tail_ok,
     pane_path_front, resume_id, vet_live_agent, CliDir, LiveAgentPath, LiveAgents,
     AGENT_EXIT_SUFFIX, AGENT_METACHARS, LIVE_AGENT_STEMS, RESUME_ID_MAX,
 };
-use crate::server::agent::{has_relative_part, is_drive_path, live_stem};
+use crate::server::agent::{has_relative_part, says_utf8};
 use crate::server::herdr::{
     configure_command, interpret_json, interpret_raw, is_under, keitora_home, lookup,
     normalize_path, parse_pane, HerdrEnv, HerdrError, PaneInfo, RawOutput, ServerStatus,
@@ -69,17 +71,18 @@ use crate::server::herdr::{
 };
 use crate::server::isolation::filetime_unix_nanos;
 use crate::server::isolation::{
-    parse_marker, parse_status, pipe_name, same_pipe, server_command, IsolatedTarget,
-    IsolationError, PipeProbe, ProcessFacts, ServerProcess, SocketPaths,
+    parse_marker, parse_status, server_command, EndpointProbe, IsolatedTarget, IsolationError,
+    ProcessFacts, ProcessId, ServerProcess, SocketPaths,
 };
 use crate::server::ops::ServerOps;
 use crate::server::owned::OwnedPanes;
 use crate::server::paths::ServerPaths;
+pub use crate::server::platform::windows_rules::{server_config, PIPE_MAX};
+use crate::server::platform::{self, OwnershipProof, PlatformRules};
 use crate::server::scratch_source::OwnedPort;
 use crate::server::settings::{PaneEnv, ServerLife, ServerSettings};
+use crate::server::start_record::{self, Record};
 
-/// The longest pipe name a home accepts.
-pub const PIPE_MAX: usize = 240;
 /// The variable (and its value) a server may be started with to ask the fork to build its
 /// panes from the server's own environment alone, without the Windows registry's machine
 /// and user environment laid over it. The fork strips it from what its panes see and matches
@@ -97,22 +100,14 @@ pub const READ_LINES_MAX: u32 = 2000;
 pub const SEND_KEYS: [&str; 3] = ["Enter", "Escape", "C-c"];
 
 const POLL: Duration = Duration::from_millis(100);
-/// How many polls a start waits for the markers (15 s).
+/// How many polls a start waits for the server to be ready (15 s).
 const START_POLLS: u32 = 150;
-/// How many polls a stop waits for the Job to empty (3 s).
-const STOP_POLLS: u32 = 30;
-/// How long `server stop` may take.
-const STOP_DEADLINE: Duration = Duration::from_secs(3);
-
-/// The server's config, rewritten on every start: no onboarding or update checks, no agent
-/// resume on restore, and `cmd_exe` as every pane's shell (no profile scripts).
-pub fn server_config(cmd_exe: &Path) -> String {
-    format!(
-        "onboarding = false\n\n[update]\nversion_check = false\nmanifest_check = false\n\n\
-         [terminal]\ndefault_shell = '{}'\n\n[session]\nresume_agents_on_restore = false\n",
-        cmd_exe.display()
-    )
-}
+/// How long a start waits for the server to be ready, whatever each poll takes.
+const START_LIMIT: Duration = Duration::from_secs(15);
+/// What a Mac server is told, to run in the user's own session rather than the app's.
+const MAC_CONTEXT: (&str, &str) = ("HERDR_MACOS_SERVER_CONTEXT", "user");
+/// The shell of a home built only to stop its server, when the environment names none.
+const STOP_SHELL: &str = "/bin/zsh";
 
 // ---- errors -----------------------------------------------------------------
 
@@ -162,11 +157,21 @@ fn from_herdr(e: HerdrError) -> ServerError {
 // ---- home -------------------------------------------------------------------
 
 /// Whether `a` is, holds, or lies under `b`: as written, or where they are on disk (one
-/// spelled with an 8.3 short name, a link or another case is still the same folder).
+/// spelled with an 8.3 short name, a link or another case is still the same folder). Only
+/// ever used to refuse, so where the rules say so ([`PlatformRules::overlap_folds_case`]),
+/// case never counts, whatever the disk does.
 pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
-    use keitora_tasks::path_key::under;
+    use keitora_tasks::path_key::{disk_key, under};
+    let either = |a: &str, b: &str| is_under(a, b) || is_under(b, a);
     let (ta, tb) = (a.to_string_lossy(), b.to_string_lossy());
-    is_under(&ta, &tb) || is_under(&tb, &ta) || under(a, b) || under(b, a)
+    let any_case = || {
+        either(&ta.to_lowercase(), &tb.to_lowercase())
+            || either(&disk_key(a).to_lowercase(), &disk_key(b).to_lowercase())
+    };
+    either(&ta, &tb)
+        || under(a, b)
+        || under(b, a)
+        || (platform::current().overlap_folds_case() && any_case())
 }
 
 /// What a server's home serves: a pane only in one of the `allowed` worktrees (or an agent
@@ -203,10 +208,12 @@ impl LiveGate {
         LiveGate { reads }
     }
 
-    /// The gate for a lane in `cwd`: cmd's AutoRun unset, and no live pane in or above it.
+    /// The gate for a lane in `cwd`: cmd's AutoRun unset (where there is one), and no live pane in or above it.
     fn check(&self, cwd: &Path) -> Result<crate::server::gate::LaneFacts, ServerError> {
         let reads = self.reads.as_ref();
-        crate::server::gate::autorun_clear(reads).map_err(refused)?;
+        if reads.has_autorun() {
+            crate::server::gate::autorun_clear(reads).map_err(refused)?;
+        }
         crate::server::gate::lane_gate(reads, cwd).map_err(refused)
     }
 }
@@ -227,8 +234,8 @@ impl crate::server::gate::LiveReads for NoLanes {
     fn process(&self, _: u32) -> Option<ProcessFacts> {
         None
     }
-    fn pipe_probe(&self) -> PipeProbe {
-        PipeProbe::Present
+    fn pipe_probe(&self) -> EndpointProbe {
+        EndpointProbe::Present
     }
     fn live_api_socket(&self) -> PathBuf {
         PathBuf::new()
@@ -272,6 +279,9 @@ pub struct LiveShellSpec<'a> {
     /// The managed `keitora` CLI's folder, first on every pane's `PATH` ([`CliDir`]).
     /// `None`: panes keep the `PATH` they'd have without it.
     pub cli_dir: Option<CliDir>,
+    /// The `PATH` a Mac server starts with; asked for at the first start. `None`: the one it
+    /// inherits.
+    pub login_path: Option<LoginPath>,
 }
 
 /// The fork reads these on the server and gives panes the user's XDG dirs (empty: unset).
@@ -305,8 +315,15 @@ pub struct ServerHome {
     /// Where the server's files are, derived once from its settings.
     paths: ServerPaths,
     sockets: SocketPaths,
+    /// What the two sockets are served on, API first.
+    endpoints: [String; 2],
     root: PathBuf,
-    cmd_exe: PathBuf,
+    /// The shell every pane runs.
+    shell: PathBuf,
+    /// Whether the environment the panes' shell starts with says UTF-8.
+    utf8: bool,
+    rules: &'static dyn PlatformRules,
+    login_path: Option<LoginPath>,
     scope: HomeScope,
     /// The panes' exact variables (no `PATH`: the pane keeps the server's).
     pane_vars: Vec<(String, OsString)>,
@@ -338,8 +355,10 @@ impl ServerHome {
             app_dir,
             update_home,
             cli_dir,
+            login_path,
         } = spec;
-        if let Some(a) = allowed.iter().find(|a| !is_plain_drive_dir(a)) {
+        let rules = platform::current();
+        if let Some(a) = allowed.iter().find(|a| !rules.is_lane(a)) {
             return Err(refused(format!(
                 "the lane folder {} is not a plain absolute path",
                 a.to_string_lossy()
@@ -348,23 +367,23 @@ impl ServerHome {
         if allowed.is_empty() {
             return Err(refused("a home's server needs the lane's worktree"));
         }
-        // A home that isn't a plain drive folder (a UNC profile) only loses the update pane:
-        // the lanes still run, and the backend refuses the update with its reason.
-        let update_home = update_home.filter(|h| is_plain_drive_dir(h));
+        // A home no pane may open in (a UNC profile) only loses the update pane: the lanes
+        // still run, and the backend refuses the update with its reason.
+        let update_home = update_home.filter(|h| rules.is_lane(h));
         check_pane_vars(&pane_vars)?;
         // The set the backend's launcher vets against too.
         let forbidden = live_agent_forbidden(
             data_dir,
             Some(&server.bin),
             app_dir.as_deref(),
-            lookup(vars, "USERPROFILE").map(Path::new),
+            profiles(rules, vars).next().map(Path::new),
         );
         let agents = LiveAgents {
             forbidden,
             server_path: lookup(vars, "PATH").map(OsStr::to_os_string),
             update_home,
         };
-        let mut home = Self::assemble(server, live, vars, pane_vars, || {
+        let mut home = Self::assemble_with(rules, false, server, live, vars, pane_vars, || {
             Ok(HomeScope {
                 allowed,
                 gate: gate().map_err(refused)?,
@@ -372,6 +391,7 @@ impl ServerHome {
             })
         })?;
         home.cli_dir = cli_dir.map(|d| (d, lookup(vars, "PATH").map(OsStr::to_os_string)));
+        home.login_path = login_path;
         Ok(home)
     }
 
@@ -382,22 +402,33 @@ impl ServerHome {
         settings: ServerSettings,
         vars: &[(OsString, OsString)],
     ) -> Result<Self, ServerError> {
-        Self::assemble(settings, &[], vars, Vec::new(), || {
-            Ok(HomeScope {
-                allowed: Vec::new(),
-                gate: LiveGate::new(Arc::new(NoLanes)),
-                agents: LiveAgents {
-                    forbidden: Vec::new(),
-                    server_path: None,
-                    update_home: None,
-                },
-            })
-        })
+        Self::assemble_with(
+            platform::current(),
+            true,
+            settings,
+            &[],
+            vars,
+            Vec::new(),
+            || {
+                Ok(HomeScope {
+                    allowed: Vec::new(),
+                    gate: LiveGate::new(Arc::new(NoLanes)),
+                    agents: LiveAgents {
+                        forbidden: Vec::new(),
+                        server_path: None,
+                        update_home: None,
+                    },
+                })
+            },
+        )
     }
 
-    /// The checks and the env of the server `settings` describe. Its `scope` is made last,
-    /// once every check has passed.
-    fn assemble(
+    /// The checks and the env of the server `settings` describe, by `rules`. Its `scope` is
+    /// made last, once every check has passed. A home only `to_stop` its server needs no
+    /// shell.
+    fn assemble_with(
+        rules: &'static dyn PlatformRules,
+        to_stop: bool,
         settings: ServerSettings,
         live: &[PathBuf],
         vars: &[(OsString, OsString)],
@@ -412,8 +443,13 @@ impl ServerHome {
             pane_env,
             ..
         } = settings;
-        if !is_drive_path(&normalize_path(&home.to_string_lossy())) {
-            return Err(refused("the server's home must be an absolute drive path"));
+        let peers = rules.proof() == OwnershipProof::SocketPeers;
+        if !rules.is_home(&home) {
+            return Err(refused(if peers {
+                "the server's home must be a plain absolute path"
+            } else {
+                "the server's home must be an absolute drive path"
+            }));
         }
         let root = home
             .parent()
@@ -423,7 +459,7 @@ impl ServerHome {
         IsolatedTarget::new(bin.clone(), home.clone(), vars)
             .map_err(|e| refused(format!("{e}")))?;
         let mut forbidden: Vec<PathBuf> = live.to_vec();
-        if let Some(profile) = lookup(vars, "USERPROFILE") {
+        for profile in profiles(rules, vars) {
             let profile = PathBuf::from(profile);
             forbidden.push(profile.join(".keitora"));
             forbidden.push(profile.join(".herdr"));
@@ -446,13 +482,13 @@ impl ServerHome {
                 "the server's folder and the bundled build's folder overlap",
             ));
         }
-        let system_root = lookup(vars, "SystemRoot")
-            .ok_or_else(|| refused("SystemRoot is not set: no cmd.exe for the panes"))?;
-        let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
-        let cmd_s = cmd_exe.to_string_lossy();
-        if !is_drive_path(&normalize_path(&cmd_s)) || cmd_s.contains('\'') {
-            return Err(refused(format!("cmd.exe at {cmd_s} can't be the shell")));
-        }
+        let shell = rules
+            .shell(vars)
+            .or_else(|e| match peers && to_stop {
+                true => Ok(PathBuf::from(STOP_SHELL)),
+                false => Err(e),
+            })
+            .map_err(refused)?;
 
         // Config, state, the config file and the sockets live in the home. Inherited
         // data/cache/runtime dirs under the live Keitora home are dropped.
@@ -481,6 +517,9 @@ impl ServerHome {
             paths.api_socket.clone().into_os_string(),
         );
         hand_user_xdg(&mut env, vars);
+        if peers {
+            env.set_var("SHELL", shell.clone().into_os_string());
+        }
 
         let sockets = SocketPaths {
             client: paths.client_socket.clone(),
@@ -488,28 +527,65 @@ impl ServerHome {
         };
         #[allow(clippy::disallowed_methods)]
         // the live Keitora home this server must stay clear of, from its spawn env
-        let live_pipes: Vec<String> = keitora_home(vars)
-            .map(|kh| SocketPaths::live(&kh).pipes().to_vec())
-            .unwrap_or_default();
-        for name in sockets.pipes() {
-            if name.len() > PIPE_MAX {
-                return Err(refused(format!("the pipe name {name} is too long")));
-            }
-            if live_pipes.iter().any(|l| same_pipe(l, &name)) {
-                return Err(refused(format!("{name} is a live pipe")));
+        let live_endpoints: Vec<String> = match keitora_home(vars) {
+            Some(kh) => SocketPaths::live(&kh)
+                .endpoints(rules)
+                .map_err(refused)?
+                .to_vec(),
+            None => Vec::new(),
+        };
+        rules
+            .check_endpoints(&sockets.api, &sockets.client)
+            .map_err(refused)?;
+        let endpoints = sockets.endpoints(rules).map_err(refused)?;
+        for name in &endpoints {
+            if live_endpoints.iter().any(|l| rules.same_endpoint(l, name)) {
+                return Err(refused(format!(
+                    "{name} is a live {}",
+                    endpoint_word(rules)
+                )));
             }
         }
         Ok(Self {
             env,
             paths,
             sockets,
+            endpoints,
             root,
-            cmd_exe,
+            shell,
+            utf8: says_utf8(vars),
+            rules,
+            login_path: None,
             scope: scope()?,
             pane_vars,
             cli_dir: None,
             life,
         })
+    }
+
+    /// This home's system rules.
+    pub fn rules(&self) -> &'static dyn PlatformRules {
+        self.rules
+    }
+
+    /// What the two sockets are served on, API first.
+    pub fn endpoints(&self) -> &[String; 2] {
+        &self.endpoints
+    }
+
+    /// Where the start record is ([`start_record`]).
+    pub fn start_record(&self) -> PathBuf {
+        start_record::path(&self.env.home)
+    }
+
+    /// The `PATH` the server starts with, when it isn't the one it inherits.
+    pub fn login_path(&self) -> Option<&LoginPath> {
+        self.login_path.as_ref()
+    }
+
+    /// Whether the process at the other end of both sockets shows whose server it is.
+    fn by_peers(&self) -> bool {
+        self.rules.proof() == OwnershipProof::SocketPeers
     }
 
     /// What this home serves.
@@ -545,8 +621,24 @@ impl ServerHome {
     }
 
     /// The shell every pane runs.
-    pub fn cmd_exe(&self) -> &Path {
-        &self.cmd_exe
+    pub fn shell(&self) -> &Path {
+        &self.shell
+    }
+
+    /// The folder an update pane opens in, and whether panes get a managed CLI folder.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn extras(&self) -> (Option<&Path>, bool) {
+        (
+            self.scope.agents.update_home.as_deref(),
+            self.cli_dir.is_some(),
+        )
+    }
+
+    /// Refused when the panes' shell can't start the agent at `path` (`None`: any agent).
+    pub fn agent_shell(&self, path: Option<&str>) -> Result<(), ServerError> {
+        self.rules
+            .agent_shell(&self.shell, path, self.utf8)
+            .map_err(refused)
     }
 
     /// Every variable the server is given on top of what it inherits.
@@ -555,9 +647,20 @@ impl ServerHome {
     }
 
     /// The server's own process: `<bin> server`. It inherits the app's env (the user's own
-    /// `PATH`, profile and system variables, which its panes need) less what it scrubs.
+    /// `PATH`, profile and system variables, which its panes need) less what it scrubs. On a
+    /// Mac it starts in its home, with the login shell's `PATH` (so this may wait on it).
     pub fn server_command(&self) -> Result<Command, ServerError> {
-        server_command(&self.env, &[]).map_err(ServerError::Isolation)
+        let mut cmd = server_command(&self.env, &[]).map_err(ServerError::Isolation)?;
+        if self.by_peers() {
+            cmd.current_dir(&self.env.home);
+            if let Some(path) = &self.login_path {
+                cmd.env("PATH", path.get());
+            }
+            if self.life == ServerLife::Detached {
+                cmd.env(MAC_CONTEXT.0, MAC_CONTEXT.1);
+            }
+        }
+        Ok(cmd)
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -605,8 +708,8 @@ pub enum ServerCall<'a> {
         cwd: &'a str,
         env: Vec<(&'a str, &'a str)>,
     },
-    /// `pane run <pane> "<abs>"[ <tail>] & exit`, the tail in its agent's exact grammar
-    /// ([`live_tail_ok`])
+    /// `pane run <pane> <line>`: on Windows `"<abs>"[ <tail>] & exit`, on a Mac
+    /// `exec '<abs>'[ <tail>]`, the tail in its agent's exact grammar ([`live_tail_ok`])
     Run { pane: &'a str, typed: &'a str },
     /// `pane send-text <pane> <text>`
     SendText { pane: &'a str, text: &'a str },
@@ -632,26 +735,10 @@ fn value(s: &str) -> Option<&str> {
     (!s.is_empty() && !s.starts_with('-') && !s.chars().any(char::is_control)).then_some(s)
 }
 
-/// A typed agent run: `"…"` around text with no cmd metacharacter or control character,
-/// then the words of a tail its agent's live grammar takes ([`live_tail_ok`]), each after one
-/// space, then exactly [`AGENT_EXIT_SUFFIX`].
+/// A typed agent run: exactly a line this build's rules make
+/// ([`PlatformRules::is_run_line`]).
 fn quoted(s: &str) -> Option<&str> {
-    let (inner, rest) = s
-        .strip_suffix(AGENT_EXIT_SUFFIX)?
-        .strip_prefix('"')?
-        .split_once('"')?;
-    let words: Vec<&str> = match rest.strip_prefix(' ') {
-        None if rest.is_empty() => Vec::new(),
-        None => return None,
-        Some(tail) => tail.split(' ').collect(),
-    };
-    let tail = live_stem(inner).is_some_and(|stem| live_tail_ok(&stem, &words));
-    (tail
-        && !inner.is_empty()
-        && !inner
-            .chars()
-            .any(|c| AGENT_METACHARS.contains(&c) || c.is_control()))
-    .then_some(s)
+    platform::current().is_run_line(s).then_some(s)
 }
 
 /// Text `pane send-text` may type: non-empty, at most [`SEND_TEXT_MAX`] bytes, no control
@@ -813,26 +900,62 @@ impl Ensured {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started {
     pub pid: u32,
-    /// The process's creation time, as a `FILETIME` in 100 ns units.
+    /// The process's start time, in the system's own unit ([`ProcessFacts::start_time`]).
     pub start_time: u64,
     pub version: Option<String>,
 }
 
-/// The log line of a verified start: the server's PID and version, its herdr home (the
-/// socket folder's home: `<home>\config\<app>\herdr.sock`) and its API pipe.
-pub fn started_log_line(started: &Started, sockets: &SocketPaths) -> String {
-    let home = sockets
-        .api
-        .ancestors()
-        .nth(3)
-        .unwrap_or(&sockets.api)
-        .display();
+impl Started {
+    /// The server's process.
+    pub fn id(&self) -> ProcessId {
+        ProcessId {
+            pid: self.pid,
+            start_time: self.start_time,
+        }
+    }
+}
+
+/// The log line of a verified start: the server's PID and version, its herdr home and its
+/// API endpoint.
+pub fn started_log_line(started: &Started, home: &ServerHome) -> String {
     format!(
-        "managed server started: pid {}, version {}, home {home}, pipe {}",
+        "managed server started: pid {}, version {}, home {}, {} {}",
         started.pid,
         started.version.as_deref().unwrap_or("unknown"),
-        crate::server::isolation::pipe_name(&sockets.api),
+        home.home().display(),
+        endpoint_word(home.rules),
+        home.endpoints[0],
     )
+}
+
+/// What an endpoint is called.
+fn endpoint_word(rules: &dyn PlatformRules) -> &'static str {
+    match rules.proof() {
+        OwnershipProof::Markers => "pipe",
+        OwnershipProof::SocketPeers => "socket",
+    }
+}
+
+/// The user's home folders, as `vars` name them.
+fn profiles<'a>(
+    rules: &dyn PlatformRules,
+    vars: &'a [(OsString, OsString)],
+) -> impl Iterator<Item = &'a OsStr> {
+    rules
+        .profile_vars()
+        .iter()
+        .filter_map(move |name| lookup(vars, name))
+}
+
+/// What a home's sockets and start record say before anything is done there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HomeState {
+    /// Nothing runs there.
+    Empty,
+    /// Something answers, or may.
+    Answers,
+    /// Nothing answers, but a server may still run; why.
+    Doubt(String),
 }
 
 /// What the last stop found once it was done.
@@ -864,6 +987,48 @@ pub enum StopFound {
     Stopped,
 }
 
+/// Why [`Server::check_peers`] doesn't hold.
+enum NotReady {
+    /// A socket doesn't answer, or not with a process.
+    Silent(String),
+    /// The start record speaks against it.
+    Record(String),
+    Refused(ServerError),
+    /// It passes every check but one: the file at the bundled path is no longer the one it
+    /// runs, as after an update replaced the build. `recorded`: the start record names it,
+    /// so this app started it.
+    Replaced {
+        id: ProcessId,
+        recorded: bool,
+    },
+}
+
+impl From<NotReady> for ServerError {
+    fn from(n: NotReady) -> ServerError {
+        match n {
+            NotReady::Silent(why) | NotReady::Record(why) => ServerError::NotOurs(why),
+            NotReady::Refused(e) => e,
+            NotReady::Replaced { id, .. } => ServerError::NotOurs(moved(id.pid)),
+        }
+    }
+}
+
+/// Why the server `pid` is refused when its program can't be shown to be the bundled one.
+fn moved(pid: u32) -> String {
+    format!(
+        "the terminal server's program was moved, replaced or deleted; quit its sessions, \
+         then end process {pid}"
+    )
+}
+
+/// Why the server `pid` of an earlier build, whose program was replaced, is refused.
+fn old_build(pid: u32, why: &str) -> String {
+    format!(
+        "the terminal server's program was replaced by another build, and the app couldn't \
+         stop the old build's server ({why}); quit its sessions, then end process {pid}"
+    )
+}
+
 /// Where the server is in its life. The lock around it is only ever held to read or
 /// change this: never across a CLI call or a wait.
 enum Run {
@@ -882,8 +1047,7 @@ enum Held {
     /// `adopted`: an earlier run started it and this one adopted it, so the panes that run
     /// recorded may still be on it ([`Server::adopt_panes`]).
     Detached {
-        pid: u32,
-        start_time: u64,
+        id: ProcessId,
         adopted: bool,
     },
 }
@@ -975,8 +1139,12 @@ impl Server {
             let busy = match &mut *run {
                 Run::Starting { .. } => true,
                 Run::Running(Held::Job(p)) => matches!(p.try_wait(), Ok(None)),
-                Run::Running(Held::Detached { pid, .. }) => {
-                    self.ops.process(*pid).is_some_and(|f| f.alive)
+                Run::Running(Held::Detached { id, .. }) => {
+                    if self.home.by_peers() {
+                        !self.ended(*id)
+                    } else {
+                        self.ops.process(id.pid).is_some_and(|f| f.alive)
+                    }
                 }
                 Run::Idle => false,
             };
@@ -995,7 +1163,7 @@ impl Server {
                     log::info!(
                         target: "keitora::server",
                         "{}",
-                        started_log_line(started, &self.home.sockets)
+                        started_log_line(started, &self.home)
                     );
                 }
                 Ok(ensured)
@@ -1020,25 +1188,24 @@ impl Server {
     /// prepare, spawn in the Job or detached, verify.
     fn spawn_and_verify(&self) -> Result<(Held, Ensured), ServerError> {
         self.forget_panes();
-        let answers = self
-            .home
-            .sockets
-            .pipes()
-            .iter()
-            .any(|name| self.ops.pipe_probe(name) != PipeProbe::Absent);
-        if answers {
-            return match self.home.life {
-                ServerLife::KillOnClose => Err(ServerError::AlreadyRunning),
-                ServerLife::Detached => {
-                    let s = self.adopt()?;
-                    let held = Held::Detached {
-                        pid: s.pid,
-                        start_time: s.start_time,
-                        adopted: true,
-                    };
-                    Ok((held, Ensured::Adopted(s)))
+        let state = self.home_state();
+        if state != HomeState::Empty {
+            match (self.home.life, state) {
+                (ServerLife::KillOnClose, _) => return Err(ServerError::AlreadyRunning),
+                (ServerLife::Detached, HomeState::Doubt(why)) => {
+                    return Err(ServerError::NotOurs(why))
                 }
-            };
+                (ServerLife::Detached, _) => {
+                    if let Some(s) = self.adopt()? {
+                        let held = Held::Detached {
+                            id: s.id(),
+                            adopted: true,
+                        };
+                        return Ok((held, Ensured::Adopted(s)));
+                    }
+                    // An earlier build's server was stopped: start afresh.
+                }
+            }
         }
         self.prepare()?;
         let cmd = self.home.server_command()?;
@@ -1046,13 +1213,16 @@ impl Server {
             ServerLife::KillOnClose => {
                 let mut process = self
                     .ops
-                    .spawn_in_job(cmd, &self.home.log_dir())
+                    .spawn_kill_on_close(cmd, &self.home.log_dir())
                     .map_err(ServerError::Isolation)?;
                 match self.verify_start(process.as_mut()) {
                     Ok(started) => Ok((Held::Job(process), Ensured::Started(started))),
                     Err(e) => {
                         // Never leave what this start spawned behind: it is all in the Job.
+                        let pid = process.pid();
                         let _ = process.terminate_job();
+                        drop(process);
+                        self.forget_record(|id| id.pid == pid && self.ended(id));
                         Err(e)
                     }
                 }
@@ -1062,21 +1232,32 @@ impl Server {
                     .ops
                     .spawn_detached(cmd, &self.home.log_dir())
                     .map_err(ServerError::Isolation)?;
-                match self.verify_detached(pid) {
+                // Read before anything else: what a failed start may end, and no other.
+                let spawned = match self.home.by_peers() {
+                    true => self.ops.process(pid),
+                    false => None,
+                };
+                match self.verify_detached(pid, spawned.as_ref()) {
                     Ok(started) => {
                         let held = Held::Detached {
-                            pid,
-                            start_time: started.start_time,
+                            id: started.id(),
                             adopted: false,
                         };
                         Ok((held, Ensured::Started(started)))
                     }
                     Err(e) => {
                         // Never leave what this start spawned behind, if it is still ours.
-                        if let Some(f) = self.ops.process(pid).filter(|f| self.runs_bin(f)) {
+                        let facts = if self.home.by_peers() {
+                            spawned.filter(|f| f.start_time != 0)
+                        } else {
+                            self.ops.process(pid).filter(|f| self.runs_bin(f))
+                        };
+                        if let Some(f) = facts {
                             self.end_started(Held::Detached {
-                                pid,
-                                start_time: f.start_time,
+                                id: ProcessId {
+                                    pid,
+                                    start_time: f.start_time,
+                                },
                                 adopted: false,
                             });
                         }
@@ -1092,36 +1273,335 @@ impl Server {
     fn end_started(&self, held: Held) {
         match held {
             Held::Job(mut p) => {
+                let pid = p.pid();
                 let _ = p.terminate_job();
+                drop(p);
+                self.forget_record(|id| id.pid == pid && self.ended(id));
             }
-            Held::Detached {
-                pid, start_time, ..
-            } => {
-                if self.still_ours(pid, start_time) {
-                    let _ = self.ops.kill(pid, self.home.bin());
+            Held::Detached { id, .. } if self.home.by_peers() => {
+                if !self.ended(id) {
+                    if let Err(e) = self.end(id) {
+                        log::warn!(
+                            target: "keitora::server",
+                            "process {} of a start that failed was left running: {e}",
+                            id.pid
+                        );
+                    }
+                }
+                // A record of a process that still runs stays: it only ever refuses.
+                if self.wait_ended(id) {
+                    self.forget_record(|r| r == id);
+                }
+            }
+            Held::Detached { id, .. } => {
+                if self.still_ours(id) {
+                    let _ = self.end(id);
                 }
             }
         }
     }
 
-    /// Whether `f` is a live process of the bundled build.
-    fn runs_bin(&self, f: &ProcessFacts) -> bool {
-        f.alive && normalize_path(&f.image) == normalize_path(&self.home.bin().to_string_lossy())
+    /// End the process `id`, which the ops check again first ([`ServerOps::kill`]).
+    fn end(&self, id: ProcessId) -> io::Result<()> {
+        let image = self.ops.kernel_path(self.home.bin())?;
+        self.ops.kill(id, &image)
     }
 
-    /// Whether `pid` still runs the bundled build and was created at `start_time`: checked
-    /// again right before every kill, so a reused PID is never ended.
-    fn still_ours(&self, pid: u32, start_time: u64) -> bool {
+    /// Whether `id` is gone: no such process, or another one on a reused PID. One whose
+    /// program can't be read still runs. (Where markers show whose a server is: no longer
+    /// ours.)
+    fn ended(&self, id: ProcessId) -> bool {
+        if !self.home.by_peers() {
+            return !self.still_ours(id);
+        }
+        match self.ops.process(id.pid) {
+            None => true,
+            Some(f) => !f.alive || (f.start_time != 0 && f.start_time != id.start_time),
+        }
+    }
+
+    /// Wait for `id` to end, for as long as the rules allow after a stop.
+    fn wait_ended(&self, id: ProcessId) -> bool {
+        for _ in 0..self.stop_polls() {
+            if self.ended(id) {
+                return true;
+            }
+            self.ops.sleep(POLL);
+        }
+        false
+    }
+
+    /// How many polls a stop waits for what it stopped to end.
+    fn stop_polls(&self) -> u32 {
+        (self.home.rules.stop_wait().as_millis() / POLL.as_millis()) as u32
+    }
+
+    /// The start record as it is now.
+    fn record(&self) -> Record {
+        Record::of(self.ops.read_file(&self.home.start_record()))
+    }
+
+    /// Delete the start record, when there is one and `gone` says what it names is.
+    fn forget_record(&self, gone: impl Fn(ProcessId) -> bool) {
+        if !self.home.by_peers() {
+            return;
+        }
+        if matches!(self.record(), Record::Names(id) if gone(id)) {
+            let _ = self.ops.remove(&self.home.start_record());
+        }
+    }
+
+    /// Note that this start spawned `id`.
+    fn write_record(&self, id: ProcessId) -> Result<(), ServerError> {
         self.ops
-            .process(pid)
-            .is_some_and(|f| self.runs_bin(&f) && f.start_time == start_time)
+            .replace_file(&self.home.start_record(), &start_record::text(id))
+            .map_err(|e| refused(format!("writing the start record: {e}")))
+    }
+
+    /// Whether anything runs, or may run, in the home.
+    fn home_state(&self) -> HomeState {
+        let answers = self
+            .home
+            .endpoints
+            .iter()
+            .any(|name| self.ops.endpoint_probe(name) != EndpointProbe::Absent);
+        if answers {
+            return HomeState::Answers;
+        }
+        if self.home.by_peers() {
+            if let Err(why) = start_record::clear(&self.record(), |pid| self.ops.process(pid)) {
+                return HomeState::Doubt(why);
+            }
+        }
+        HomeState::Empty
+    }
+
+    /// The folders that must be this user's alone, with the sockets in each.
+    fn private_dirs(&self) -> [(&Path, Vec<&Path>); 2] {
+        let sockets = &self.home.sockets;
+        let dir = sockets.api.parent().unwrap_or(self.home.home());
+        [
+            (self.home.home(), Vec::new()),
+            (dir, vec![&sockets.api, &sockets.client]),
+        ]
+    }
+
+    /// Whether the process at the other end of both sockets is this home's server, and (once
+    /// held) `pid` started at `start_time`. Every condition must hold; the first that
+    /// doesn't refuses, and nothing is sent or ended.
+    fn check_peers(&self, pid: Option<u32>, start_time: Option<u64>) -> Result<Started, NotReady> {
+        let no = |why: String| NotReady::Refused(ServerError::NotOurs(why));
+        for (dir, sockets) in self.private_dirs() {
+            self.ops.check_private(dir, &sockets).map_err(no)?;
+        }
+        let [api, client] = &self.home.endpoints;
+        let peer = |name: &str| {
+            self.ops.endpoint_peer(name).filter(|p| p.pid > 1).ok_or({
+                NotReady::Silent(format!("no process can be read behind the socket {name}"))
+            })
+        };
+        let (a, c) = (peer(api)?, peer(client)?);
+        if a.pid != c.pid {
+            return Err(no(format!(
+                "the two sockets are served by {} and {}",
+                a.pid, c.pid
+            )));
+        }
+        if pid.is_some_and(|pid| pid != a.pid) {
+            return Err(no(format!(
+                "the server's socket is served by {}, not {}",
+                a.pid,
+                pid.unwrap_or_default()
+            )));
+        }
+        let me = self
+            .ops
+            .user()
+            .ok_or_else(|| no("this user can't be read".into()))?;
+        if a.uid != Some(me) || c.uid != Some(me) {
+            return Err(no(format!("{} runs as another user", a.pid)));
+        }
+        let facts = self
+            .ops
+            .process(a.pid)
+            .filter(|f| f.alive)
+            .ok_or_else(|| no(format!("{} no longer runs", a.pid)))?;
+        let current = self.check_program(a.pid, &facts, me).map_err(no)?;
+        if start_time.is_some_and(|t| t != facts.start_time) {
+            return Err(no(format!(
+                "{} is another process now (a reused PID)",
+                a.pid
+            )));
+        }
+        let id = ProcessId {
+            pid: a.pid,
+            start_time: facts.start_time,
+        };
+        let record = self.record();
+        if current {
+            start_record::agrees(&record, id, |pid| self.ops.process(pid))
+                .map_err(NotReady::Record)?;
+        }
+        if peer(api)? != a || self.ops.process(a.pid).as_ref() != Some(&facts) {
+            return Err(no(format!("{} changed while it was checked", a.pid)));
+        }
+        if !current {
+            return Err(NotReady::Replaced {
+                id,
+                recorded: record == Record::Names(id),
+            });
+        }
+        Ok(Started {
+            pid: a.pid,
+            start_time: facts.start_time,
+            version: None,
+        })
+    }
+
+    /// Whether `facts` are of a process of the user `me` running the bundled build: `true`
+    /// when it runs the file at the bundled path now, `false` when it passes every check but
+    /// that file has since been replaced (an earlier build's server).
+    fn check_program(&self, pid: u32, facts: &ProcessFacts, me: u32) -> Result<bool, String> {
+        if facts.uid != Some(me) {
+            return Err(format!("{pid} runs as another user"));
+        }
+        let bin = match self.ops.kernel_path(self.home.bin()) {
+            Ok(bin) if !facts.image.is_empty() => bin,
+            _ => return Err(moved(pid)),
+        };
+        if !self
+            .home
+            .rules
+            .same_image(&facts.image, &bin.to_string_lossy())
+        {
+            return Err(format!("{pid} runs {}, not the bundled build", facts.image));
+        }
+        let current = self.ops.runs_file(pid, &bin);
+        if facts.start_time == 0 {
+            return Err(format!("{pid} has no readable start time"));
+        }
+        Ok(current)
+    }
+
+    /// Stop `id`, this app's server from an earlier build (its start record names it, its
+    /// program's file was replaced since): its own `server stop` over its socket, made by the
+    /// bundled build as every call is, then a bounded wait for it to end and both sockets to
+    /// go. It is never signalled or ended by PID here; any failure refuses, saying why.
+    fn retire_old_build(&self, id: ProcessId) -> Result<(), ServerError> {
+        let fail = |why: String| ServerError::NotOurs(old_build(id.pid, &why));
+        let cmd = self.home.command(&["server".into(), "stop".into()])?;
+        match self
+            .ops
+            .run(cmd, "server stop", self.home.rules.stop_deadline())
+        {
+            Ok(out) if out.success => {}
+            Ok(out) => return Err(fail(format!("its stop failed: {}", out.stderr.trim()))),
+            Err(e) => return Err(fail(format!("its stop failed: {e}"))),
+        }
+        let limit = self.home.rules.stop_wait();
+        let waited = self.ops.wait_exit(id, limit);
+        if !self.ended(id) {
+            return Err(fail(match waited {
+                Err(e) => format!("it can't be waited on: {e}"),
+                Ok(_) => format!("it still ran {}s after its stop", limit.as_secs()),
+            }));
+        }
+        if self
+            .home
+            .endpoints
+            .iter()
+            .any(|name| self.ops.endpoint_probe(name) != EndpointProbe::Absent)
+        {
+            return Err(fail("its sockets are still there".into()));
+        }
+        self.forget_record(|r| r == id);
+        log::info!(
+            target: "keitora::server",
+            "stopped the terminal server of an earlier build: pid {}",
+            id.pid
+        );
+        Ok(())
+    }
+
+    /// Wait until both sockets answer as the child `id`, while `alive`.
+    fn wait_ready(
+        &self,
+        id: ProcessId,
+        mut alive: impl FnMut() -> bool,
+    ) -> Result<Started, ServerError> {
+        let until = Instant::now() + START_LIMIT;
+        let mut polls = 0;
+        loop {
+            if !alive() {
+                return Err(ServerError::Down("the server exited while starting".into()));
+            }
+            // Another process behind either socket is the end of it, even while the other
+            // socket is silent.
+            for name in &self.home.endpoints {
+                if let Some(p) = self.ops.endpoint_peer(name).filter(|p| p.pid != id.pid) {
+                    return Err(ServerError::NotOurs(format!(
+                        "the server's socket is served by {}, not the child {}",
+                        p.pid, id.pid
+                    )));
+                }
+            }
+            let why = match self.check_peers(Some(id.pid), Some(id.start_time)) {
+                Ok(started) => {
+                    // A start that lost to this one may have left its own.
+                    if self.record() != Record::Names(id) {
+                        self.write_record(id)?;
+                    }
+                    return Ok(started);
+                }
+                Err(e @ (NotReady::Refused(_) | NotReady::Replaced { .. })) => return Err(e.into()),
+                Err(NotReady::Silent(why) | NotReady::Record(why)) => why,
+            };
+            polls += 1;
+            if polls >= START_POLLS || Instant::now() >= until {
+                return Err(ServerError::Down(format!(
+                    "the server wasn't ready in time: {why}"
+                )));
+            }
+            self.ops.sleep(POLL);
+        }
+    }
+
+    /// Whether `f` is a live process of the bundled build.
+    fn runs_bin(&self, f: &ProcessFacts) -> bool {
+        f.alive
+            && self
+                .ops
+                .kernel_path(self.home.bin())
+                .is_ok_and(|bin| self.home.rules.same_image(&f.image, &bin.to_string_lossy()))
+    }
+
+    /// Whether `id` still runs, on the bundled build: checked again right before every kill,
+    /// so a reused PID is never ended.
+    fn still_ours(&self, id: ProcessId) -> bool {
+        self.ops
+            .process(id.pid)
+            .is_some_and(|f| self.runs_bin(&f) && f.start_time == id.start_time)
     }
 
     /// The config, rewritten, and the session files, deleted: nothing is restored.
     fn prepare(&self) -> Result<(), ServerError> {
         let io = |what: &str, e: io::Error| refused(format!("{what}: {e}"));
+        if self.home.by_peers() {
+            self.ops
+                .kernel_path(self.home.bin())
+                .map_err(|e| io("reading the bundled build", e))?;
+            for (dir, sockets) in self.private_dirs() {
+                self.ops
+                    .private_dir(dir)
+                    .map_err(|e| io("creating the server's folder", e))?;
+                self.ops.check_private(dir, &sockets).map_err(refused)?;
+            }
+        }
         self.ops
-            .write_file(&self.home.config_path(), &server_config(&self.home.cmd_exe))
+            .write_file(
+                &self.home.config_path(),
+                &self.home.rules.server_config(&self.home.shell),
+            )
             .map_err(|e| io("writing the config", e))?;
         for path in self.home.session_paths() {
             self.ops
@@ -1129,11 +1609,14 @@ impl Server {
                 .map_err(|e| io("deleting the session files", e))?;
         }
         // A server that crashed never removed its markers; nothing answers its pipes now, so
-        // they are stale, and the start must wait for the child's own.
-        for marker in [&self.home.sockets.api, &self.home.sockets.client] {
-            self.ops
-                .remove(marker)
-                .map_err(|e| io("deleting a stale marker", e))?;
+        // they are stale, and the start must wait for the child's own. (On a Mac the paths are
+        // the sockets themselves, which only the server ever deletes.)
+        if !self.home.by_peers() {
+            for marker in [&self.home.sockets.api, &self.home.sockets.client] {
+                self.ops
+                    .remove(marker)
+                    .map_err(|e| io("deleting a stale marker", e))?;
+            }
         }
         self.ops
             .create_dir_all(&self.home.log_dir())
@@ -1144,7 +1627,13 @@ impl Server {
     /// then the ownership check. Gives what the start learned.
     fn verify_start(&self, p: &mut dyn ServerProcess) -> Result<Started, ServerError> {
         let pid = p.pid();
-        self.wait_markers(pid, || matches!(p.try_wait(), Ok(None)))?;
+        if self.home.by_peers() {
+            let id = self.spawned_id(pid, self.ops.process(pid).as_ref())?;
+            self.write_record(id)?;
+            self.wait_ready(id, || matches!(p.try_wait(), Ok(None)))?;
+        } else {
+            self.wait_markers(pid, || matches!(p.try_wait(), Ok(None)))?;
+        }
         let start_time = self.check_ours(p)?.start_time;
         let version = self.verify_status()?;
         Ok(Started {
@@ -1154,9 +1643,34 @@ impl Server {
         })
     }
 
-    /// [`Self::verify_start`] for a detached child `pid`: no Job, so the ownership check is
-    /// its pipe and its image.
-    fn verify_detached(&self, pid: u32) -> Result<Started, ServerError> {
+    /// The child `pid` a start just spawned, as `facts` read it.
+    fn spawned_id(&self, pid: u32, facts: Option<&ProcessFacts>) -> Result<ProcessId, ServerError> {
+        match facts {
+            Some(f) if f.alive && f.start_time != 0 => Ok(ProcessId {
+                pid,
+                start_time: f.start_time,
+            }),
+            Some(f) if f.alive => Err(ServerError::NotOurs(format!(
+                "the start time of the new server {pid} can't be read; it may still run"
+            ))),
+            _ => Err(ServerError::Down("the server exited while starting".into())),
+        }
+    }
+
+    /// [`Self::verify_start`] for a detached child `pid`, as `spawned` read it right after
+    /// the spawn: no Job, so the ownership check is its endpoints and its image.
+    fn verify_detached(
+        &self,
+        pid: u32,
+        spawned: Option<&ProcessFacts>,
+    ) -> Result<Started, ServerError> {
+        if self.home.by_peers() {
+            let id = self.spawned_id(pid, spawned)?;
+            self.write_record(id)?;
+            let mut started = self.wait_ready(id, || !self.ended(id))?;
+            started.version = self.verify_status()?;
+            return Ok(started);
+        }
         self.wait_markers(pid, || self.ops.process(pid).is_some_and(|f| f.alive))?;
         let start_time = self.check_detached(pid, None)?.start_time;
         let version = self.verify_status()?;
@@ -1168,14 +1682,34 @@ impl Server {
     }
 
     /// Adopt the detached server answering our pipes: its pipe's PID runs the bundled build,
-    /// both markers name that PID and were written after it started, and the status answers
-    /// on our socket. Any doubt refuses, and nothing is ended.
-    fn adopt(&self) -> Result<Started, ServerError> {
-        let api = pipe_name(&self.home.sockets.api);
-        let pid = self
-            .ops
-            .pipe_server_pid(&api)
-            .ok_or_else(|| ServerError::NotOurs("the server's pipe has no readable PID".into()))?;
+    /// both markers name that PID and were written after it started (on a Mac: see
+    /// [`Self::check_peers`]), and the status answers on our socket. Any doubt refuses, and
+    /// nothing is ended. Where the socket's peer shows whose server it is, this app's server
+    /// of an earlier build (it passes every check but runs a file since replaced, and the
+    /// start record names it) is stopped instead ([`Self::retire_old_build`]): `None`, and
+    /// the home is then empty.
+    fn adopt(&self) -> Result<Option<Started>, ServerError> {
+        if self.home.by_peers() {
+            return match self.check_peers(None, None) {
+                Ok(mut started) => {
+                    started.version = self.verify_status()?;
+                    Ok(Some(started))
+                }
+                Err(NotReady::Replaced { id, recorded: true }) => {
+                    self.retire_old_build(id).map(|()| None)
+                }
+                Err(NotReady::Replaced { id, .. }) => Err(ServerError::NotOurs(old_build(
+                    id.pid,
+                    "its start record doesn't name it",
+                ))),
+                Err(e) => Err(e.into()),
+            };
+        }
+        let api = &self.home.endpoints[0];
+        let pid =
+            self.ops.endpoint_peer(api).map(|p| p.pid).ok_or_else(|| {
+                ServerError::NotOurs("the server's pipe has no readable PID".into())
+            })?;
         let facts = self.check_detached(pid, None)?;
         let started = filetime_unix_nanos(facts.start_time);
         for socket in [&self.home.sockets.api, &self.home.sockets.client] {
@@ -1200,11 +1734,11 @@ impl Server {
             }
         }
         let version = self.verify_status()?;
-        Ok(Started {
+        Ok(Some(Started {
             pid,
             start_time: facts.start_time,
             version,
-        })
+        }))
     }
 
     /// Wait until both markers are written, while `alive`; both must name `pid`.
@@ -1251,8 +1785,9 @@ impl Server {
     fn verify_status(&self) -> Result<Option<String>, ServerError> {
         let in_job = self.home.life == ServerLife::KillOnClose;
         let facts = parse_status(&self.run_json(&["status", "server", "--json"], STATUS_DEADLINE)?);
-        let want = normalize_path(&self.home.sockets.api.to_string_lossy());
-        if facts.socket.as_deref().map(normalize_path) != Some(want) {
+        let want = self.home.sockets.api.to_string_lossy();
+        let same = |s: &str| self.home.rules.same_path(s, &want);
+        if !facts.socket.as_deref().is_some_and(same) {
             return Err(ServerError::NotOurs(format!(
                 "the status answers for {:?}",
                 facts.socket
@@ -1278,6 +1813,19 @@ impl Server {
         pid: u32,
         start_time: Option<u64>,
     ) -> Result<ProcessFacts, ServerError> {
+        if self.home.by_peers() {
+            let gone = || ServerError::Down(format!("{pid} no longer runs"));
+            let facts = self.ops.process(pid).ok_or_else(gone)?;
+            let id = ProcessId {
+                pid,
+                start_time: start_time.unwrap_or(facts.start_time),
+            };
+            if self.ended(id) {
+                return Err(gone());
+            }
+            self.check_peers(Some(pid), start_time)?;
+            return Ok(facts);
+        }
         let facts = match self.ops.process(pid) {
             Some(f) if f.alive => f,
             _ => return Err(ServerError::Down(format!("{pid} no longer runs"))),
@@ -1293,8 +1841,11 @@ impl Server {
                 "{pid} is another process now (a reused PID)"
             )));
         }
-        let api = pipe_name(&self.home.sockets.api);
-        match self.ops.pipe_server_pid(&api) {
+        match self
+            .ops
+            .endpoint_peer(&self.home.endpoints[0])
+            .map(|p| p.pid)
+        {
             Some(s) if s == pid => Ok(facts),
             other => Err(ServerError::NotOurs(format!(
                 "the server's pipe is served by {other:?}, not {pid}"
@@ -1311,8 +1862,23 @@ impl Server {
             Ok(Some(code)) => return Err(ServerError::Down(format!("it exited ({code})"))),
             Err(e) => return Err(ServerError::NotOurs(format!("its state is unknown: {e}"))),
         }
-        let api = pipe_name(&self.home.sockets.api);
-        match self.ops.pipe_server_pid(&api) {
+        if self.home.by_peers() {
+            match p.job_pids() {
+                Ok(pids) if pids.contains(&pid) => {}
+                Ok(_) => return Err(ServerError::NotOurs(format!("{pid} is not in its group"))),
+                Err(e) => {
+                    return Err(ServerError::NotOurs(format!(
+                        "the group can't be read: {e}"
+                    )))
+                }
+            }
+            return self.check_detached(pid, None);
+        }
+        match self
+            .ops
+            .endpoint_peer(&self.home.endpoints[0])
+            .map(|p| p.pid)
+        {
             Some(s) if s == pid => {}
             other => {
                 return Err(ServerError::NotOurs(format!(
@@ -1339,14 +1905,14 @@ impl Server {
     /// The ownership check on the running server, under the lock (process facts only);
     /// the lock is released before the caller runs anything.
     fn checked(&self) -> Result<(), ServerError> {
-        match &mut *self.lock() {
-            Run::Running(Held::Job(p)) => self.check_ours(p.as_mut()).map(|_| ()),
-            Run::Running(Held::Detached {
-                pid, start_time, ..
-            }) => self.check_detached(*pid, Some(*start_time)).map(|_| ()),
-            Run::Starting { .. } => Err(ServerError::Down("it is still starting".into())),
-            Run::Idle => Err(ServerError::Down("it was never started".into())),
-        }
+        let id = match &mut *self.lock() {
+            Run::Running(Held::Job(p)) => return self.check_ours(p.as_mut()).map(|_| ()),
+            Run::Running(Held::Detached { id, .. }) => *id,
+            Run::Starting { .. } => return Err(ServerError::Down("it is still starting".into())),
+            Run::Idle => return Err(ServerError::Down("it was never started".into())),
+        };
+        // Reading a busy Mac socket can wait a moment, so not under the lock.
+        self.check_detached(id.pid, Some(id.start_time)).map(|_| ())
     }
 
     /// One CLI call: the shape is checked, then the ownership check runs, then the call
@@ -1402,9 +1968,7 @@ impl Server {
         };
         match held {
             Held::Job(process) => self.stop_job(process),
-            Held::Detached {
-                pid, start_time, ..
-            } => self.stop_detached(pid, start_time),
+            Held::Detached { id, .. } => self.stop_detached(id),
         }
     }
 
@@ -1412,23 +1976,23 @@ impl Server {
     /// the one this process runs, else a detached one that answers the home's pipes and
     /// passes every ownership check of an adoption, which is then stopped as one this
     /// process holds ([`Server::stop`]). Nothing answering is nothing to stop; something
-    /// answering that isn't ours is refused and left alone ([`ServerError::NotOurs`]).
+    /// answering that isn't ours is refused and left alone ([`ServerError::NotOurs`]). This
+    /// app's server of an earlier build is stopped by its own `server stop` alone
+    /// (see `adopt`).
     pub fn stop_found(&self) -> Result<StopFound, ServerError> {
         if !matches!(*self.lock(), Run::Idle) {
             return self.stop().map(|()| StopFound::Stopped);
         }
-        let answers = self
-            .home
-            .sockets
-            .pipes()
-            .iter()
-            .any(|name| self.ops.pipe_probe(name) != PipeProbe::Absent);
-        if !answers {
-            return Ok(StopFound::NothingRan);
+        match self.home_state() {
+            HomeState::Empty => return Ok(StopFound::NothingRan),
+            HomeState::Doubt(why) => return Err(ServerError::NotOurs(why)),
+            HomeState::Answers => {}
         }
-        let s = self.adopt()?;
-        self.stop_detached(s.pid, s.start_time)
-            .map(|()| StopFound::Stopped)
+        match self.adopt()? {
+            Some(s) => self.stop_detached(s.id()).map(|()| StopFound::Stopped),
+            // An earlier build's server, stopped by its own `server stop`.
+            None => Ok(StopFound::Stopped),
+        }
     }
 
     fn stop_job(&self, mut process: Box<dyn ServerProcess>) -> Result<(), ServerError> {
@@ -1436,12 +2000,14 @@ impl Server {
         let checked = self.check_ours(process.as_mut());
         if checked.is_ok() {
             if let Ok(cmd) = self.home.command(&["server".into(), "stop".into()]) {
-                let _ = self.ops.run(cmd, "server stop", STOP_DEADLINE);
+                let _ = self
+                    .ops
+                    .run(cmd, "server stop", self.home.rules.stop_deadline());
             }
         }
         let terminated = process.terminate_job();
         let mut empty = false;
-        for _ in 0..STOP_POLLS {
+        for _ in 0..self.stop_polls() {
             if matches!(process.job_pids(), Ok(p) if p.is_empty()) {
                 empty = true;
                 break;
@@ -1450,6 +2016,9 @@ impl Server {
         }
         self.forget_panes();
         let gone = self.ops.process(pid).is_none_or(|f| !f.alive);
+        if gone {
+            self.forget_record(|id| id.pid == pid);
+        }
         *lock(&self.last_stop) = Some(Stopped {
             pid,
             job_empty: empty,
@@ -1458,25 +2027,32 @@ impl Server {
         if let Err(ServerError::NotOurs(m)) = checked {
             return Err(ServerError::NotOurs(m));
         }
-        terminated.map_err(|e| ServerError::Down(format!("terminating the Job: {e}")))?;
+        let group = if self.home.by_peers() { "group" } else { "Job" };
+        terminated.map_err(|e| ServerError::Down(format!("terminating the {group}: {e}")))?;
         if !empty {
-            return Err(ServerError::Down("the Job still holds processes".into()));
+            return Err(ServerError::Down(format!(
+                "the {group} still holds processes"
+            )));
         }
         Ok(())
     }
 
     /// A detached server's stop: no Job to end, so `server stop`, a wait, and an end of the
     /// process only while it is still ours.
-    fn stop_detached(&self, pid: u32, start_time: u64) -> Result<(), ServerError> {
+    fn stop_detached(&self, id: ProcessId) -> Result<(), ServerError> {
+        let pid = id.pid;
         self.forget_panes();
         let record = |gone: bool| {
+            if gone {
+                self.forget_record(|r| r == id);
+            }
             *lock(&self.last_stop) = Some(Stopped {
                 pid,
                 job_empty: gone,
                 process_gone: gone,
             });
         };
-        match self.check_detached(pid, Some(start_time)) {
+        match self.check_detached(pid, Some(id.start_time)) {
             Ok(_) => {}
             // It already ended: nothing to stop.
             Err(ServerError::Down(_)) => {
@@ -1484,28 +2060,31 @@ impl Server {
                 return Ok(());
             }
             Err(e) => {
-                record(!self.still_ours(pid, start_time));
+                record(self.ended(id));
                 return Err(e);
             }
         }
         if let Ok(cmd) = self.home.command(&["server".into(), "stop".into()]) {
-            let _ = self.ops.run(cmd, "server stop", STOP_DEADLINE);
+            let _ = self
+                .ops
+                .run(cmd, "server stop", self.home.rules.stop_deadline());
         }
-        for _ in 0..STOP_POLLS {
-            if !self.still_ours(pid, start_time) {
-                record(true);
-                return Ok(());
-            }
-            self.ops.sleep(POLL);
+        if self.wait_ended(id) {
+            record(true);
+            return Ok(());
         }
         // Checked again right before the end: a reused PID is never ended.
-        if self.still_ours(pid, start_time) {
-            if let Err(e) = self.ops.kill(pid, self.home.bin()) {
+        if !self.ended(id) {
+            if let Err(e) = self.end(id) {
                 record(false);
                 return Err(ServerError::Down(format!("ending {pid}: {e}")));
             }
         }
-        let gone = !self.still_ours(pid, start_time);
+        let gone = if self.home.by_peers() {
+            self.wait_ended(id)
+        } else {
+            self.ended(id)
+        };
         record(gone);
         if !gone {
             return Err(ServerError::Down(format!("{pid} still runs")));
@@ -1615,7 +2194,8 @@ impl Server {
     ///   `PATH` (a plain shell's too), ahead of an agent's folder.
     ///
     /// A plain shell (no `agent`) may also open in the user's home the spec named: an agent
-    /// CLI's update pane. Its env is checked as a lane's, [`NO_CWD_EXE`] is added to it, and
+    /// CLI's update pane. Its env is checked as a lane's, [`NO_CWD_EXE`] (read by `cmd` only)
+    /// is added to it on Windows, and
     /// the live gate is passed for that folder.
     pub fn create(
         &self,
@@ -1630,8 +2210,7 @@ impl Server {
             return Err(refused(format!("the cwd {cwd_s} has a relative part")));
         }
         let scope = &self.home.scope;
-        let here = normalize_path(cwd_s);
-        let same = |p: &Path| normalize_path(&p.to_string_lossy()) == here;
+        let same = |p: &Path| self.home.rules.same_path(&p.to_string_lossy(), cwd_s);
         let mut update_pane = false;
         if !scope.allowed.iter().any(|a| same(a)) {
             let home = scope.agents.update_home.as_deref();
@@ -1643,13 +2222,14 @@ impl Server {
         // Everything this process can check alone first: the live herdr is read only for a
         // create that can otherwise go ahead.
         let mut env = check_pane_env(&self.home, env)?;
-        if update_pane {
+        if update_pane && !self.home.by_peers() {
             env.push((NO_CWD_EXE.0.into(), NO_CWD_EXE.1.into()));
         }
         let live_agent = match agent {
             None => None,
             Some(exe) => {
                 let path = check_live_agent_path(&scope.agents, exe)?.path;
+                self.home.agent_shell(Some(path))?;
                 let dir = Path::new(path)
                     .parent()
                     .and_then(Path::to_str)
@@ -1666,11 +2246,16 @@ impl Server {
         // Past every check: the managed CLI's folder first on a real-projects pane's `PATH`
         // (an agent's folder next), then the server's own. Without it a plain shell keeps the
         // server's `PATH`.
+        let login = self
+            .home
+            .login_path
+            .as_ref()
+            .map(|p| p.get().to_os_string());
         let cli = self
             .home
             .cli_dir
             .as_ref()
-            .and_then(|(d, p)| Some((d.get()?, p)));
+            .and_then(|(d, p)| Some((d.get()?, login.as_ref().or(p.as_ref()))));
         let live_agent = match (live_agent, cli) {
             (Some((path, dir, server_path)), cli) => {
                 let front: Vec<&str> = cli
@@ -1680,12 +2265,15 @@ impl Server {
                     .collect();
                 env.push((
                     "PATH".into(),
-                    pane_path_front(&front, server_path.as_deref()),
+                    pane_path_front(&front, login.as_deref().or(server_path.as_deref())),
                 ));
                 Some(path)
             }
             (None, Some((c, server_path))) => {
-                env.push(("PATH".into(), pane_path_front(&[c], server_path.as_deref())));
+                env.push((
+                    "PATH".into(),
+                    pane_path_front(&[c], server_path.map(OsString::as_os_str)),
+                ));
                 None
             }
             (None, None) => None,
@@ -1714,8 +2302,9 @@ impl Server {
         Ok(pane)
     }
 
-    /// Type the agent at `exe` (quoted), then the words of `tail`, then ` & exit`, into a
-    /// pane this server made: the pane ends when the agent does. `exe` passes
+    /// Type the agent at `exe` (quoted) and the words of `tail` into a pane this server made,
+    /// as this system's shells run it ([`PlatformRules::run_line`]): the pane ends when the
+    /// agent does. `exe` passes
     /// [`check_live_agent_path`] and is the agent the pane was made for, `tail` is one the
     /// live grammar takes ([`live_tail_ok`]), and the live gate is checked again for the
     /// pane's worktree just before the line is typed.
@@ -1727,12 +2316,8 @@ impl Server {
                 tail.join(" ")
             )));
         }
-        let mut typed = format!("\"{path}\"");
-        for word in tail {
-            typed.push(' ');
-            typed.push_str(word);
-        }
-        typed.push_str(AGENT_EXIT_SUFFIX);
+        self.home.agent_shell(Some(path))?;
+        let typed = self.home.rules.run_line(path, tail).map_err(refused)?;
         self.owns(pane_id)?;
         let made = lock(&self.live_panes).get(pane_id).cloned();
         let Some(made) = made else {
@@ -1741,7 +2326,7 @@ impl Server {
         let same = made
             .agent
             .as_deref()
-            .is_some_and(|a| normalize_path(a) == normalize_path(path));
+            .is_some_and(|a| self.home.rules.same_path(a, path));
         if !same {
             return Err(refused(format!(
                 "pane `{pane_id}` was not made for the agent {path}"
@@ -1893,9 +2478,9 @@ impl Server {
             Run::Running(Held::Job(p)) => p
                 .exit_waiter()
                 .map_err(|e| ServerError::Down(format!("no wait on its process: {e}")))?,
-            Run::Running(Held::Detached { pid, .. }) => self
+            Run::Running(Held::Detached { id, .. }) => self
                 .ops
-                .exit_waiter(*pid)
+                .exit_waiter(*id)
                 .map_err(|e| ServerError::Down(format!("no wait on its process: {e}")))?,
             _ => return Err(ServerError::Down("it was never started".into())),
         };
@@ -1937,6 +2522,8 @@ pub fn parse_process_info(v: &Value) -> Option<PaneProcessInfo> {
     })
 }
 
+#[cfg(target_os = "macos")]
+pub use crate::server::mac::MacServerOps as RealServerOps;
 #[cfg(windows)]
 pub use real::RealServerOps;
 
@@ -1944,18 +2531,18 @@ pub use real::RealServerOps;
 mod real {
     use super::*;
     use crate::server::herdr::run_bounded;
-    use crate::server::isolation::{pipe_server_pid, ExitWaiter, IsolationOs, RealOs};
+    use crate::server::isolation::{pipe_server_pid, ExitWaiter, IsolationOs, Peer, RealOs};
 
     /// The Windows server ops: the isolated protocol's OS calls.
     pub struct RealServerOps;
 
     impl ServerOps for RealServerOps {
-        fn pipe_probe(&self, name: &str) -> PipeProbe {
+        fn endpoint_probe(&self, name: &str) -> EndpointProbe {
             RealOs.pipe_probe(name)
         }
 
-        fn pipe_server_pid(&self, name: &str) -> Option<u32> {
-            pipe_server_pid(name)
+        fn endpoint_peer(&self, name: &str) -> Option<Peer> {
+            pipe_server_pid(name).map(|pid| Peer { pid, uid: None })
         }
 
         fn process(&self, pid: u32) -> Option<ProcessFacts> {
@@ -1990,7 +2577,7 @@ mod real {
             }
         }
 
-        fn spawn_in_job(
+        fn spawn_kill_on_close(
             &self,
             cmd: Command,
             log_dir: &Path,
@@ -2024,11 +2611,12 @@ mod real {
             }
         }
 
-        fn kill(&self, pid: u32, image: &Path) -> io::Result<()> {
-            RealOs.kill_pid(pid, &normalize_path(&image.to_string_lossy()))
+        fn kill(&self, id: ProcessId, image: &Path) -> io::Result<()> {
+            RealOs.kill_pid(id.pid, &normalize_path(&image.to_string_lossy()))
         }
 
-        fn exit_waiter(&self, pid: u32) -> io::Result<ExitWaiter> {
+        fn exit_waiter(&self, id: ProcessId) -> io::Result<ExitWaiter> {
+            let pid = id.pid;
             crate::server::isolation::process_exit_waiter(pid)
                 .ok_or_else(|| io::Error::other(format!("{pid} can't be waited on")))
         }
@@ -2058,6 +2646,10 @@ mod real {
     }
 }
 
-// The fixtures are Windows paths, so the tests run on Windows only.
+// The fixtures are Windows paths, so the tests run on Windows only; `mac_tests` holds the Mac
+// twins.
 #[cfg(all(test, windows))]
 pub(crate) mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod mac_tests;

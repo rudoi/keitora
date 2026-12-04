@@ -767,6 +767,27 @@ fn notice(project: &str, worktree: &str, outcome: ResumeOutcome, fell_back: bool
     }
 }
 
+/// A worktree whose shell can't start its agent says so, and why.
+#[gpui::test]
+fn a_plain_shell_notice_is_a_toast(cx: &mut TestAppContext) {
+    let r = open(cx);
+    r.hear(
+        cx,
+        Event::PlainShellNotice {
+            project: "my-game".into(),
+            worktree: "main".into(),
+            why: "the pane's shell dash can't start an agent".into(),
+        },
+    );
+    assert_eq!(
+        r.toast(cx),
+        Some((
+            ToastKind::Info,
+            "@main opened a plain shell: the pane's shell dash can't start an agent".into()
+        ))
+    );
+}
+
 const RESUMED_LINE: &str = "\u{2014} resumed previous conversation \u{2014}";
 const FELL_BACK_LINE: &str =
     "\u{2014} could not resume that session; started a new conversation \u{2014}";

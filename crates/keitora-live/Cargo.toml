@@ -8,7 +8,7 @@ description = "The live Keitora world: every Surface over Keitora's backend core
 [features]
 # Lets another crate's tests bind sessions on a `SessionMap` (the backend alone does at run
 # time).
-test-support = []
+test-support = ["keitora-core/test-support"]
 
 [dependencies]
 # Latest-release lookups for the agent update checks, over the same HTTP stack as the
@@ -46,6 +46,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
 ] }
+
+# The server's process and socket work.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 keitora-core = { path = "../keitora-core", features = ["test-support"] }

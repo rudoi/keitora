@@ -1,6 +1,7 @@
 # A local, Windows-only dry run of the release (.github/workflows/release.yml's tag build): the
-# same steps, in order, producing every file a tag would publish, then checked as the updater
-# would check them. Nothing is published, tagged, pushed or installed.
+# same steps, in order, producing every Windows file a tag would publish, then checked as the
+# updater would check them. Nothing is published, tagged, pushed or installed.
+# The Mac dry run is the macos-build job's steps in release.yml, run by hand on a Mac.
 #
 #   pwsh scripts/release-dry-run.ps1 -Fork <a keitora-herdr checkout or URL>
 #   pwsh scripts/release-dry-run.ps1 -NoSidecar          # bundle without keitora-herdr
@@ -84,10 +85,10 @@ try {
     $shipped = (Get-Content (Join-Path $publish 'bundle-summary.json') -Raw | ConvertFrom-Json).keitora_herdr
     if (-not $NoSidecar -and -not $shipped) { throw 'the installer ships no keitora-herdr' }
     Invoke-Step 'check the release as the updater would' {
-        Invoke-BundleTool @('check-release', $publish, $version, '--updater-pubkey', $pub)
+        Invoke-BundleTool @('check-release', $publish, $version, '--platform', 'windows', '--updater-pubkey', $pub)
     }
     Invoke-Step 'what the publish job uploads' {
-        yarn --silent tsx scripts/release-version.ts --check-release $publish --version $version
+        yarn --silent tsx scripts/release-version.ts --check-release $publish --version $version --platform windows
     }
     Write-Host "dry run: every file is in $publish (Authenticode is owed to a real run)"
 } finally {

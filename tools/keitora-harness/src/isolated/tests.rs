@@ -32,6 +32,7 @@ fn iso_proc(start_time: u64) -> ProcessFacts {
         alive: true,
         image: BIN.into(),
         start_time,
+        uid: None,
     }
 }
 
@@ -249,6 +250,7 @@ impl IsolationOs for FakeOs {
                 alive: true,
                 image: self.bin().into(),
                 start_time: CHILD_START,
+                uid: None,
             },
         );
         if self.restart_live_on_spawn {
@@ -361,6 +363,7 @@ impl World {
                 alive: true,
                 image: LIVE_EXE.into(),
                 start_time: 5,
+                uid: None,
             },
         );
         {

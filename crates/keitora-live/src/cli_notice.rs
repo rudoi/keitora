@@ -165,6 +165,22 @@ mod tests {
         // Something already there (another app's link, the user's file): left alone.
         exe(link.parent().unwrap(), "keitora");
         assert_eq!(decide(false, Some(&cli), None, Some(&home)), None);
+        #[cfg(unix)]
+        {
+            // A link that works is left alone; once the app moved away, it is offered again.
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&cli, &link).unwrap();
+            assert_eq!(decide(false, Some(&cli), None, Some(&home)), None);
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("old-app/keitora-cli"), &link).unwrap();
+            assert_eq!(
+                decide(false, Some(&cli), None, Some(&home)),
+                Some(CliNotice::OfferLink {
+                    src: cli.clone(),
+                    link: link.clone()
+                })
+            );
+        }
         let (_, action) = toast_text(&CliNotice::OfferLink { src: cli, link });
         assert_eq!(action, Some("Link"));
     }

@@ -68,6 +68,9 @@ pub const NSIS_UPSTREAM: &str = "packaging/nsis/installer.upstream.nsi";
 /// The timestamp server when none is named.
 pub const DEFAULT_TIMESTAMP_URL: &str = "http://timestamp.digicert.com";
 
+/// The oldest macOS the app runs on (GPUI's Metal shaders target it, gpui-pre-apple).
+pub const MACOS_MINIMUM: &str = "12.0";
+
 /// The environment variables a bundle reads (names only; values never leave `Signing`).
 pub mod env {
     pub const WINDOWS_CERT_THUMBPRINT: &str = "KEITORA_WINDOWS_CERT_THUMBPRINT";
@@ -80,6 +83,9 @@ pub mod env {
     pub const UPDATER_KEY: &str = "TAURI_SIGNING_PRIVATE_KEY";
     pub const UPDATER_KEY_PASSWORD: &str = "TAURI_SIGNING_PRIVATE_KEY_PASSWORD";
     pub const SIDECAR_DIR: &str = "KEITORA_SIDECAR_DIR";
+    /// The Apple Team ID a notarized release must be signed by (10 characters, A-Z and 0-9).
+    /// Not `APPLE_TEAM_ID`: the packager reads that one itself, so the bundle clears it.
+    pub const MAC_TEAM_ID: &str = "KEITORA_MAC_TEAM_ID";
     /// The App Store Connect key that notarizes (Tauri's release uses the same).
     pub const APPLE_API: [&str; 3] = [APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_KEY_PATH];
     /// Variables cargo-packager reads on its own for macOS signing and notarization; the
@@ -126,11 +132,12 @@ impl Host {
         }
     }
 
-    /// The formats made here: the NSIS installer (never MSI), or the app and its DMG.
+    /// The formats the packager makes here: the NSIS installer (never MSI), or the app
+    /// (its DMG is made by [`crate::dmg`]).
     pub fn formats(self) -> Vec<PackageFormat> {
         match self {
             Host::Windows => vec![PackageFormat::Nsis],
-            Host::MacOs => vec![PackageFormat::App, PackageFormat::Dmg],
+            Host::MacOs => vec![PackageFormat::App],
         }
     }
 
@@ -187,6 +194,8 @@ pub struct Signing {
     pub mac_identity: Option<String>,
     /// Notarize with an App Store Connect API key (the three `APPLE_API_*` variables).
     pub notarize: bool,
+    /// The Apple Team ID the signature must name; always set when notarizing.
+    pub mac_team: Option<String>,
     pub updater: Option<UpdaterKey>,
 }
 
@@ -196,6 +205,7 @@ impl std::fmt::Debug for Signing {
             .field("authenticode", &self.authenticode_step())
             .field("mac_identity", &self.mac_identity.is_some())
             .field("notarize", &self.notarize)
+            .field("mac_team", &self.mac_team.is_some())
             .field("updater", &self.updater.is_some())
             .finish()
     }
@@ -257,17 +267,34 @@ pub fn signing(env: &dyn Fn(&str) -> Option<String>) -> Result<Signing, String> 
             env::APPLE_SIGNING_IDENTITY
         ));
     }
+    let mac_team = get(env::MAC_TEAM_ID).map(|t| t.trim().to_string());
+    if notarize && !mac_team.as_deref().is_some_and(is_team_id) {
+        return Err(format!(
+            "notarizing needs {} set to the Apple Team ID the release is signed by \
+             (10 characters, A-Z and 0-9)",
+            env::MAC_TEAM_ID
+        ));
+    }
     Ok(Signing {
         authenticode,
         timestamp_url: get(env::WINDOWS_TIMESTAMP_URL)
             .unwrap_or_else(|| DEFAULT_TIMESTAMP_URL.into()),
         mac_identity,
         notarize,
+        mac_team,
         updater: get(env::UPDATER_KEY).map(|key| UpdaterKey {
             key,
             password: env(env::UPDATER_KEY_PASSWORD).unwrap_or_default(),
         }),
     })
+}
+
+/// Whether `team` has the shape of an Apple Team ID: 10 characters, each A-Z or 0-9.
+pub fn is_team_id(team: &str) -> bool {
+    team.len() == 10
+        && team
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 /// The updater key's text: `value` itself, or the file it names (the Tauri CLI takes either).
@@ -285,6 +312,39 @@ pub fn vars_to_clear(s: &Signing) -> Vec<&'static str> {
         v.extend(env::APPLE_API);
     }
     v
+}
+
+/// What the release build's environment sets on `host`: the macOS the binaries target.
+pub fn build_env(host: Host) -> Vec<(&'static str, &'static str)> {
+    match host {
+        Host::Windows => Vec::new(),
+        Host::MacOs => vec![("MACOSX_DEPLOYMENT_TARGET", MACOS_MINIMUM)],
+    }
+}
+
+/// The sidecar `given` for a bundle on `host`: a macOS bundle can't start a terminal without
+/// one, so it is refused.
+pub fn require_sidecar(host: Host, given: Option<Sidecar>) -> Result<Option<Sidecar>, String> {
+    if host == Host::MacOs && given.is_none() {
+        return Err(format!(
+            "a macOS bundle must ship the helper: build it with \
+             `python3 scripts/herdr-fork-build.py` and pass `--sidecar-dir` (or set `{}`)",
+            env::SIDECAR_DIR
+        ));
+    }
+    Ok(given)
+}
+
+/// Whether `path` is a file that can run: on Unix one with an execute bit (elsewhere the bit
+/// doesn't exist).
+pub(crate) fn is_runnable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| {
+        #[cfg(unix)]
+        let runs = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+        #[cfg(not(unix))]
+        let runs = true;
+        m.is_file() && runs
+    })
 }
 
 /// A checked keitora-herdr sidecar: the folder `scripts/herdr-fork-build.py` writes.
@@ -305,13 +365,16 @@ pub fn pinned_version(pin_json: &str) -> Result<String, String> {
 }
 
 /// Check the sidecar folder `dir` for `host`: the build (`host.sidecar_exe()`), on Windows with
-/// exactly [`CONPTY_SET`] beside it and on macOS with no ConPTY at all, its licenses, and a
+/// exactly [`CONPTY_SET`] beside it and on macOS runnable with no ConPTY at all, its licenses, and a
 /// `build-info.json` naming `want` (the pinned build).
 pub fn sidecar(dir: &Path, host: Host, want: &str) -> Result<Sidecar, String> {
     let herdr = dir.join(SIDECAR_DIR);
     let exe = dir.join(host.sidecar_exe());
     if !exe.is_file() {
         return Err(format!("no sidecar at {}", exe.display()));
+    }
+    if host == Host::MacOs && !is_runnable(&exe) {
+        return Err(format!("the sidecar {} can't be run", exe.display()));
     }
     let mut conpty = Vec::new();
     list_files(&herdr.join("conpty"), &herdr, &mut conpty);
@@ -463,6 +526,11 @@ impl Paths {
             .join(format!("{CLI_BUNDLED}{}", host.exe_suffix()))
     }
 
+    /// The app's macOS icon, also its DMG's volume icon.
+    pub fn icns(&self) -> PathBuf {
+        self.icons().join("icon.icns")
+    }
+
     fn icons(&self) -> PathBuf {
         self.repo.join("packaging").join("icons")
     }
@@ -530,8 +598,7 @@ pub fn config(
     }
     c.windows = Some(windows);
     let mut macos = MacOsConfig::new();
-    // GPUI's Metal shaders target macOS 12 (gpui-pre-apple).
-    macos.minimum_system_version = Some("12.0".into());
+    macos.minimum_system_version = Some(MACOS_MINIMUM.into());
     macos.signing_identity = signing.mac_identity.clone();
     c.macos = Some(macos);
     c

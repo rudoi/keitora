@@ -3,7 +3,8 @@ disable-model-invocation: true
 ---
 Cut a release with `yarn release` (`scripts/release.ts`). It bumps the version, commits, tags
 `v{version}` and pushes; the tag runs `.github/workflows/release.yml`, which builds, signs and
-publishes the Windows installer. The script itself never builds or uploads anything.
+publishes the Windows installer and the Mac DMG and update file, and only publishes when both
+platforms build. The script itself never builds or uploads anything.
 
 ## Steps
 
@@ -27,4 +28,8 @@ publishes the Windows installer. The script itself never builds or uploads anyth
 
 ## Notes
 - `--set` to a version not greater than the current one is refused.
-- macOS releases are paused: a release ships the Windows installer only.
+- The run takes about two hours, because the Mac job notarizes twice (the app, then the DMG).
+- A tag whose Mac or Windows job fails publishes nothing. Fix the cause, then re-run the failed
+  jobs on that same tag.
+- Before the first Mac tag, run the signed trial (Actions, Release, "Run workflow" with
+  `signed-trial` ticked). It signs and notarizes the Mac app without publishing.

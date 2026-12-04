@@ -390,8 +390,8 @@ pub struct FocusShell {
     deps: Entity<DepsController>,
     /// The agent CLI update dialog, open or waiting its turn.
     agent_update: Option<(crate::dialog::Token, Entity<AgentUpdate>)>,
-    /// Whether the agent update dialog asks to stop live sessions first (Windows; tests
-    /// choose).
+    /// Whether the agent update dialog asks to stop live sessions first: on Windows only,
+    /// where a running program's file can't be replaced (tests choose).
     agent_update_asks: bool,
     /// The world the board, the diff view, the settings and the overlays read and act on.
     keitora: Keitora,
@@ -2104,6 +2104,11 @@ impl FocusShell {
     #[cfg(any(test, feature = "screenshot"))]
     pub fn set_agent_update_asks(&mut self, asks: bool) {
         self.agent_update_asks = asks;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agent_update_asks(&self) -> bool {
+        self.agent_update_asks
     }
 
     /// Close the drawer and give the keyboard back: to what had it, while that is still

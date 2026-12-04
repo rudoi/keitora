@@ -24,7 +24,8 @@
 //!   with the project's autonomy and the CLI's resume words (Claude's `--resume <id>` or
 //!   `--continue`, Codex's `resume <id>` or `resume --last`); an id too long to type
 //!   continues instead. A launch that did not start a new conversation tells the rail how it came
-//!   back ([`Event::ResumeNotice`], after its `SessionsChanged` and `WorktreesChanged`);
+//!   back ([`Event::ResumeNotice`], or [`Event::PlainShellNotice`] for a plain shell opened
+//!   because the panes' shell can't start an agent; after its `SessionsChanged` and `WorktreesChanged`);
 //! - **an agent that exits at once** after a resume or a continue (its pane gone from the
 //!   server's list before or within [`pane_io::EARLY_EXIT_WINDOW`] of being seen running)
 //!   found nothing to come back to: it is launched again one step weaker (resume, then
@@ -97,10 +98,12 @@ use crate::registry_view::RegistryView;
 
 pub(crate) mod dock;
 pub mod flags;
+pub mod hold;
 pub mod host;
 mod launch_error;
 pub mod launcher;
 pub mod map;
+pub mod moved;
 pub(crate) mod overlay;
 pub mod pane_io;
 pub(crate) mod recovery;
@@ -109,15 +112,19 @@ pub(crate) mod resume;
 // Another crate's tests run the backend over it too; some of it serves only the
 // Windows-only launch tests.
 #[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(any(not(test), not(windows)), allow(dead_code))]
+#[cfg_attr(
+    any(not(test), not(any(windows, target_os = "macos"))),
+    allow(dead_code)
+)]
 pub mod fake;
 #[cfg(test)]
 mod tests;
 
-pub use flags::{Flag, FlagEntry, FlagStore, SavedPane, SessionFlags};
+pub use flags::{Flag, FlagEntry, FlagStore, SavedLaunch, SavedPane, SessionFlags};
 pub use host::{AgentArgs, HostError, HostPane, HostStart, HostStatus, SessionHost};
 use launcher::{LiveAgentLauncher, Unlaunchable};
 pub use map::{Binding, SessionMap};
+use moved::{LaunchHow, MovedResult};
 use overlay::SessionOverlay;
 use pane_io::{unlisted, Seen, EARLY_EXIT_WINDOW, SEEN_CAP};
 pub use pane_io::{HostParts, PaneIo, PaneKey, PaneProcesses, ProcessImage};
@@ -307,6 +314,11 @@ pub(crate) struct Sessions {
     /// Each live lane's last agent launch, for the health checks (in memory: a restart
     /// forgets them).
     launches: Mutex<HashMap<SessionKey, LaunchRecord>>,
+    /// What became of the sessions brought over from the old app, by registry key and
+    /// worktree (in memory: a restart tries the rest again).
+    moved: Mutex<HashMap<(String, String), MovedResult>>,
+    /// Whether everything waits for the old app's sessions to be moved.
+    hold: Mutex<hold::Hold>,
     /// The rail dock's read-out of the server, told each poll pass ([`Sessions::tell_dock`]).
     dock: Mutex<dock::Dock>,
     /// What reads the server's process for the dock (its own lock: a reading takes a while).
@@ -355,6 +367,8 @@ impl Sessions {
                 live: Arc::new(LivePaths::default),
             },
             launches: Mutex::default(),
+            moved: Mutex::default(),
+            hold: Mutex::default(),
             dock: Mutex::default(),
             gauge: Mutex::default(),
             #[cfg(test)]
@@ -410,14 +424,23 @@ impl Sessions {
         self.recovery.get()
     }
 
-    /// The gate view recovery last published (healthy without recovery).
+    /// The gate view recovery last published (healthy without recovery; paused while held).
     pub(crate) fn gate_view(&self) -> GateView {
+        if self.held() {
+            return GateView {
+                phase: Phase::Paused,
+                ..GateView::default()
+            };
+        }
         self.recovery()
             .map_or_else(GateView::default, Recovery::view)
     }
 
     /// The phase of [`Sessions::gate_view`], without copying the view.
     pub(crate) fn gate_phase(&self) -> Phase {
+        if self.held() {
+            return Phase::Paused;
+        }
         self.recovery().map_or(Phase::Healthy, Recovery::phase)
     }
 
@@ -469,7 +492,7 @@ impl Sessions {
     }
 
     /// Run later launches under `policy` instead of [`LAUNCH_SEEN`].
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn set_launch_seen(&self, policy: LaunchSeen) {
         *lock(&self.launch_seen) = policy;
     }
@@ -490,7 +513,7 @@ impl Sessions {
         &self.paths
     }
 
-    fn connected(&self) -> bool {
+    pub(crate) fn connected(&self) -> bool {
         lock(&self.server)
             .status
             .as_ref()
@@ -513,8 +536,11 @@ impl Sessions {
         let started = self.start_step(s);
         self.map.clear();
         let generation = self.bump_generation();
+        let live = started.as_ref().ok().copied();
+        if self.hold_boot(live) {
+            return started.map(drop);
+        }
         if let Some(r) = self.recovery() {
-            let live = started.as_ref().ok().copied();
             r.handle.boot_recovery(generation, live, true, 0);
         }
         started.map(drop)
@@ -719,7 +745,7 @@ impl Sessions {
         generation: Generation,
         mode: ResumeMode,
     ) -> Option<ResumeReport> {
-        if generation != self.generation() {
+        if self.held() || generation != self.generation() {
             return None;
         }
         let report = |outcome, load_related| {
@@ -745,7 +771,12 @@ impl Sessions {
         if s.holds.held(key) {
             return report(ResumeOutcomeKind::Failed(held_text(wt)), false);
         }
-        match self.launch_target(s, &t, wt, false, mode == ResumeMode::Fresh, false) {
+        let fresh = mode == ResumeMode::Fresh;
+        let saved = self.store.flags().launch(&t.key, wt).cloned();
+        if let (false, Some(saved)) = (fresh, saved) {
+            return report(self.resume_moved(s, &t, wt, saved), false);
+        }
+        match self.launch_target(s, &t, wt, false, fresh, false, LaunchHow::Usual) {
             Ok(l) => report(l.outcome.into(), l.fell_back),
             Err(e) => {
                 self.map.settled(&t.key, wt);
@@ -798,6 +829,9 @@ impl Sessions {
         s.send(Event::DaemonStatus(self.daemon_info()));
         s.send(Event::SessionsChanged);
         let generation = self.bump_generation();
+        if self.hold_gone() {
+            return;
+        }
         if let Some(r) = self.recovery() {
             let uptime = started_at.map_or(0, |t| now_secs().saturating_sub(t));
             r.handle.death(
@@ -1058,12 +1092,14 @@ impl Sessions {
         fresh: bool,
         require_agent: bool,
     ) -> Result<u64, BackendError> {
+        self.refuse_held()?;
         let t = self.target(s, resolved, wt)?;
         if !restart && s.holds.held(&session_key(&t, wt)) {
             self.map.settled(&t.key, wt);
             return Err(BackendError::Unavailable(held_text(wt)));
         }
-        let launched = self.launch_target(s, &t, wt, restart, fresh, require_agent);
+        let launched =
+            self.launch_target(s, &t, wt, restart, fresh, require_agent, LaunchHow::Usual);
         if launched.is_err() {
             self.map.settled(&t.key, wt);
         }
@@ -1071,7 +1107,9 @@ impl Sessions {
     }
 
     /// [`Sessions::launch`] on a resolved target (the only place that checks the server
-    /// is up, once per launch).
+    /// is up, once per launch). `how` is [`LaunchHow::Usual`] for every launch but a
+    /// brought-over session's.
+    #[allow(clippy::too_many_arguments)]
     fn launch_target(
         &self,
         s: &State,
@@ -1080,6 +1118,7 @@ impl Sessions {
         restart: bool,
         fresh: bool,
         require_agent: bool,
+        how: LaunchHow,
     ) -> Result<LaunchResult, BackendError> {
         self.require_up()?;
         let resolved = t.resolved.as_str();
@@ -1089,14 +1128,34 @@ impl Sessions {
                 keitora_surfaces::rules::restart_terminated_refusal(resolved, wt),
             ));
         }
-        let agent = if self.live_agent_launch(restart || require_agent) {
-            Some(self.agent_for(s, t, wt, fresh)?)
-        } else {
-            None
+        let exact = matches!(how, LaunchHow::Exact { .. });
+        let wants_agent = match how {
+            LaunchHow::Shell => false,
+            LaunchHow::Exact { .. } => true,
+            LaunchHow::Usual => self.live_agent_launch(restart || require_agent),
+        };
+        // A shell no agent starts in: the worktree opens plain, its conversation untouched.
+        let plain = wants_agent.then(|| self.host.no_agent_shell()).flatten();
+        let agent = match &plain {
+            Some(why) if require_agent || exact => {
+                return Err(BackendError::Unavailable(why.clone()));
+            }
+            None if wants_agent => Some(match how {
+                LaunchHow::Exact { cli, id } => self.exact_agent(s, t, cli, id, wt)?,
+                _ => self.agent_for(s, t, wt, fresh)?,
+            }),
+            _ => None,
         };
         self.map.set_pending(&t.key, wt, true);
-        let launched = self.launch_steps(s, t, wt, flag, agent);
+        let launched = self.launch_steps(s, t, wt, flag, agent, exact);
         self.map.set_pending(&t.key, wt, false);
+        if let (Ok(_), Some(why)) = (&launched, plain) {
+            s.send(Event::PlainShellNotice {
+                project: t.resolved.clone(),
+                worktree: wt.to_string(),
+                why,
+            });
+        }
         launched
     }
 
@@ -1307,6 +1366,7 @@ impl Sessions {
         wt: &str,
         flag: Flag,
         agent: Option<Agent>,
+        exact: bool,
     ) -> Result<LaunchResult, BackendError> {
         self.write_flags(|f| {
             f.set(
@@ -1358,7 +1418,12 @@ impl Sessions {
                     return Err(self.gave_up(&pane, &key, cli, (&reason, code), &tried));
                 }
                 Ok(Ran::Exited) => {
-                    let Some(next) = keitora_core::resume::next_fallback(&decision) else {
+                    // An exact launch never becomes another conversation.
+                    let next = match exact {
+                        true => None,
+                        false => keitora_core::resume::next_fallback(&decision),
+                    };
+                    let Some(next) = next else {
                         let reason = format!("{} exited at once", exe.display());
                         let why = (reason.as_str(), launch_error::START_EXITED_AT_ONCE);
                         return Err(self.gave_up(&pane, &key, cli, why, &tried));
@@ -1412,6 +1477,8 @@ impl Sessions {
                 },
             );
             f.set_pane(&t.key, wt, saved);
+            // It runs: what it was brought over with is done.
+            f.set_launch(&t.key, wt, None);
         })?;
         s.send(Event::SessionsChanged);
         s.send(Event::WorktreesChanged);
@@ -1463,7 +1530,7 @@ impl Sessions {
     /// server that changed (a new epoch) is not a quit, and a list that can't be read
     /// changes nothing. Runs on the session worker, so no launch is half done under it.
     pub(crate) fn check_quit(self: &Arc<Self>, s: &Arc<State>) {
-        if !self.connected() {
+        if !self.connected() || self.held() {
             return;
         }
         let epoch = lock(&self.server).epoch;
@@ -1515,13 +1582,13 @@ impl Sessions {
     }
 
     /// A new server epoch, as a start or a stop makes, for tests that play one mid-check.
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn bump_epoch_for_test(&self) {
         lock(&self.server).epoch += 1;
     }
 
     /// Run `f` in every later terminate right after it tells recovery (tests).
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn after_terminate_told(&self, f: impl Fn(&Sessions) + Send + 'static) {
         *lock(&self.after_terminate_told) = Some(Box::new(f));
     }
@@ -1642,7 +1709,13 @@ impl Sessions {
 
     /// Close every pane this server runs for the sessions, and clear every live flag: no
     /// live lane is then left for the user to relaunch, and the banner's line goes.
+    ///
+    /// While held no pane is bound and the flags are the move's to add to: nothing changes
+    /// (and quitting isn't refused).
     pub(crate) fn stop_all(&self, s: &State) -> Result<(), BackendError> {
+        if self.held() {
+            return Ok(());
+        }
         let mut first_error = None;
         if self.connected() {
             for ((key, wt), _) in self.map.all() {
@@ -1670,6 +1743,7 @@ impl Sessions {
     /// and restarts nothing until the user does.
     pub(crate) fn shutdown(&self, s: &State) -> Result<(), BackendError> {
         self.require_up()?;
+        self.hold_stopped();
         self.bump_generation();
         if let Some(r) = self.recovery() {
             r.handle.explicit_stop();
@@ -1690,7 +1764,11 @@ impl Sessions {
     /// when recovery takes the request up (dropping every resume it had), and recovery
     /// drops a request that finds it already restarting or resuming, whose resumes must
     /// then still run. Called on the caller's thread, never the session worker's.
+    /// Does nothing while held.
     pub(crate) fn user_restart(&self) -> Generation {
+        if self.held() {
+            return self.generation();
+        }
         let generation = self.issue_generation();
         if let Some(r) = self.recovery() {
             r.handle.user_restart(generation);

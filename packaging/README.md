@@ -19,7 +19,7 @@ updater finds and accepts these files is proved by the frozen oracle,
 | Log | `%LOCALAPPDATA%\com.keitora.dispatch\logs\keitora-app-live.log` |
 | Version | the app crate's (`crates/keitora-app/Cargo.toml`), above the last Tauri release, 0.5.2 |
 | Exe | `keitora-app.exe`, the Tauri app's own name |
-| Published names | `Keitora_<v>_x64-setup.exe` with its `.sig` (and `Keitora.app.tar.gz` with its `.sig` from a macOS bundle; macOS releases are paused) |
+| Published names | `Keitora_<v>_x64-setup.exe` with its `.sig`; on Mac, `Keitora_<v>_aarch64.dmg`, and `Keitora.app.tar.gz` with its `.sig` |
 
 The installer stops the old `keitora-app.exe`, replaces it in place, and drops Tauri's top-level
 Start-menu shortcut. Its uninstaller removes only named files and `herdr\`, and never `bin\` (the managed
@@ -39,7 +39,8 @@ The script runs `keitora-bundle` (crate `tools/keitora-bundle`), which uses
    information (`crates/keitora-app/build.rs`),
 3. packages it: **NSIS** on Windows (per-user install, no MSI), the **app and DMG** on macOS,
 4. on macOS, notarizes and staples the DMG and verifies the app (`codesign --verify --deep
-   --strict`, `spctl --assess`, `stapler validate`) when it was signed and notarized,
+   --strict`, the signer checks below, `spctl --assess`, `stapler validate`) when it was signed and
+   notarized,
 5. publishes the set to `target/keitora-bundle/<version>/` under the published names and, when the
    updater key is set, signs the published installer and `Keitora.app.tar.gz` there (the
    packager's own `.sig` files are dropped) and checks each signature against the app's embedded
@@ -47,8 +48,8 @@ The script runs `keitora-bundle` (crate `tools/keitora-bundle`), which uses
 6. writes `bundle-summary.json` beside them (each file's size and SHA-256, the signing steps that
    ran, the bundled keitora-herdr's version, and what's missing).
 
-The first bundle downloads NSIS 3.09 and its plugins (Windows) or `create-dmg` (macOS) into the
-user cache folder; later ones reuse them.
+The first Windows bundle downloads NSIS 3.09 and its plugins into the user cache folder; later ones
+reuse them. The DMG is made by `hdiutil` (`tools/keitora-bundle/src/dmg.rs`).
 
 ```powershell
 pwsh scripts/bundle.ps1                 # build, package, publish
@@ -56,18 +57,30 @@ pwsh scripts/bundle.ps1 -SkipBuild      # package the release build already ther
 pwsh scripts/bundle.ps1 -Jobs 8
 ```
 
+On a Mac, build the helper once, then bundle with its folder (a Mac bundle without it is refused):
+
+```sh
+python3 scripts/herdr-fork-build.py
+cargo run --locked -p keitora-bundle -- --sidecar-dir target/keitora-herdr/<build id>/sidecar
+```
+
+The bundle checks that the app, its DMG and its update archive hold every part, that the programs
+can run and that they target macOS 12.0. The `mac-bundle` job in
+`.github/workflows/release-check.yml` shows the exact commands for an unsigned bundle with a
+throwaway updater key.
+
 ## Signing
 
-Every step is opt-in: with nothing set, the bundle is unsigned and the summary says so. The macOS
-rows are for a local macOS bundle; the release workflow builds Windows only while macOS releases
-are paused. Secret
-values are never printed, and never written to the summary.
+Every step is opt-in: with nothing set, the bundle is unsigned and the summary says so. The
+release workflow sets them on a tag (see `CONTRIBUTING.md`). Secret values are never printed, and
+never written to the summary.
 
 | Step | Set | Notes |
 |---|---|---|
 | Windows Authenticode | `KEITORA_WINDOWS_CERT_THUMBPRINT` (a certificate in the user's store; its 40 hex digits, spaces and pasted marks ignored), or `KEITORA_WINDOWS_SIGN_COMMAND` | signs the exe, the installer and the uninstaller with SHA-256 and an RFC 3161 timestamp (`KEITORA_WINDOWS_TIMESTAMP_URL`, default DigiCert's). The Tauri app has no Authenticode today, so these are new. |
 | macOS codesign | `APPLE_SIGNING_IDENTITY` | the identity must already be in a keychain. |
 | Notarization | `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH` | the same App Store Connect key as the Tauri release; all three, or none, and only with `APPLE_SIGNING_IDENTITY` (an unsigned app can't be notarized: the bundle refuses). Other Apple variables cargo-packager would read (`APPLE_ID`, `APPLE_CERTIFICATE`, …) are cleared, so only this flow runs. |
+| Signer check | `KEITORA_MAC_TEAM_ID` | needed when notarizing: the 10-character Apple Team ID (`A-Z`, `0-9`) the app must be signed by. Not `APPLE_TEAM_ID`, which the packager reads on its own and the bundle clears. |
 | Updater signatures | `TAURI_SIGNING_PRIVATE_KEY` (+ `_PASSWORD`) | the Tauri channel's minisign key (ADR 0002), as its text or the path of its file: signs the published installer and `Keitora.app.tar.gz` (exactly one `.sig` beside each), with the trusted comment the updater requires (see Updates). |
 
 `KEITORA_WINDOWS_SIGN_COMMAND` is split on single spaces, its first token run as the program, and
@@ -80,6 +93,14 @@ On macOS, once the app is signed, the bundle verifies three copies of it: the pa
 designated requirement naming `com.keitora.dispatch` (macOS keys privacy grants on it), and,
 when notarized, `spctl --assess` and `stapler validate`. A notarization Apple rejects fails the
 bundle with Apple's log.
+
+When notarizing, each copy also gets a signer check, on the app, its CLI
+(`Contents/MacOS/keitora-cli`) and the terminal helper (`Contents/Resources/herdr/keitora-herdr`).
+`codesign -dvv` must show a `Developer ID Application: … (<team>)` certificate first, then Apple's
+chain (`Developer ID Certification Authority`, `Apple Root CA`), `TeamIdentifier=<team>` and the
+hardened runtime (`runtime` in the flags). The designated requirement must ask for
+`anchor apple generic` and `certificate leaf[subject.OU] = <team>`. A local build signed with its own
+certificate and not notarized skips this check.
 
 ## No console window
 
@@ -193,10 +214,13 @@ The installed app updates itself the way the Tauri Keitora did, from the same ch
 
 One workflow, `.github/workflows/release.yml`, publishes. `yarn release` bumps, commits, tags
 `v<version>` and pushes; the tag push builds keitora-herdr from the pin, bundles and signs the
-Windows installer, checks its `.sig` against the committed updater key, and creates the GitHub
-release. The tag must name the app crate's version. A pull request touching the release's files,
-a manual run or the weekly schedule builds the installer unsigned, as an artifact, and publishes
-nothing. The workflow's header comment has the details.
+Windows installer and the Mac DMG and update archive (the Mac ones signed and notarized), checks
+each `.sig` against the committed updater key, checks all five files together, and creates the
+GitHub release. It publishes only when both platforms built. The tag must name the app crate's
+version. A pull request touching the release's files, a manual run or the weekly schedule builds
+both platforms unsigned, as artifacts, and publishes nothing. A manual run with `signed-trial`
+ticked signs and notarizes the Mac app without publishing. The workflow's header comment has the
+details.
 
 **Dry run** (Windows): `pwsh scripts/release-dry-run.ps1 -Fork <keitora-herdr checkout>` (or
 `-NoSidecar`) runs the same steps locally (sidecar, bundle, then `keitora-bundle check-release`,
@@ -204,14 +228,15 @@ which verifies the installer and its signature as the updater would, then the pu
 checks) with a throwaway minisign key made in a temp folder and deleted afterwards. Authenticode
 is skipped and nothing is installed or published.
 
+**Dry run** (Mac): the `macos-build` job's steps in `release.yml`, run by hand.
+
 `keitora-bundle` also has `keygen --out <dir>` (a throwaway key pair, password `dry-run`) and
-`check-release <dir> <version> [--updater-pubkey <key or file>]`.
+`check-release <dir> <version> [--platform windows|macos|all] [--updater-pubkey <key or file>]`.
+The Mac check also unpacks `Keitora.app.tar.gz` the way an update does and needs the whole app,
+with the terminal helper, able to run.
 
 ## What isn't automated here
 
-- Installing, uninstalling and upgrading: a human runs those, by the packaging task's smoke
-  steps (in its plan folder).
-- Starting a release (`yarn release`): a person does it.
+- The release itself (`yarn release`), installing, and the hands-on checklist: a person does
+  those.
 - Linux packages.
-- The macOS release, and keitora-herdr's macOS build, are a follow-up: until then no macOS bundle
-  is published.

@@ -91,13 +91,19 @@ pub fn is_within(path: &Path, home: &Path) -> bool {
     p == h
 }
 
-/// A path's components as comparable text: case-folded on Windows, whose paths are.
+/// Whether paths ignore letter case here: the same answer as the task store's
+/// `path_key::FOLD_CASE`, which this crate reaches only in its tests.
+const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// A path's components as comparable text: case-folded where paths ignore case (Windows and
+/// a Mac). On a Mac this changed every lock name once, which was safe only because no Mac
+/// build had been released before it.
 fn comparable(p: &Path) -> Vec<String> {
     p.components()
         .filter(|c| !matches!(c, Component::CurDir))
         .map(|c| {
             let s = c.as_os_str().to_string_lossy().into_owned();
-            if cfg!(windows) {
+            if FOLD_CASE {
                 s.to_lowercase()
             } else {
                 s
@@ -295,6 +301,22 @@ mod tests {
         let verbatim = PathBuf::from(format!(r"\\?\{}", live.join("y").display()));
         assert!(is_within(&verbatim, &live));
         assert!(!is_within(&user.0.join(".keitorax"), &live));
+    }
+
+    #[test]
+    fn paths_fold_case_where_the_task_store_folds_them() {
+        assert_eq!(FOLD_CASE, keitora_tasks::path_key::FOLD_CASE);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn two_spellings_of_one_mac_folder_give_one_lock_name() {
+        let d = TempDir::new("id-case");
+        let exe = d.0.join("a").join("keitora-app");
+        let (lower, upper) = (d.0.join("data"), d.0.join("DATA"));
+        assert_eq!(instance_name(&lower, &exe), instance_name(&upper, &exe));
+        let other = d.0.join("data-2");
+        assert_ne!(instance_name(&lower, &exe), instance_name(&other, &exe));
     }
 
     #[test]

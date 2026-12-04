@@ -1,10 +1,11 @@
-//! Where a server's files are: its home, its build, its config, its two sockets (and the
-//! named pipes Windows serves them on), its log folder and the session files the fork
+//! Where a server's files are: its home, its build, its config, its two sockets (and what
+//! the system serves them on), its log folder and the session files the fork
 //! restores from.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::server::isolation::{client_socket_for, pipe_name, FORK_APP_DIR, SESSION_FILE};
+use crate::server::isolation::{client_socket_for, SESSION_FILE};
+use crate::server::platform::{app_dir, current};
 
 use super::ServerSettings;
 
@@ -34,7 +35,7 @@ impl ServerPaths {
         let api_socket = settings
             .api_socket
             .clone()
-            .unwrap_or_else(|| app_dir(&home).join("herdr.sock"));
+            .unwrap_or_else(|| current().default_api_socket(&home));
         let client_socket = settings
             .client_socket
             .clone()
@@ -72,18 +73,19 @@ impl ServerPaths {
         ]
     }
 
-    /// The named pipes the two sockets are served on (Windows), API first.
-    pub fn pipes(&self) -> [String; 2] {
-        [pipe_name(&self.api_socket), pipe_name(&self.client_socket)]
+    /// What the two sockets are served on, API first.
+    pub fn endpoints(&self) -> Result<[String; 2], String> {
+        Ok([
+            current().endpoint(&self.api_socket)?,
+            current().endpoint(&self.client_socket)?,
+        ])
     }
-}
-
-fn app_dir(home: &Path) -> PathBuf {
-    home.join("config").join(FORK_APP_DIR)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn settings() -> ServerSettings {
@@ -100,8 +102,13 @@ mod tests {
         let app = home.join("config").join("keitora-herdr");
         assert_eq!(p.app_dir(), app);
         assert_eq!(p.config(), app.join("config.toml"));
-        assert_eq!(p.api_socket, app.join("herdr.sock"));
-        assert_eq!(p.client_socket, app.join("herdr-client.sock"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(p.api_socket, home.join("k.sock"));
+            assert_eq!(p.client_socket, home.join("k-client.sock"));
+        } else {
+            assert_eq!(p.api_socket, app.join("herdr.sock"));
+            assert_eq!(p.client_socket, app.join("herdr-client.sock"));
+        }
         assert_eq!(p.log_dir(), home.join("logs"));
         assert_eq!(
             p.session_files(),
@@ -115,15 +122,21 @@ mod tests {
     }
 
     #[test]
-    fn given_sockets_win_and_name_the_pipes() {
+    fn given_sockets_win_and_name_the_endpoints() {
         let api = Path::new("D:").join("s").join("api.sock");
         let mut s = settings();
         s.api_socket = Some(api.clone());
         let p = ServerPaths::new(&s);
         let client = api.with_file_name("api-client.sock");
         assert_eq!(p.client_socket, client);
-        assert_eq!(p.pipes(), [pipe_name(&api), pipe_name(&client)]);
-        assert!(p.pipes()[0].starts_with(r"\\.\pipe\"));
+        let endpoints = p.endpoints().unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(endpoints.map(PathBuf::from), [api, client]);
+        } else {
+            use crate::server::isolation::pipe_name;
+            assert_eq!(endpoints, [pipe_name(&api), pipe_name(&client)]);
+            assert!(endpoints[0].starts_with(r"\\.\pipe\"));
+        }
         let own = Path::new("D:").join("s").join("c.sock");
         s.client_socket = Some(own.clone());
         assert_eq!(ServerPaths::new(&s).client_socket, own);

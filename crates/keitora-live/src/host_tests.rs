@@ -85,8 +85,17 @@ fn sessions_host_contract() {
     the_fake_host_keeps_the_contract();
 }
 
-/// The server's fakes are Windows paths: elsewhere only the test host runs it.
-#[cfg(not(windows))]
+/// The same, over the server with a Mac's rules.
+#[cfg(target_os = "macos")]
+#[test]
+fn sessions_host_contract() {
+    let (server, lane, env) = crate::server::lifecycle::mac_tests::fake_server();
+    keep_the_host_contract("live", &LiveHost::new(server), &lane, &env);
+    the_fake_host_keeps_the_contract();
+}
+
+/// No server runs elsewhere: only the test host runs it.
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn sessions_host_contract() {
     the_fake_host_keeps_the_contract();
@@ -166,18 +175,37 @@ fn a_slow_stop_is_left_to_finish_on_its_own_thread() {
     let _ = tx.send(());
 }
 
-// The fixtures are Windows paths.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod on_a_fake_os {
     use super::*;
     use crate::server::herdr::{HerdrError, RawOutput};
-    use crate::server::isolation::{IsolationError, PipeProbe, ProcessFacts, ServerProcess};
+    use crate::server::isolation::{
+        EndpointProbe, IsolationError, Peer, ProcessFacts, ServerProcess,
+    };
     use crate::server::lifecycle::{LiveGate, LiveShellSpec, ServerHome};
     use crate::server::{live_fakes, ServerOps};
     use std::io;
     use std::process::Command;
     use std::sync::atomic::AtomicUsize;
 
+    #[cfg(not(windows))]
+    const BIN: &str = "/opt/keitora-test/keitora-herdr";
+    #[cfg(not(windows))]
+    const AGENT: &str = "/opt/tools/claude";
+    #[cfg(not(windows))]
+    const LIVE_HOME: &str = "/Users/x/.keitora";
+    #[cfg(not(windows))]
+    const VARS: [(&str, &str); 2] = [("HOME", "/Users/x"), ("SHELL", "/bin/sh")];
+    #[cfg(windows)]
+    const AGENT: &str = r"C:\Windows\System32\cmd.exe";
+    #[cfg(windows)]
+    const LIVE_HOME: &str = r"C:\Users\x\.keitora";
+    #[cfg(windows)]
+    const VARS: [(&str, &str); 2] = [
+        ("USERPROFILE", r"C:\Users\x"),
+        ("SystemRoot", r"C:\Windows"),
+    ];
+    #[cfg(windows)]
     const BIN: &str = r"C:\Program Files\Keitora\herdr\keitora-herdr.exe";
 
     /// Ops that count every OS call; the server is never started through them.
@@ -191,11 +219,11 @@ mod on_a_fake_os {
     }
 
     impl ServerOps for Counting {
-        fn pipe_probe(&self, _: &str) -> PipeProbe {
+        fn endpoint_probe(&self, _: &str) -> EndpointProbe {
             self.hit();
-            PipeProbe::Present
+            EndpointProbe::Present
         }
-        fn pipe_server_pid(&self, _: &str) -> Option<u32> {
+        fn endpoint_peer(&self, _: &str) -> Option<Peer> {
             self.hit();
             None
         }
@@ -219,7 +247,7 @@ mod on_a_fake_os {
             self.hit();
             Ok(())
         }
-        fn spawn_in_job(
+        fn spawn_kill_on_close(
             &self,
             _: Command,
             _: &Path,
@@ -235,13 +263,9 @@ mod on_a_fake_os {
     }
 
     fn vars() -> Vec<(OsString, OsString)> {
-        [
-            ("USERPROFILE", r"C:\Users\x"),
-            ("SystemRoot", r"C:\Windows"),
-        ]
-        .iter()
-        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
-        .collect()
+        VARS.iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect()
     }
 
     /// A server home under `tmp` for the host tests, its lane `<root>\repos`, and its root.
@@ -263,6 +287,7 @@ mod on_a_fake_os {
             app_dir: None,
             update_home: None,
             cli_dir: None,
+            login_path: None,
         };
         let home = ServerHome::live_shell(|| Ok(LiveGate::new(Arc::new(live_fakes::Unread))), spec)
             .unwrap();
@@ -290,11 +315,7 @@ mod on_a_fake_os {
         // Not this server's pane, so no agent typed into it.
         assert!(matches!(host.close(&pane), Err(HostError::Refused(_))));
         assert!(matches!(
-            host.run_agent(
-                &pane,
-                Path::new(r"C:\Windows\System32\cmd.exe"),
-                AgentArgs::none()
-            ),
+            host.run_agent(&pane, Path::new(AGENT), AgentArgs::none()),
             Err(HostError::Refused(_))
         ));
         // Nor any pane verb on a pane it didn't make.
@@ -309,7 +330,7 @@ mod on_a_fake_os {
         assert!(matches!(host.read(&pane, 5), Err(HostError::Refused(_))));
         assert!(matches!(host.processes(&pane), Err(HostError::Refused(_))));
         assert!(matches!(
-            host.create(Path::new(r"C:\Users\x\.keitora"), &[], None),
+            host.create(Path::new(LIVE_HOME), &[], None),
             Err(HostError::Refused(_))
         ));
         assert!(host.create(&cwd, &[], None).is_err());
@@ -374,5 +395,86 @@ mod on_a_fake_os {
         assert!(after.try_recv().is_err());
         assert!(shell.try_recv().is_err());
         assert_eq!(host.gone(), None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_shell_env {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn pairs() -> Vec<(OsString, OsString)> {
+        [("HOME", "/t/u"), ("SHELL", "/bin/sh"), ("PATH", "/t/bin")]
+            .map(|(k, v)| (k.into(), v.into()))
+            .to_vec()
+    }
+
+    fn shells(vars: &[(OsString, OsString)]) -> Vec<&OsString> {
+        let shells = vars.iter().filter(|(k, _)| k == "SHELL");
+        shells.map(|(_, v)| v).collect()
+    }
+
+    #[test]
+    fn a_test_home_keeps_its_own_shell_and_path_and_asks_nothing() {
+        let (vars, path) = mac_shell(
+            false,
+            &pairs(),
+            || panic!("the account was asked"),
+            |_, _| panic!("a login shell was asked"),
+        )
+        .unwrap();
+        assert_eq!(shells(&vars), ["/bin/sh"]);
+        assert_eq!(path.get(), "/t/bin");
+    }
+
+    #[test]
+    fn the_machine_s_run_takes_the_account_s_shell_and_asks_it_once_when_needed() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let (vars, path) = mac_shell(
+            true,
+            &pairs(),
+            || Some("/bin/zsh".into()),
+            move |shell, env| {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(shell, Path::new("/bin/zsh"));
+                assert_eq!(shells(env), ["/bin/zsh"]);
+                Ok("/t/login".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(shells(&vars), ["/bin/zsh"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "only once it is needed");
+        assert_eq!(path.get(), "/t/login:/t/bin");
+        assert_eq!(path.get(), "/t/login:/t/bin");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_home_s_host_is_built_without_starting_anything_and_needs_a_helper_that_can_run() {
+        use keitora_test_home::TestHome;
+        use std::os::unix::fs::PermissionsExt;
+        let sb = TestHome::temp(&keitora_surfaces::World::standard());
+        let settings = sb.run_settings().unwrap();
+        let lanes = crate::Home::new(&settings).unwrap().server_lanes().unwrap();
+        let app = tempfile::tempdir().unwrap();
+        let bin = app.path().join("keitora-herdr");
+        let build = || home_host(&lanes, Some(bin.clone()), &[], &settings, None);
+        assert!(build().is_err(), "no helper");
+        std::fs::write(&bin, "").unwrap();
+        let why = build().err().expect("a helper that can't run");
+        assert!(why.contains("can't be run"), "{why}");
+        std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o755)).unwrap();
+        let host = build().unwrap();
+        assert!(host.started().is_none());
+        assert!(matches!(host.status(), Err(HostError::Down(_))));
+        // A CLI's update opens in the run's own user home; the panes' CLI folder is asked for
+        // only at the first pane.
+        let homes = settings.homes.as_ref().unwrap();
+        assert_eq!(
+            host.server().home().extras(),
+            (Some(homes.user.home.as_path()), true)
+        );
+        assert!(!homes.data_dir.join("pane-bin").exists());
     }
 }

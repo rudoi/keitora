@@ -17,10 +17,39 @@ pub enum Guard {
     Off,
 }
 
+/// The names the app's data folders have had.
+const APP_IDS: [&str; 3] = [
+    "com.keitora.dispatch",
+    "com.keitora.gpui-preview",
+    "keitora-gpui-poc",
+];
+
+/// The folders macOS keeps for the old app under `home`, besides
+/// `Library/Application Support` (the OS local-data folder).
+pub(super) fn mac_app_folders(home: &Path) -> Vec<PathBuf> {
+    let library = home.join("Library");
+    APP_IDS
+        .iter()
+        .flat_map(|name| {
+            [
+                library.join("Logs").join(name),
+                library.join("Caches").join(name),
+                library.join("WebKit").join(name),
+                library
+                    .join("Saved Application State")
+                    .join(format!("{name}.savedState")),
+            ]
+        })
+        .collect()
+}
+
 /// The user's real homes, as the OS and the profile variables name them: Keitora's
 /// (`<config>/keitora`, `<data_local>/keitora`, `~/.keitora`), herdr's, the agent CLIs'
-/// (`~/.claude`, `~/.codex`, `~/.gemini`) and the app's data folders. Homes an override
-/// variable names are left out: a Test home's launcher sets those to the Test home.
+/// (`~/.claude`, `~/.codex`, `~/.gemini`) and the app's data folders: under the OS
+/// local-data and state folders, `~/.local/state` (the data folder's default on a Mac) and
+/// `$XDG_STATE_HOME`, and on a Mac the old app's folders under `~/Library`
+/// ([`mac_app_folders`]). Homes a Keitora override variable names are left out: a Test
+/// home's launcher sets those to the Test home.
 pub fn real_homes(os: &OsDirs, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let mut homes = Vec::new();
     homes.extend(os.config.as_ref().map(|d| d.join("keitora")));
@@ -38,13 +67,21 @@ pub fn real_homes(os: &OsDirs, env: &dyn Fn(&str) -> Option<OsString>) -> Vec<Pa
             homes.push(p.join(sub));
         }
     }
-    for base in [&os.data_local, &os.state].into_iter().flatten() {
-        for name in [
-            "com.keitora.dispatch",
-            "com.keitora.gpui-preview",
-            "keitora-gpui-poc",
-        ] {
+    let xdg_state =
+        keitora_tasks::usable_override(env(env_names::XDG_STATE_HOME)).map(PathBuf::from);
+    let bases = [&os.data_local, &os.state, &xdg_state]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .chain(profiles.iter().map(|p| p.join(".local/state")));
+    for base in bases {
+        for name in APP_IDS {
             homes.push(base.join(name));
+        }
+    }
+    if cfg!(target_os = "macos") {
+        for p in &profiles {
+            homes.extend(mac_app_folders(p));
         }
     }
     homes.dedup();

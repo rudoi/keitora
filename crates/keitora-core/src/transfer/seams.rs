@@ -146,18 +146,26 @@ impl ChildEnv {
     }
 }
 
+/// Says why a vetted executable is no longer the file that was vetted.
+pub type RecheckFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
 /// A Codex executable the host vetted, plus whatever keeps it vetted (an open
-/// handle) for as long as the token lives.
+/// handle) for as long as the token lives, or tells that it no longer is.
 #[derive(Clone)]
 pub struct VettedExe {
     path: PathBuf,
     hold: Option<Arc<dyn Any + Send + Sync>>,
+    recheck: Option<RecheckFn>,
 }
 
 impl VettedExe {
     /// The host trusts `path` as is (it runs the user's Codex).
     pub fn host_trusted(path: PathBuf) -> VettedExe {
-        VettedExe { path, hold: None }
+        VettedExe {
+            path,
+            hold: None,
+            recheck: None,
+        }
     }
 
     /// Keep `hold` alive with the token.
@@ -166,6 +174,21 @@ impl VettedExe {
             hold: Some(hold),
             ..self
         }
+    }
+
+    /// Ask `recheck` right before the executable is run, where a hold can't keep it from
+    /// being replaced.
+    pub fn with_recheck(self, recheck: RecheckFn) -> VettedExe {
+        VettedExe {
+            recheck: Some(recheck),
+            ..self
+        }
+    }
+
+    /// Whether the executable is still the one that was vetted, as far as its recheck can
+    /// tell; `Ok` without one.
+    pub fn recheck(&self) -> Result<(), String> {
+        self.recheck.as_ref().map_or(Ok(()), |check| check())
     }
 
     pub fn path(&self) -> &Path {
@@ -372,6 +395,16 @@ mod tests {
         assert_eq!(Arc::strong_count(&hold), 2);
         drop(held);
         assert_eq!(Arc::strong_count(&hold), 1);
+    }
+
+    #[test]
+    fn a_vetted_exe_rechecks_only_when_told_how() {
+        let plain = VettedExe::host_trusted(PathBuf::from("/bin/codex"));
+        assert_eq!(plain.recheck(), Ok(()));
+        let checked = plain.with_recheck(Arc::new(|| Err("changed".into())));
+        assert_eq!(checked.clone().recheck(), Err("changed".into()));
+        assert!(!checked.is_held());
+        assert!(format!("{checked:?}").contains("/bin/codex"));
     }
 
     #[test]

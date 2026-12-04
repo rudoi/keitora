@@ -757,6 +757,7 @@ impl SystemLauncher {
 
 impl CodexLauncher for SystemLauncher {
     fn version(&self, exe: &VettedExe, env: &CodexEnv, home: &TransferHome) -> Option<String> {
+        exe.recheck().ok()?;
         match home.child_env {
             ChildEnv::Inherit => (self.version)(&exe.path().to_string_lossy(), env.path.as_deref()),
             ChildEnv::Exact(_) => {
@@ -784,6 +785,7 @@ impl CodexLauncher for SystemLauncher {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<AppServer<Box<dyn Write + Send>>, SpawnError> {
+        exe.recheck().map_err(SpawnError::Other)?;
         let mut cmd = self.command(exe, env, home, &["app-server"]);
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
@@ -800,6 +802,7 @@ impl CodexLauncher for SystemLauncher {
         cwd: &str,
         resume: Option<&str>,
     ) -> Result<HandoffSummary, String> {
+        exe.recheck()?;
         let command = |args: &[&str]| self.command(exe, env, home, args);
         summarize_with(&home.scratch, cwd, resume, &command, &self.taskkill)
     }
@@ -1260,6 +1263,47 @@ pub(crate) mod tests {
             launcher().version(&exe, &env, &home),
             Some("9.9.9".to_string())
         );
+    }
+
+    /// An executable that changed after its vet is never run: each would write a marker.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_runs_nothing_once_the_executable_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("codex");
+        crate::hooks::claude::write_executable(&exe, "#!/bin/sh\necho x > \"$0.ran\"\n");
+        let changed = VettedExe::host_trusted(exe).with_recheck(Arc::new(|| {
+            Err("codex changed after it was checked".into())
+        }));
+        let env = launcher_env();
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        for child_env in [ChildEnv::Inherit, ChildEnv::Exact(Vec::new())] {
+            let mut home = launcher_home(child_env);
+            home.scratch = tmp.path().join("scratch");
+            assert_eq!(launcher().version(&changed, &env, &home), None);
+            let spawned = launcher().spawn_app_server(
+                &changed,
+                &env,
+                &home,
+                &cwd,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(5),
+            );
+            match spawned.err() {
+                Some(SpawnError::Other(why)) => {
+                    assert_eq!(why, "codex changed after it was checked");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(
+                launcher()
+                    .run_summary(&changed, &env, &home, &cwd, None)
+                    .err()
+                    .as_deref(),
+                Some("codex changed after it was checked")
+            );
+        }
+        assert!(!tmp.path().join("codex.ran").exists());
     }
 
     #[test]

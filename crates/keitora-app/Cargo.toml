@@ -107,7 +107,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication",
     "NSDockTile",
     "NSResponder",
+    "NSRunningApplication",
     "NSWorkspace",
+    "libc",
 ] }
 
 [dev-dependencies]

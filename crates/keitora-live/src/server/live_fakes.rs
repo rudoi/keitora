@@ -1,7 +1,8 @@
 //! Fakes of the user's live machine for tests that build a home's server and for the live
 //! gate's own tests: nothing here reaches the user's machine. [`FakeLive::healthy`] is a
 //! healthy herdr server with its markers, its process and its pipe, and two panes elsewhere;
-//! each test spoils one thing through the public fields.
+//! each test spoils one thing through the public fields. [`FakePeers`] is the same on a Mac,
+//! where the sockets' own peers take the place of the markers.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,7 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::server::gate::LiveReads;
 use crate::server::herdr::{normalize_path, PaneInfo, ServerStatus};
 use crate::server::isolation::FILETIME_UNIX_EPOCH;
-use crate::server::isolation::{Marker, PipeProbe, ProcessFacts};
+use crate::server::isolation::{Marker, Peer, PipeProbe, ProcessFacts};
+use crate::server::platform::OwnershipProof;
 
 pub const PID: u32 = 4321;
 /// A `FILETIME` an hour after the Unix epoch, and a marker written a second after it.
@@ -58,6 +60,7 @@ impl FakeLive {
                     alive: true,
                     image: r"C:\Users\x\.keitora\bin\herdr.exe".into(),
                     start_time: START,
+                    uid: None,
                 },
             )],
             pipe: PipeProbe::Present,
@@ -149,6 +152,124 @@ impl LiveReads for FakeLive {
             return None;
         }
         Some(PathBuf::from(normalize_path(&p)))
+    }
+}
+
+/// A Mac's live machine: a healthy stock herdr behind both sockets, two panes elsewhere.
+pub struct FakePeers {
+    pub probes: [PipeProbe; 2],
+    pub peers: [Option<Peer>; 2],
+    /// The answers to each read of the process, the last one for every read after it.
+    pub process: Vec<Option<ProcessFacts>>,
+    pub user: Option<u32>,
+    pub missing: bool,
+    pub stock: Result<Option<u32>, String>,
+    pub live: FakeLive,
+    /// How often the processes were listed, and the process was read.
+    pub listed: AtomicUsize,
+    pub reads: AtomicUsize,
+}
+
+/// The stock herdr's API socket on a Mac.
+pub const MAC_SOCKET: &str = "/Users/x/.keitora/herdr/config/herdr/herdr.sock";
+
+impl FakePeers {
+    pub fn healthy() -> FakePeers {
+        let peer = Some(Peer {
+            pid: PID,
+            uid: Some(501),
+        });
+        let mut live = FakeLive::with_panes(vec![
+            pane("p1", Some("/r/other-proj")),
+            pane("p2", Some("/r/proj-wt/alpha")),
+        ]);
+        (live.api, live.client) = (None, None);
+        if let Ok(status) = &mut live.status {
+            status.socket = Some(MAC_SOCKET.into());
+        }
+        // Never asked for here.
+        live.autorun = Err("no AutoRun on a Mac".into());
+        FakePeers {
+            probes: [PipeProbe::Present; 2],
+            peers: [peer; 2],
+            process: vec![Some(ProcessFacts {
+                alive: true,
+                image: "/opt/any/bin/herdr".into(),
+                start_time: 77,
+                uid: Some(501),
+            })],
+            user: Some(501),
+            missing: false,
+            stock: Ok(None),
+            live,
+            listed: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    /// No old herdr, and no socket file of one.
+    pub fn stopped() -> FakePeers {
+        FakePeers {
+            probes: [PipeProbe::Absent; 2],
+            peers: [None; 2],
+            process: vec![None],
+            missing: true,
+            ..FakePeers::healthy()
+        }
+    }
+}
+
+impl LiveReads for FakePeers {
+    fn markers(&self) -> (Option<Marker>, Option<Marker>) {
+        self.live.markers()
+    }
+    fn process(&self, pid: u32) -> Option<ProcessFacts> {
+        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+        let at = n.min(self.process.len() - 1);
+        self.process[at].clone().filter(|_| pid == PID)
+    }
+    fn pipe_probe(&self) -> PipeProbe {
+        self.probes[0]
+    }
+    fn live_api_socket(&self) -> PathBuf {
+        MAC_SOCKET.into()
+    }
+    fn status(&self) -> Result<ServerStatus, String> {
+        self.live.status()
+    }
+    fn pane_list(&self) -> Result<(usize, Vec<PaneInfo>), String> {
+        self.live.pane_list()
+    }
+    fn autorun(&self) -> Result<Vec<String>, String> {
+        self.live.autorun()
+    }
+    fn canonical(&self, path: &Path) -> Option<PathBuf> {
+        Some(path.to_path_buf())
+    }
+    fn proof(&self) -> OwnershipProof {
+        OwnershipProof::SocketPeers
+    }
+    fn has_autorun(&self) -> bool {
+        false
+    }
+    fn client_probe(&self) -> PipeProbe {
+        self.probes[1]
+    }
+    fn api_peer(&self) -> Option<Peer> {
+        self.peers[0]
+    }
+    fn client_peer(&self) -> Option<Peer> {
+        self.peers[1]
+    }
+    fn user(&self) -> Option<u32> {
+        self.user
+    }
+    fn sockets_missing(&self) -> bool {
+        self.missing
+    }
+    fn any_stock_server(&self) -> Result<Option<u32>, String> {
+        self.listed.fetch_add(1, Ordering::SeqCst);
+        self.stock.clone()
     }
 }
 

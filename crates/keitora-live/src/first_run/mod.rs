@@ -46,6 +46,26 @@ pub mod fixtures {
         std::fs::write(dir.join("CURRENT"), b"MANIFEST-000004\n").unwrap();
     }
 
+    /// Write a Mac webview's website data folder at `dir` (`~/Library/WebKit/<app
+    /// id>/WebsiteData`), laid out as a newer WebKit lays it out: the app's own store holding
+    /// `pairs` under hashed folders with an `origin` file, and a web page's store beside it
+    /// holding a theme that must never be read.
+    pub fn webkit(dir: &Path, pairs: &[(&str, &str)]) {
+        use super::webkit::fixture::store;
+        let app = dir.join("Default").join("1f2e3d").join("1f2e3d");
+        store(
+            &app.join("LocalStorage").join("localstorage.sqlite3"),
+            pairs,
+        );
+        std::fs::write(app.join("origin"), b"\x05tauri\x09localhost").unwrap();
+        let page = dir.join("Default").join("4a5b6c").join("4a5b6c");
+        store(
+            &page.join("LocalStorage").join("localstorage.sqlite3"),
+            &[("keitora.theme", "from-a-web-page")],
+        );
+        std::fs::write(page.join("origin"), b"\x05https\x0bexample.com").unwrap();
+    }
+
     /// Write a desktop-style resume DB at `path` holding `rows` of
     /// `(project, worktree, session id)` for Claude.
     pub fn resume_db(path: &Path, rows: &[(&str, &str, &str)]) {

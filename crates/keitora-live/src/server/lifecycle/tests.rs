@@ -7,7 +7,7 @@ use keitora_core::run::DataLayout;
 
 use super::*;
 use crate::server::agent::*;
-use crate::server::isolation::{client_socket_for, CpuSample, ExitWaiter};
+use crate::server::isolation::{client_socket_for, CpuSample, ExitWaiter, Peer};
 
 const BIN: &str = r"C:\Program Files\Keitora\herdr\keitora-herdr.exe";
 const PID: u32 = 4242;
@@ -80,6 +80,7 @@ fn home_spec<'a>(
         app_dir: None,
         update_home: None,
         cli_dir: None,
+        login_path: None,
     }
 }
 
@@ -173,7 +174,7 @@ struct Fake {
     log: Arc<Mutex<Vec<String>>>,
     calls: Mutex<Vec<Vec<String>>>,
     files: Mutex<BTreeMap<String, String>>,
-    probes: Mutex<BTreeMap<String, PipeProbe>>,
+    probes: Mutex<BTreeMap<String, EndpointProbe>>,
     pipe_pid: Mutex<Option<u32>>,
     image: Mutex<String>,
     state: Arc<Mutex<ProcState>>,
@@ -278,16 +279,17 @@ impl Fake {
 }
 
 impl ServerOps for Fake {
-    fn pipe_probe(&self, name: &str) -> PipeProbe {
+    fn endpoint_probe(&self, name: &str) -> EndpointProbe {
         self.probes
             .lock()
             .unwrap()
             .get(name)
             .copied()
-            .unwrap_or(PipeProbe::Absent)
+            .unwrap_or(EndpointProbe::Absent)
     }
-    fn pipe_server_pid(&self, _: &str) -> Option<u32> {
-        *self.pipe_pid.lock().unwrap()
+    fn endpoint_peer(&self, _: &str) -> Option<Peer> {
+        let pid = *self.pipe_pid.lock().unwrap();
+        pid.map(|pid| Peer { pid, uid: None })
     }
     fn process(&self, pid: u32) -> Option<ProcessFacts> {
         if let Some(image) = self.images.lock().unwrap().get(&pid) {
@@ -295,6 +297,7 @@ impl ServerOps for Fake {
                 alive: !image.is_empty(),
                 image: image.clone(),
                 start_time: u64::from(pid),
+                uid: None,
             });
         }
         let alive = {
@@ -305,6 +308,7 @@ impl ServerOps for Fake {
             alive,
             image: self.image.lock().unwrap().clone(),
             start_time: self.started_at.lock().unwrap().unwrap_or(u64::from(pid)),
+            uid: None,
         })
     }
     fn read_file(&self, p: &Path) -> io::Result<String> {
@@ -340,7 +344,7 @@ impl ServerOps for Fake {
             .remove(&normalize_path(&p.to_string_lossy()));
         Ok(())
     }
-    fn spawn_in_job(
+    fn spawn_kill_on_close(
         &self,
         cmd: Command,
         _: &Path,
@@ -391,7 +395,8 @@ impl ServerOps for Fake {
         *self.state.lock().unwrap() = ProcState::default();
         Ok(PID)
     }
-    fn kill(&self, pid: u32, image: &Path) -> io::Result<()> {
+    fn kill(&self, id: ProcessId, image: &Path) -> io::Result<()> {
+        let pid = id.pid;
         self.log
             .lock()
             .unwrap()
@@ -399,7 +404,7 @@ impl ServerOps for Fake {
         self.state.lock().unwrap().terminated = true;
         Ok(())
     }
-    fn exit_waiter(&self, _: u32) -> io::Result<ExitWaiter> {
+    fn exit_waiter(&self, _: ProcessId) -> io::Result<ExitWaiter> {
         Ok(Box::new(|| Some(0)))
     }
     fn run_with_input(
@@ -551,7 +556,7 @@ fn the_home_lives_in_the_data_folder_with_a_scrubbed_env() {
             app.join("session-snapshots"),
         ]
     );
-    assert_eq!(home.cmd_exe(), Path::new(r"C:\Windows\System32\cmd.exe"));
+    assert_eq!(home.shell(), Path::new(r"C:\Windows\System32\cmd.exe"));
     let cmd = home.command(&["pane".into(), "list".into()]).unwrap();
     let envs: Vec<(String, String)> = cmd
         .get_envs()
@@ -1056,7 +1061,7 @@ fn a_start_rewrites_the_config_and_deletes_the_session_files_before_the_spawn() 
     );
     assert_eq!(
         fake.file(&home.config_path()).as_deref(),
-        Some(server_config(home.cmd_exe()).as_str())
+        Some(server_config(home.shell()).as_str())
     );
     for p in home.session_paths() {
         assert_eq!(fake.file(&p), None, "{}", p.display());
@@ -1091,9 +1096,9 @@ fn a_start_rewrites_the_config_and_deletes_the_session_files_before_the_spawn() 
 #[test]
 fn a_kill_on_close_start_never_adopts_anything_answering_its_pipes() {
     for (which, probe) in [
-        (0, PipeProbe::Present),
-        (1, PipeProbe::Present),
-        (0, PipeProbe::Other(5)),
+        (0, EndpointProbe::Present),
+        (1, EndpointProbe::Present),
+        (0, EndpointProbe::Other(5)),
     ] {
         let (_sb, fake, server) = server();
         let name = server.home().sockets().pipes()[which].clone();
@@ -1248,7 +1253,7 @@ fn a_started_server_is_logged_with_its_pid_home_and_pipe() {
         start_time: 1,
         version: Some("0.9.5".into()),
     };
-    let line = started_log_line(&started, home.sockets());
+    let line = started_log_line(&started, &home);
     assert!(line.contains(&format!("pid {PID}")), "{line}");
     assert!(line.contains("version 0.9.5"), "{line}");
     assert!(
@@ -1776,6 +1781,7 @@ fn live_spec<'a>(
         app_dir: None,
         update_home: None,
         cli_dir: None,
+        login_path: None,
     }
 }
 
@@ -2234,7 +2240,7 @@ fn running_detached(fake: &Fake, server: &Server) {
         fake.probes
             .lock()
             .unwrap()
-            .insert(name.to_string(), PipeProbe::Present);
+            .insert(name.to_string(), EndpointProbe::Present);
     }
     fake.write_markers();
     *fake.pipe_pid.lock().unwrap() = Some(PID);
@@ -2594,6 +2600,7 @@ fn a_test_home_launch_hands_the_server_only_test_home_homes() {
             app_dir: None,
             update_home: None,
             cli_dir: None,
+            login_path: None,
         },
     )
     .unwrap();

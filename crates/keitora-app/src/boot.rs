@@ -286,6 +286,18 @@ fn server_clear_of(env: &ProcessEnv, data: &std::path::Path) -> Vec<std::path::P
     keitora_live::host::clear_of(real, data)
 }
 
+/// The terminal server's host from `build`, unless the app at `exe` runs from a place its
+/// server must not run from ([`managed_stop::check_managed_location`]): then nothing is built.
+fn located<T>(
+    exe: Option<&std::path::Path>,
+    build: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if let Some(exe) = exe {
+        managed_stop::check_managed_location(exe)?;
+    }
+    build()
+}
+
 /// Whether attention posts OS notifications and the taskbar badge counts, for a run on the
 /// real backend (`real`) that may or may not `defer` attention to another Keitora on the
 /// same hook rows ([`run::Homes::defer_attention`]): only the real backend posts (the mock's
@@ -324,6 +336,7 @@ pub fn run_app(
     let measured = scenario.as_ref().is_some_and(|s| s.unthrottled());
     let after_pid = settings.knobs.after_pid;
     let data_dir = shell::identity::DataDir::of(&settings);
+    let local_data = matches!(data_dir, shell::identity::DataDir::Local { .. });
     // The first start carries over the desktop app's data before anything is chosen, when
     // the settings say so (by default, only on the user's own home).
     let mut first_run = settings
@@ -388,6 +401,7 @@ pub fn run_app(
         None => shell::StateChoice::Mock,
         Some(_) => shell::StateChoice::Live,
     };
+    let real_projects = real.as_ref().is_some_and(Home::real_projects);
     let measures_startup = scenario.as_ref().is_some_and(|s| s.measures_startup());
     let shell::Startup {
         state,
@@ -430,17 +444,32 @@ pub fn run_app(
     // yet run none.
     let server_host: Option<Result<LiveHost, String>> = match (&server_lanes, &settings.homes) {
         (Some(lanes), Some(homes)) if managed && !lanes_pending => {
-            Some(keitora_live::host::home_host(
-                lanes,
-                pin.clone(),
-                &server_clear_of(&env, &homes.data_dir),
-                &settings,
-                std::env::current_exe().ok().as_deref(),
-            ))
+            let exe = std::env::current_exe().ok();
+            Some(located(exe.as_deref(), || {
+                keitora_live::host::home_host(
+                    lanes,
+                    pin.clone(),
+                    &server_clear_of(&env, &homes.data_dir),
+                    &settings,
+                    exe.as_deref(),
+                )
+            }))
         }
         _ => None,
     };
     // Its server outlives the app unless the launch says otherwise.
+    // The move from the old app's terminal server: on a Mac, for the one plain copy of the
+    // installed app on its usual data, once its own server can start.
+    let move_old = shell::migrate::Applies {
+        mac: cfg!(target_os = "macos"),
+        plain,
+        installed,
+        local: local_data,
+        primary: primary.is_some(),
+        host_ok: matches!(server_host, Some(Ok(_))),
+        real: real_projects,
+    }
+    .all();
     let detached_server = matches!(server_host, Some(Ok(_)))
         && settings
             .homes
@@ -634,8 +663,19 @@ pub fn run_app(
                     (Arc::new(mock.clone()), keitora, None)
                 }
                 Some(home) => {
-                    let opener = Arc::new(OsOpener::new(&settings.spawn_env));
-                    let real = Arc::new(Live::open(home, opener, host));
+                    let opener = Arc::new(OsOpener::new(
+                        &settings.spawn_env,
+                        settings
+                            .homes
+                            .as_ref()
+                            .map(|h| h.data_dir.join("open-shell")),
+                    ));
+                    // While the move runs, the sessions wait for it (they are held).
+                    let real = Arc::new(if move_old {
+                        Live::open_held(home, opener, host)
+                    } else {
+                        Live::open(home, opener, host)
+                    });
                     let source = pane_port.and_then(|port| real.pane_source(port, pane_timer));
                     live_world = Some(Arc::clone(&real));
                     let keitora = real.keitora(app_updates);
@@ -811,6 +851,11 @@ pub fn run_app(
                 let count = rail.read(cx).store().badge();
                 let _ = handle.update(cx, |_, window, cx| shell::badge::enable(window, count, cx));
             }
+            // The move runs once the window can ask its questions.
+            #[cfg(target_os = "macos")]
+            if let Some(live) = live_world.as_ref().filter(|_| move_old) {
+                shell::migrate::start(live, cx);
+            }
             // A later launch's hand-off brings this window to the front.
             if let Some(primary) = primary {
                 shell::serve_requests(primary, handle, cx);
@@ -918,10 +963,29 @@ fn run_start_failure(
                     .map(|_| ())
                     .inspect_err(|e| logging::lifecycle("start_failure", &[("reason", e)]))
             });
+            // On a Mac `run` never returns, so the fresh copy starts from here; elsewhere it
+            // starts once `run` has returned, below.
             let on_ready: std::rc::Rc<dyn Fn(&mut App)> = std::rc::Rc::new(move |cx| {
-                asked.set(true);
-                cx.quit();
+                if cfg!(target_os = "macos") {
+                    logging::lifecycle("relaunch", &[]);
+                    let started = relaunch::release_start_quit(
+                        cx,
+                        shell::instance::release,
+                        |_| relaunch::spawn_after_this(),
+                        |cx| cx.quit(),
+                    );
+                    if let Err(e) = started {
+                        eprintln!("keitora-app: couldn't start again: {e}");
+                    }
+                } else {
+                    asked.set(true);
+                    cx.quit();
+                }
             });
+            // macOS keeps a windowless app running; this one quits with its window.
+            if cfg!(target_os = "macos") {
+                shell::close::quit_with_last_window(cx, |cx| cx.quit());
+            }
             match gpui_kit::open_window(
                 window_options(&config, false, false, None, cx),
                 cx,
@@ -1031,6 +1095,22 @@ mod home_choice_tests {
         assert_eq!(store.snap.home.as_deref(), Some(want.as_str()));
         let demo = app(None, &env);
         assert_eq!(rail_user_home(&demo, &mock).as_deref(), Some("C:/Users/x"));
+    }
+
+    #[test]
+    fn an_app_on_a_disk_image_or_translocated_starts_no_terminal_server() {
+        for bad in [
+            "/Volumes/Keitora/Keitora.app/Contents/MacOS/keitora-app",
+            "/private/var/folders/x/AppTranslocation/y/d/Keitora.app/Contents/MacOS/keitora-app",
+        ] {
+            let r = located(Some(std::path::Path::new(bad)), || -> Result<(), String> {
+                panic!("built for {bad}")
+            });
+            assert!(r.unwrap_err().contains("Applications"));
+        }
+        let ok = "/Applications/Keitora.app/Contents/MacOS/keitora-app";
+        assert_eq!(located(Some(std::path::Path::new(ok)), || Ok(1)), Ok(1));
+        assert_eq!(located(None, || Ok(1)), Ok(1));
     }
 
     /// A scripted run that opens links as `links` says (by default it records).

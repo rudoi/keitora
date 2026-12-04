@@ -619,6 +619,25 @@ impl LocalStore {
         Ok(names)
     }
 
+    /// Copy the whole DB, as it is now, to a new file at `to` (none may be there).
+    pub fn copy_into(&self, to: &std::path::Path) -> Result<()> {
+        self.conn
+            .execute("VACUUM INTO ?1", [to.to_string_lossy().as_ref()])?;
+        Ok(())
+    }
+
+    /// Every `(project, worktree)` flagged terminated, ordered by both.
+    pub fn terminated_list(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT project, worktree FROM session_flags \
+             WHERE terminated = 1 ORDER BY project, worktree",
+        )?;
+        let all = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(all)
+    }
+
     // ---- Dispatch requests ----
     //
     // A short-lived mailbox from the CLI to the running app, not a queue: each row
@@ -805,6 +824,19 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn a_copy_of_an_open_store_has_its_rows_and_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalStore::open(&dir.path().join("resume.db").to_string_lossy()).unwrap();
+        db.resume_observe("proj", "alpha", CliKind::Claude, Some("c-1"), "t", true, 1)
+            .unwrap();
+        let to = dir.path().join("it's a copy.db");
+        db.copy_into(&to).unwrap();
+        let copy = LocalStore::open(&to.to_string_lossy()).unwrap();
+        assert_eq!(copy.resume_list().unwrap(), db.resume_list().unwrap());
+        assert!(db.copy_into(&to).is_err());
+    }
 
     #[test]
     fn file_uri_escapes_and_roots_the_path() {
@@ -1415,6 +1447,27 @@ mod tests {
         assert_eq!(r.session_id.as_deref(), Some("thr-1"));
         assert_eq!(r.cleared_id, None);
         assert_eq!(r.observed_at, 5);
+    }
+
+    #[test]
+    fn terminated_list_names_every_flagged_session_in_order() {
+        let db = TempDb::new();
+        let ls = db.open();
+        assert!(ls.terminated_list().unwrap().is_empty());
+        for (p, w, ended) in [
+            ("proj", "bravo", true),
+            ("proj", "alpha", true),
+            ("proj", "charlie", false),
+            ("other-proj", "main", true),
+        ] {
+            ls.set_terminated(p, w, ended).unwrap();
+        }
+        ls.set_terminated("proj", "bravo", false).unwrap();
+        assert_eq!(
+            ls.terminated_list().unwrap(),
+            [("other-proj", "main"), ("proj", "alpha")]
+                .map(|(p, w)| (p.to_string(), w.to_string()))
+        );
     }
 
     #[test]

@@ -373,7 +373,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let th = standard(tmp.path());
         let mut registry = keitora_tasks::UserConfig::load_from(&th.registry()).unwrap();
-        registry.codex.path = Some(tmp.path().join("codex.exe").to_string_lossy().into());
+        registry.codex.path = Some(
+            tmp.path()
+                .join(crate::layout::exe_name("codex"))
+                .to_string_lossy()
+                .into(),
+        );
         registry.save_to(&th.registry()).unwrap();
         let err = th.run_settings().unwrap_err();
         assert!(err.contains("[codex] path"), "{err}");

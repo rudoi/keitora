@@ -4,10 +4,12 @@
 //! - [`settings`]: what the server runs with ([`ServerSettings`], [`ServerLife`],
 //!   [`PaneEnv`]), from the Run settings.
 //! - [`paths`]: where its files are ([`ServerPaths`]).
+//! - [`platform`]: what differs between systems, as pure rules.
 //! - [`ops`]: every OS call it makes ([`ServerOps`]), so tests run with fakes.
 //! - [`herdr`]: the typed herdr CLI and its env; [`owned`]: the call allowlist, the panes
 //!   this process created and the allowlisted stream port.
-//! - [`isolation`], [`job`], [`winproc`]: the process, pipe, marker and Job ownership.
+//! - [`isolation`], [`job`], [`winproc`]: the process, pipe, marker and Job ownership on
+//!   Windows; `mac`: the process and socket ownership on a Mac.
 //! - [`lifecycle`]: the [`Server`] (its home, ensure, verbs and stop); [`installed`]: the
 //!   installer's stop of the home's server ([`stop_installed`]); [`gate`]: the checks against the user's own herdr before a lane's pane is made;
 //!   [`agent`]: the vet and launch grammar of the user's own agent CLIs.
@@ -24,12 +26,16 @@ pub mod lifecycle;
 #[cfg(any(test, feature = "test-support"))]
 pub mod live_fakes;
 pub mod live_shell;
+#[cfg(target_os = "macos")]
+pub mod mac;
 pub mod ops;
 pub mod owned;
 pub mod paths;
+pub mod platform;
 pub mod scratch;
 pub mod scratch_source;
 pub mod settings;
+pub mod start_record;
 #[cfg(windows)]
 pub mod winproc;
 
@@ -42,7 +48,7 @@ pub use settings::{PaneEnv, ServerLife, ServerSettings};
 #[cfg(test)]
 mod choke_points {
     //! Every process the server module starts goes through one of its choke points:
-    //! [`crate::server::herdr::HerdrEnv::command`] (the allowlisted CLI calls),
+    //! `HerdrEnv::build` (the allowlisted CLI calls and the move's own),
     //! [`crate::server::isolation::server_command`] (the server itself) and
     //! [`crate::server::lifecycle::ServerHome::command`] (the home's own calls). A test
     //! may start helper processes of its own; nothing else may.
@@ -120,8 +126,8 @@ mod choke_points {
         // And those three are the choke points themselves.
         let herdr = std::fs::read_to_string(root.join("herdr.rs")).unwrap();
         let at = herdr.find("Command::new(").unwrap();
-        let owner = herdr[..at].rfind("pub fn ").unwrap();
-        assert!(herdr[owner..].starts_with("pub fn command<"));
+        let owner = herdr[..at].rfind("fn ").unwrap();
+        assert!(herdr[owner..].starts_with("fn build<"));
         let rules = std::fs::read_to_string(root.join("isolation").join("rules.rs")).unwrap();
         let at = rules.find("Command::new(").unwrap();
         let owner = rules[..at].rfind("pub fn ").unwrap();

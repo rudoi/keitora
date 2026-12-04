@@ -49,7 +49,7 @@ impl LivePaths {
             });
         LivePaths {
             agy,
-            ..LivePaths::binaries(&host.spawn)
+            ..LivePaths::binaries(host)
         }
     }
 
@@ -60,14 +60,31 @@ impl LivePaths {
         Arc::new(move || LivePaths::from_host(&host))
     }
 
-    /// The live `keitora` binaries alone (the shipped CLI and the one on the children's
-    /// PATH in `spawn`), with no Antigravity targets.
-    pub(crate) fn binaries(spawn: &keitora_core::run::SpawnEnv) -> LivePaths {
+    /// The live `keitora` binaries alone (the shipped CLI and the one `host` finds on PATH),
+    /// with no Antigravity targets.
+    pub(crate) fn binaries(host: &HostEnv) -> LivePaths {
+        let shipped = shipped_cli();
+        let on_path = crate::real::keitora_on_path(&host.spawn, host.login_shell_path);
+        let text = |p: PathBuf| p.to_string_lossy().into_owned();
         LivePaths {
-            app_cli: shipped_cli().map(|p| p.to_string_lossy().into_owned()),
-            on_path: crate::real::keitora_on_path(spawn).map(|p| p.to_string_lossy().into_owned()),
+            on_path: ours_on_path(cfg!(target_os = "macos"), shipped.as_deref(), on_path).map(text),
+            app_cli: shipped.map(text),
             agy: None,
         }
+    }
+}
+
+/// The `keitora` a hook runs for the one `on_path`: on a Mac (`mac`) the `shipped` one, since
+/// no installer puts ours on `PATH` there and a login shell may put another program of that
+/// name first. Elsewhere, and in a build that ships none, `on_path` itself.
+pub(crate) fn ours_on_path(
+    mac: bool,
+    shipped: Option<&Path>,
+    on_path: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match shipped {
+        Some(ours) if mac => on_path.map(|_| ours.to_path_buf()),
+        _ => on_path,
     }
 }
 
@@ -828,6 +845,73 @@ mod tests {
         assert!(!after.contains(&gone), "replaced after the wait");
     }
 
+    fn app_cli(bin: &str) -> LivePaths {
+        LivePaths {
+            app_cli: Some(bin.to_string()),
+            ..LivePaths::default()
+        }
+    }
+
+    /// Every worktree's hook files, by their text.
+    fn hook_files(w: &World) -> Vec<String> {
+        w.wts
+            .iter()
+            .flat_map(|(wt, _)| [claude_file(wt), wt.join(".codex").join("hooks.json")])
+            .filter_map(|f| std::fs::read_to_string(f).ok())
+            .collect()
+    }
+
+    #[test]
+    fn an_app_updated_in_place_keeps_every_hook_as_it_is() {
+        let w = world(None);
+        let bin = bin_at(&w, "app");
+        let live = app_cli(&bin);
+        let mut state = PassState::default();
+        let t0 = Instant::now();
+        pass(&w, &live, &mut state, t0);
+        let before = hook_files(&w);
+        assert!(!before.is_empty());
+        std::fs::remove_file(&bin).unwrap();
+        keitora_core::hooks::claude::write_executable(Path::new(&bin), "#!/bin/sh\nexit 0\n");
+        for secs in [1, 61, 122] {
+            let out = pass(&w, &live, &mut state, t0 + Duration::from_secs(secs));
+            assert_eq!(out.filled, 0, "{secs}");
+        }
+        assert_eq!(hook_files(&w), before);
+    }
+
+    #[test]
+    fn a_moved_app_s_hooks_name_the_new_place_after_the_wait() {
+        let w = world(None);
+        let (old, new) = (bin_at(&w, "old-app"), bin_at(&w, "new-app"));
+        let mut state = PassState::default();
+        let t0 = Instant::now();
+        pass(&w, &app_cli(&old), &mut state, t0);
+        let named = |bin: &str| {
+            let bin = bin.replace('\\', "/");
+            let files = hook_files(&w);
+            (
+                files.iter().filter(|f| f.contains(&bin)).count(),
+                files.len(),
+            )
+        };
+        let (n, all) = named(&old);
+        assert!(n == all && n > 0, "{n} of {all}");
+        std::fs::remove_file(&old).unwrap();
+        for secs in [1, 30] {
+            pass(
+                &w,
+                &app_cli(&new),
+                &mut state,
+                t0 + Duration::from_secs(secs),
+            );
+            assert_eq!(named(&old), (all, all), "{secs}: still waiting");
+        }
+        pass(&w, &app_cli(&new), &mut state, t0 + Duration::from_secs(62));
+        assert_eq!(named(&new), (all, all));
+        assert_eq!(named(&old), (0, all));
+    }
+
     #[test]
     fn a_folder_that_appears_later_is_filled() {
         let w = world(Some("{bin}"));
@@ -1237,5 +1321,65 @@ mod tests {
         // Idempotent: a second rewrite writes nothing.
         let again = rewrite_with(&view(&w), &live).unwrap();
         assert_eq!((again.written, again.agy), (0, Some(false)), "{again:?}");
+    }
+
+    #[test]
+    fn a_mac_s_hooks_name_the_shipped_keitora_over_another_on_path() {
+        let ours = Path::new("/app/keitora-cli");
+        let other = || Some(PathBuf::from("/other/keitora"));
+        let pick = |mac, shipped, on_path| ours_on_path(mac, shipped, on_path);
+        assert_eq!(pick(true, Some(ours), other()), Some(ours.into()));
+        assert_eq!(
+            pick(true, Some(ours), None),
+            None,
+            "the override stays first"
+        );
+        assert_eq!(pick(true, None, other()), other(), "it ships none");
+        assert_eq!(pick(false, Some(ours), other()), other());
+    }
+
+    /// The written hook itself, run by a shell whose `PATH` starts with another `keitora`.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_runs_our_keitora_when_another_is_first_on_the_shell_s_path() {
+        let w = world(None);
+        let dir = w.sb.root().join("two keitoras");
+        let program = |name: &str| {
+            let bin = dir.join(name).join("keitora");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            let ran = dir.join(format!("{name}.ran"));
+            keitora_core::hooks::claude::write_executable(
+                &bin,
+                &format!("#!/bin/sh\necho ran >> '{}'\n", ran.display()),
+            );
+            (bin, ran)
+        };
+        let ((ours, our_run), (other, other_run)) = (program("ours"), program("other"));
+        let on_path = ours_on_path(true, Some(&ours), Some(other.clone()));
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let live = LivePaths {
+            app_cli: Some(text(&ours)),
+            on_path: on_path.as_deref().map(text),
+            agy: None,
+        };
+        let wt = &w.wts[0].0;
+        fill(&w, &live, wt, CliKind::Claude).unwrap();
+        let cmds = commands(&claude_file(wt));
+        assert!(!cmds.is_empty());
+        for c in &cmds {
+            let ok = std::process::Command::new("/bin/sh")
+                .args(["-c", c])
+                .env_clear()
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", other.parent().unwrap().display()),
+                )
+                .stdin(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(ok.success(), "{c}");
+        }
+        assert!(our_run.is_file());
+        assert!(!other_run.exists());
     }
 }

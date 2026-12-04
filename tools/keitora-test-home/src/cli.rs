@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::agents::BuildExe;
+use crate::agents::{make_executable, BuildExe};
 use crate::layout::KEITORA_CLI_EXE;
 use crate::seed::io;
 use crate::TestHome;
@@ -41,6 +41,7 @@ impl TestHome {
         std::fs::create_dir_all(self.bin()).map_err(io)?;
         std::fs::copy(&exe, &to)
             .map_err(|e| format!("copying the keitora CLI to {}: {e}", to.display()))?;
+        make_executable(&to)?;
         self.edit_registry(|registry| {
             registry.cli.path = Some(to.to_string_lossy().into_owned());
         })?;

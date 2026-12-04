@@ -31,10 +31,10 @@ waiting on you, and which are free for the next task.
 
 ## Setup
 
-Keitora is released for Windows. The prebuilt installer is on the
-[Releases page](https://github.com/rudoi/keitora/releases). macOS releases are paused until the app
-has a macOS release of its own. You can also build from source; that means installing a couple of
-tools and building the app once.
+Keitora is released for Windows and for Macs with Apple silicon. The Windows installer and the Mac
+DMG are on the [Releases page](https://github.com/rudoi/keitora/releases). The Mac DMG is signed and
+notarized by Apple. You can also build from source; that means installing a couple of tools and
+building the app once.
 
 ### 1. Install Claude Code
 
@@ -98,7 +98,9 @@ The first build compiles a lot of Rust and can take several minutes. When it fin
   downloaded). It isn't code-signed, so SmartScreen may warn you; choose **More info**, then
   **Run anyway**. [packaging/README.md](packaging/README.md) covers signing and bundling the
   keitora-herdr build.
-- **macOS:** macOS builds are paused; the macOS release is tracked as a follow-up.
+- **macOS:** download the DMG from the Releases page (or open the one the build made in
+  `target/keitora-bundle/<version>/`) and drag Keitora to Applications. Intel Macs are not
+  supported.
 
 ### 5. Add your first project
 
