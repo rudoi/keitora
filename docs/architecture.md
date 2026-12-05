@@ -26,6 +26,8 @@ crates/
   keitora-terminal/     the terminal model, render state, pane-attach protocol, keys, paste
                         (no process spawning)
   keitora-stream/       the keitora-herdr byte-stream client
+  keitora-probe-counters/
+                        the perf counters, histograms, stamps and Tracy zones (a std-only leaf)
   keitora-core/         domain logic with no UI: registry, worktrees, sessions, status,
                         transfer, diff, deps, agent updates; `run` (Run settings)
   keitora-tasks/        the task store, registry and config resolution, `rules`

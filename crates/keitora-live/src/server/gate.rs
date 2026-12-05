@@ -6,8 +6,9 @@
 //! refusal, so a down or doubtful server gets no herdr call at all:
 //!
 //! 1. **markers:** both live markers name the same PID;
-//! 2. **process:** that PID is alive, runs a `herdr.exe`, and started no later than its
-//!    marker was written (no reused PID);
+//! 2. **process:** that PID is alive, started no later than its marker was written (no
+//!    reused PID), and runs a `herdr.exe`; a PID that can't be opened, or was reused, is a
+//!    leftover marker (no server) only while the live API pipe is absent;
 //! 3. **pipe:** the live API pipe exists, probed without opening it (`WaitNamedPipeW`);
 //! 4. **status:** running, its socket the live API socket, a protocol reported;
 //! 5. **panes:** `pane list` parsed strictly, every pane with a cwd, and none of them under
@@ -27,7 +28,8 @@ use std::path::{Path, PathBuf};
 
 use crate::server::herdr::{normalize_path, PaneInfo, ServerStatus};
 use crate::server::isolation::{
-    filetime_unix_nanos, is_stock_herdr_image, Marker, Peer, PipeProbe, ProcessFacts,
+    filetime_unix_nanos, is_herdr_image, is_stock_herdr_image, Marker, Peer, PipeProbe,
+    ProcessFacts,
 };
 use crate::server::platform::{MacRules, OwnershipProof, PlatformRules};
 
@@ -94,6 +96,93 @@ pub struct LiveServer {
     pub protocol: u64,
 }
 
+/// A server known by its two markers, as [`marked_server`] found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkedServer {
+    pub api: Marker,
+    pub client: Marker,
+    /// The live process both markers name.
+    pub facts: ProcessFacts,
+}
+
+/// Why a server's markers or process failed [`marked_server`]; each caller words it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkedRefusal {
+    /// Only one of the two markers is there.
+    OneMarker,
+    /// The markers name different PIDs.
+    Disagree { api: u32, client: u32 },
+    /// The PID runs an image the caller refuses.
+    Image { pid: u32, image: String },
+    /// The process started after its API marker was written (a reused PID) while the
+    /// server's pipe is there, or can't be probed.
+    ReusedPid { pid: u32 },
+    /// The process can't be opened (gone, or not this process's to read) while the server's
+    /// pipe is there, or can't be probed (`probe`).
+    Unopenable { pid: u32, probe: PipeProbe },
+}
+
+/// The steps the live gate and the perf harness's guards share for a server known by its
+/// markers (`api`, `client`, as read): neither there is no server; one alone, or two naming
+/// different PIDs, refuse. Then the process the PID names:
+///
+/// - dead: a stale marker (no server);
+/// - not readable (`process` gives `None`): gone, or not this process's to open (elevated,
+///   another session's), which only the server's API pipe (`pipe`, probed without opening it)
+///   tells apart: no pipe is a stale marker, a pipe there (or one that can't be probed)
+///   refuses ([`MarkedRefusal::Unopenable`]);
+/// - started after its API marker was written: the PID was reused, so the marker is a
+///   leftover unless the pipe is still served: no pipe is no server, any other probe refuses
+///   ([`MarkedRefusal::ReusedPid`]). This comes before the image, so a leftover marker whose
+///   PID another program took is not refused forever;
+/// - an image `image_ok` refuses: refused.
+///
+/// Reads nothing itself: a caller that fails closed on an unreadable marker does so before
+/// handing the markers over.
+pub fn marked_server(
+    (api, client): (Option<Marker>, Option<Marker>),
+    process: &dyn Fn(u32) -> Option<ProcessFacts>,
+    image_ok: &dyn Fn(&str) -> bool,
+    pipe: &dyn Fn() -> PipeProbe,
+) -> Result<Option<MarkedServer>, MarkedRefusal> {
+    let (api, client) = match (api, client) {
+        (None, None) => return Ok(None),
+        (Some(a), Some(c)) => (a, c),
+        _ => return Err(MarkedRefusal::OneMarker),
+    };
+    if api.pid != client.pid {
+        return Err(MarkedRefusal::Disagree {
+            api: api.pid,
+            client: client.pid,
+        });
+    }
+    let Some(facts) = process(api.pid) else {
+        return match pipe() {
+            PipeProbe::Absent => Ok(None),
+            probe => Err(MarkedRefusal::Unopenable {
+                pid: api.pid,
+                probe,
+            }),
+        };
+    };
+    if !facts.alive {
+        return Ok(None);
+    }
+    if filetime_unix_nanos(facts.start_time) > api.nanos {
+        return match pipe() {
+            PipeProbe::Absent => Ok(None),
+            _ => Err(MarkedRefusal::ReusedPid { pid: api.pid }),
+        };
+    }
+    if !image_ok(&facts.image) {
+        return Err(MarkedRefusal::Image {
+            pid: api.pid,
+            image: facts.image,
+        });
+    }
+    Ok(Some(MarkedServer { api, client, facts }))
+}
+
 /// What a lane's check found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneFacts {
@@ -104,8 +193,9 @@ pub struct LaneFacts {
 }
 
 /// Steps 1–4: the live server is up, is the one its markers name, and answers `status` on
-/// the live socket. `Ok(None)` when no live server runs (no markers, or its process gone):
-/// nothing was called.
+/// the live socket. `Ok(None)` when no live server runs (no markers, or a leftover marker:
+/// its process dead, or gone or reused with no live pipe; [`marked_server`]): nothing was
+/// called.
 pub fn live_server(r: &dyn LiveReads) -> Result<Option<LiveServer>, String> {
     if r.proof() == OwnershipProof::SocketPeers {
         return match peers_down(r)? {
@@ -113,33 +203,35 @@ pub fn live_server(r: &dyn LiveReads) -> Result<Option<LiveServer>, String> {
             false => live_peer(r).map(Some),
         };
     }
-    let (api, client) = r.markers();
-    let (api, client) = match (api, client) {
-        (None, None) => return Ok(None),
-        (Some(a), Some(c)) => (a, c),
-        _ => return Err("only one live herdr marker is there".into()),
-    };
-    if api.pid != client.pid {
-        return Err(format!(
-            "the live herdr markers disagree: {} vs {}",
-            api.pid, client.pid
-        ));
-    }
-    let Some(facts) = r.process(api.pid).filter(|f| f.alive) else {
+    let marked = marked_server(r.markers(), &|pid| r.process(pid), &is_herdr_image, &|| {
+        r.pipe_probe()
+    })
+    .map_err(|e| match e {
+        MarkedRefusal::OneMarker => "only one live herdr marker is there".to_string(),
+        MarkedRefusal::Disagree { api, client } => {
+            format!("the live herdr markers disagree: {api} vs {client}")
+        }
+        MarkedRefusal::Image { pid, image } => {
+            format!("the live marker's process {pid} is not herdr ({image})")
+        }
+        MarkedRefusal::ReusedPid { pid } => format!(
+            "process {pid} started after the live marker was written (a reused PID) and the \
+             live herdr's pipe isn't provably gone"
+        ),
+        MarkedRefusal::Unopenable { pid, probe } => match probe {
+            PipeProbe::Other(code) => format!(
+                "the live marker's process {pid} can't be opened and the live herdr's pipe \
+                 can't be probed (error {code})"
+            ),
+            _ => format!(
+                "the live marker's process {pid} can't be opened and the live herdr's pipe \
+                 is there"
+            ),
+        },
+    })?;
+    let Some(MarkedServer { api, facts, .. }) = marked else {
         return Ok(None);
     };
-    if !crate::server::isolation::is_herdr_image(&facts.image) {
-        return Err(format!(
-            "the live marker's process {} is not herdr ({})",
-            api.pid, facts.image
-        ));
-    }
-    if filetime_unix_nanos(facts.start_time) > api.nanos {
-        return Err(format!(
-            "process {} started after the live marker was written (a reused PID)",
-            api.pid
-        ));
-    }
     match r.pipe_probe() {
         PipeProbe::Present => {}
         PipeProbe::Absent => return Err("the live herdr's pipe is not there".into()),
@@ -294,7 +386,7 @@ pub fn old_herdr_is_down(r: &dyn LiveReads) -> bool {
     let (api, client) = r.markers();
     [api, client].into_iter().flatten().all(|m| {
         r.process(m.pid)
-            .is_none_or(|f| !f.alive || !crate::server::isolation::is_herdr_image(&f.image))
+            .is_none_or(|f| !f.alive || !is_herdr_image(&f.image))
     })
 }
 

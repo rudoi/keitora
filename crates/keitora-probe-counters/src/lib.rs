@@ -116,6 +116,10 @@ slots! {
         PumpVisible => "pump_visible_us",
         /// One stream pump while the pane is hidden.
         PumpHidden => "pump_hidden_us",
+        /// Acquiring the stream's shared state to send input, a resize or a history fetch.
+        StreamSendLockWait => "stream_send_lock_wait_us",
+        /// Acquiring the stream's shared state to apply one received message.
+        StreamReaderLockWait => "stream_reader_lock_wait_us",
     }
 }
 
@@ -625,7 +629,7 @@ mod tests {
             Counter::COUNT,
             12,
         );
-        check(Hist::ALL.iter().map(|c| c.name()).collect(), Hist::COUNT, 3);
+        check(Hist::ALL.iter().map(|c| c.name()).collect(), Hist::COUNT, 5);
         check(
             Gauge::ALL.iter().map(|c| c.name()).collect(),
             Gauge::COUNT,
@@ -672,7 +676,13 @@ mod tests {
         let hists: Vec<_> = s.hists.iter().map(|h| h.name).collect();
         assert_eq!(
             hists,
-            ["worker_queue_wait_us", "pump_visible_us", "pump_hidden_us"]
+            [
+                "worker_queue_wait_us",
+                "pump_visible_us",
+                "pump_hidden_us",
+                "stream_send_lock_wait_us",
+                "stream_reader_lock_wait_us",
+            ]
         );
     }
 

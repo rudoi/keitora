@@ -53,6 +53,149 @@ fn a_doubtful_server_is_refused_before_any_herdr_call() {
     }
 }
 
+// The steps the gate shares with the harness's guards: each refusal by name, a stale marker
+// as no server, and the caller's own image rule.
+#[test]
+fn marked_server_names_each_refusal_and_takes_the_callers_image_rule() {
+    let f = FakeLive::healthy();
+    let process = |pid| f.process(pid);
+    let any = |_: &str| true;
+    let served = || PipeProbe::Present;
+    let found = marked_server(f.markers(), &process, &any, &served)
+        .unwrap()
+        .unwrap();
+    assert_eq!((found.api.pid, found.client.pid), (PID, PID));
+    assert_eq!(
+        marked_server(f.markers(), &process, &|_| false, &served),
+        Err(MarkedRefusal::Image {
+            pid: PID,
+            image: found.facts.image.clone()
+        })
+    );
+    let m = |pid| Some(Marker { pid, nanos: MARKED });
+    assert_eq!(
+        marked_server((None, None), &process, &any, &served),
+        Ok(None)
+    );
+    for one in [(m(PID), None), (None, m(PID))] {
+        assert_eq!(
+            marked_server(one, &process, &any, &served),
+            Err(MarkedRefusal::OneMarker)
+        );
+    }
+    assert_eq!(
+        marked_server((m(PID), m(PID + 1)), &process, &any, &served),
+        Err(MarkedRefusal::Disagree {
+            api: PID,
+            client: PID + 1
+        })
+    );
+    let late = |pid| {
+        f.process(pid).map(|mut p| {
+            p.start_time = START + 20_000_000;
+            p
+        })
+    };
+    assert_eq!(
+        marked_server(f.markers(), &late, &any, &served),
+        Err(MarkedRefusal::ReusedPid { pid: PID })
+    );
+}
+
+// A PID that can't be opened is gone or not ours to read: only the pipe tells which.
+#[test]
+fn an_unopenable_marker_pid_is_stale_only_while_its_pipe_is_absent() {
+    let f = FakeLive::healthy();
+    let process = |pid| f.process(pid);
+    let any = |_: &str| true;
+    let m = |pid| Some(Marker { pid, nanos: MARKED });
+    let gone = (m(PID + 7), m(PID + 7));
+    assert_eq!(
+        marked_server(gone, &process, &any, &|| PipeProbe::Absent),
+        Ok(None)
+    );
+    for probe in [PipeProbe::Present, PipeProbe::Other(5)] {
+        assert_eq!(
+            marked_server(gone, &process, &any, &|| probe),
+            Err(MarkedRefusal::Unopenable {
+                pid: PID + 7,
+                probe
+            }),
+            "{probe:?}"
+        );
+    }
+    // A dead process is stale whatever the pipe says: no probe is needed.
+    let dead = |pid| {
+        f.process(pid).map(|mut p| {
+            p.alive = false;
+            p
+        })
+    };
+    let unprobed = || -> PipeProbe { panic!("a dead process needs no probe") };
+    assert_eq!(marked_server(f.markers(), &dead, &any, &unprobed), Ok(None));
+}
+
+// A leftover marker whose PID another program took started after the marker was written:
+// that is judged before the image, so with no pipe it is no server, not a refusal forever.
+#[test]
+fn a_reused_marker_pid_is_judged_before_the_image_and_by_the_pipe() {
+    let f = FakeLive::healthy();
+    let reused = |pid| {
+        f.process(pid).map(|mut p| {
+            p.start_time = START + 20_000_000;
+            p.image = r"C:\x\notepad.exe".into();
+            p
+        })
+    };
+    let herdr_only = |image: &str| is_herdr_image(image);
+    assert_eq!(
+        marked_server(f.markers(), &reused, &herdr_only, &|| PipeProbe::Absent),
+        Ok(None)
+    );
+    for probe in [PipeProbe::Present, PipeProbe::Other(5)] {
+        assert_eq!(
+            marked_server(f.markers(), &reused, &herdr_only, &|| probe),
+            Err(MarkedRefusal::ReusedPid { pid: PID }),
+            "{probe:?}"
+        );
+    }
+}
+
+// The gate itself: a reused PID, or one that can't be opened, with no live pipe is no
+// server (and no call); with the pipe there it refuses, still before any call.
+#[test]
+fn the_gate_reads_a_leftover_marker_with_no_pipe_as_no_server() {
+    let spoil: Vec<(&str, Spoil)> = vec![
+        (
+            "a reused pid",
+            Box::new(|f| {
+                let p = f.old_process();
+                p.start_time = START + 20_000_000;
+                p.image = r"C:\x\notepad.exe".into();
+            }),
+        ),
+        ("not to be opened", Box::new(|f| f.processes.clear())),
+    ];
+    for (what, spoil) in spoil {
+        let mut f = FakeLive::healthy();
+        spoil(&mut f);
+        let e = live_server(&f).expect_err(what);
+        assert!(e.contains("pipe"), "{what}: {e}");
+        f.pipe = PipeProbe::Other(5);
+        let e = live_server(&f).expect_err(what);
+        assert!(e.contains("pipe"), "{what}: {e}");
+        f.pipe = PipeProbe::Absent;
+        assert_eq!(live_server(&f), Ok(None), "{what}");
+        assert!(old_herdr_is_down(&f), "{what}");
+        assert_eq!(
+            lane_gate(&f, Path::new(LANE)).unwrap().server,
+            None,
+            "{what}"
+        );
+        assert_eq!(f.calls(), 0, "{what}");
+    }
+}
+
 #[test]
 fn a_status_that_doesnt_vouch_for_the_live_socket_is_refused_before_the_pane_list() {
     let spoil: Vec<(&str, Spoil)> = vec![

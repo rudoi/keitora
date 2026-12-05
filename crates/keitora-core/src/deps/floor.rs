@@ -562,6 +562,7 @@ mod tests {
         HerdrGate::Bundled(BundledBuild {
             version: "0.9.5-keitora.0123456789ab".into(),
             protocol: 22,
+            build_id: "0123456789ab".into(),
         })
     }
 

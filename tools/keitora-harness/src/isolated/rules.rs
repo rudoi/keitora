@@ -101,22 +101,42 @@ impl IsolatedBuild {
     }
 }
 
-/// The live server as recorded at one moment.
+/// A live server as recorded at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveIdentity {
     pub api: Marker,
     pub client: Marker,
-    pub pid: u32,
     pub image: String,
     pub start_time: u64,
     pub version: Option<String>,
 }
 
-/// Every way `after` differs from `before`; empty when it is the same server.
-pub fn identity_changes(before: &LiveIdentity, after: &LiveIdentity) -> Vec<String> {
+impl LiveIdentity {
+    /// The server `marked` found, with the `version` its status reported (`None`: not
+    /// asked).
+    pub fn new(marked: MarkedServer, version: Option<String>) -> Self {
+        let MarkedServer { api, client, facts } = marked;
+        Self {
+            api,
+            client,
+            image: facts.image,
+            start_time: facts.start_time,
+            version,
+        }
+    }
+
+    /// Its PID, as both markers name it.
+    pub fn pid(&self) -> u32 {
+        self.api.pid
+    }
+}
+
+/// Every way one slot's `after` differs from its `before` (unprefixed: [`servers_changes`]
+/// leads each line with the slot); empty when it is the same server.
+pub(super) fn identity_changes(before: &LiveIdentity, after: &LiveIdentity) -> Vec<String> {
     let mut out = Vec::new();
-    if before.pid != after.pid {
-        out.push(format!("pid {} -> {}", before.pid, after.pid));
+    if before.pid() != after.pid() {
+        out.push(format!("pid {} -> {}", before.pid(), after.pid()));
     }
     if before.start_time != after.start_time {
         out.push(format!(
@@ -138,6 +158,47 @@ pub fn identity_changes(before: &LiveIdentity, after: &LiveIdentity) -> Vec<Stri
             "version {:?} -> {:?}",
             before.version, after.version
         ));
+    }
+    out
+}
+
+/// The two live servers an isolated run must leave alone, as recorded at one moment. Either
+/// may be absent: a stock herdr (`herdr.exe`, in the Keitora home's `herdr` folder) that is
+/// read through its own `status`, and the app's managed keitora-herdr server, known from its
+/// markers and process alone (never called; its `version` is always `None`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveServers {
+    pub stock: Option<LiveIdentity>,
+    pub managed: Option<LiveIdentity>,
+}
+
+impl LiveServers {
+    /// Each slot by name (`stock`, then `managed`), with the server it holds.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, Option<&LiveIdentity>)> {
+        [
+            ("stock", self.stock.as_ref()),
+            ("managed", self.managed.as_ref()),
+        ]
+        .into_iter()
+    }
+}
+
+/// Every way `after` differs from `before`, each line led by the server's slot (`stock`,
+/// `managed`); empty when both slots hold the same server (or stay empty). A server that
+/// appears or goes during a run is a change.
+pub fn servers_changes(before: &LiveServers, after: &LiveServers) -> Vec<String> {
+    let mut out = Vec::new();
+    for ((slot, b), (_, a)) in before.iter().zip(after.iter()) {
+        match (b, a) {
+            (None, None) => {}
+            (None, Some(_)) => out.push(format!("{slot}: appeared during the run")),
+            (Some(_), None) => out.push(format!("{slot}: gone")),
+            (Some(b), Some(a)) => out.extend(
+                identity_changes(b, a)
+                    .into_iter()
+                    .map(|c| format!("{slot}: {c}")),
+            ),
+        }
     }
     out
 }
@@ -289,6 +350,11 @@ pub struct SharedState {
     pub config_hash: Option<u64>,
     /// Names and modified times under `%USERPROFILE%\.herdr\packages`.
     pub packages: Snapshot,
+    /// The managed server's API marker's contents (`None`: missing, or no managed server
+    /// to protect).
+    pub managed_api_marker: Option<String>,
+    /// The managed server's client marker's contents.
+    pub managed_client_marker: Option<String>,
 }
 
 /// Every way `after` differs from `before`; empty when nothing changed.
@@ -302,6 +368,12 @@ pub fn shared_state_changes(before: &SharedState, after: &SharedState) -> Vec<St
     }
     if before.config_hash != after.config_hash {
         out.push("live config.toml changed".into());
+    }
+    if before.managed_api_marker != after.managed_api_marker {
+        out.push("managed api marker contents changed".into());
+    }
+    if before.managed_client_marker != after.managed_client_marker {
+        out.push("managed client marker contents changed".into());
     }
     let d = diff_snapshots(&before.packages, &after.packages);
     if !d.is_empty() {
@@ -364,7 +436,9 @@ pub const LEAK_MAX_DEPTH: usize = 3;
 /// Anything of the isolated server's in the live config dir: an entry whose
 /// name holds the run id as a whole component ([`names_run`]), or a small file
 /// whose contents parse to the isolated marker. Read-only; a walk that cannot
-/// finish is an error.
+/// finish is an error. A live config dir that does not exist at all (no such
+/// live server installed) has nothing to leak into: no leaks. Any other failure
+/// to read it, and any failure below it, is still an error.
 pub fn live_leaks(
     os: &dyn IsolationOs,
     live_config_dir: &Path,
@@ -375,9 +449,11 @@ pub fn live_leaks(
     let mut seen = 0usize;
     let mut stack = vec![(live_config_dir.to_path_buf(), 1usize)];
     while let Some((dir, depth)) = stack.pop() {
-        let entries = os
-            .list_dir(&dir)
-            .map_err(|e| IsolationError::Snapshot(format!("live config: {e}")))?;
+        let entries = match os.list_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if depth == 1 && e.kind() == io::ErrorKind::NotFound => return Ok(leaks),
+            Err(e) => return Err(IsolationError::Snapshot(format!("live config: {e}"))),
+        };
         for e in entries {
             seen += 1;
             if seen > SNAPSHOT_MAX_ENTRIES {

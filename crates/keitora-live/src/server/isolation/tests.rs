@@ -144,6 +144,22 @@ fn herdr_image_names() {
     assert!(!is_herdr_image(r"C:\X\KEITORA-HERDR.EXE"));
 }
 
+// The managed server's identity check takes the fork by file name and nothing else: never
+// a stock herdr, a look-alike name or a folder named after the fork.
+#[cfg(windows)]
+#[test]
+fn fork_image_names() {
+    assert!(is_fork_image(FORK_BIN));
+    assert!(is_fork_image(r"\\?\C:\X\KEITORA-HERDR.EXE"));
+    assert!(is_fork_image(r"c:/x/keitora-herdr.exe"));
+    assert!(!is_fork_image(LIVE_EXE));
+    assert!(!is_fork_image(BIN));
+    assert!(!is_fork_image(r"C:\X\keitora-herdr.exe.bak"));
+    assert!(!is_fork_image(r"C:\X\keitora-herdr-dev.exe"));
+    assert!(!is_fork_image(r"C:\keitora-herdr.exe\cmd.exe"));
+    assert!(!is_fork_image(""));
+}
+
 // An isolated binary is stock herdr or the fork, by file name, and the build
 // names the config dir its log goes to; nothing else passes.
 #[test]
@@ -212,6 +228,7 @@ fn server_vars_are_server_only_and_allowlisted() {
         "HERDR_SESSION",
         "KEITORA_PERF_",
         "XDG_CONFIG_HOME",
+        "KEITORA_HOME",
     ] {
         assert!(
             matches!(

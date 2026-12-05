@@ -109,6 +109,12 @@ pub fn is_herdr_image(image: &str) -> bool {
     image_file_name(image).eq_ignore_ascii_case(HERDR_IMAGE)
 }
 
+/// Whether an image path is the keitora-herdr fork (by file name): the managed server's
+/// identity check. A stock `herdr.exe` never passes it.
+pub fn is_fork_image(image: &str) -> bool {
+    image_file_name(image).eq_ignore_ascii_case(FORK_IMAGE)
+}
+
 /// Whether a program path is the stock herdr, by `rules`: [`is_herdr_image`] on Windows, a
 /// last part of exactly `herdr` on a Mac (`keitora-herdr` never is).
 pub fn is_stock_herdr_image(
@@ -141,8 +147,8 @@ pub fn parse_status(v: &Value) -> StatusFacts {
         version: v.get("version").and_then(Value::as_str).map(str::to_string),
     }
 }
-/// Whether a server-only variable is allowed: one of [`SERVER_HERDR_VARS`] or
-/// a `KEITORA_PERF_*` switch.
+/// Whether a server-only variable is allowed: one of [`SERVER_HERDR_VARS`],
+/// or a `KEITORA_PERF_*` switch.
 pub fn check_server_vars(vars: &[(String, OsString)]) -> Result<(), IsolationError> {
     for (k, _) in vars {
         let herdr = SERVER_HERDR_VARS.iter().any(|n| n.eq_ignore_ascii_case(k));

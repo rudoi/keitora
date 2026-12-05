@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use crate::server::isolation::{client_socket_for, SESSION_FILE};
+use crate::server::isolation::{client_socket_for, SocketPaths, SESSION_FILE};
 use crate::server::platform::{app_dir, current};
 
 use super::ServerSettings;
@@ -45,6 +45,14 @@ impl ServerPaths {
             home,
             api_socket,
             client_socket,
+        }
+    }
+
+    /// The two sockets, whose files are the server's markers.
+    pub fn sockets(&self) -> SocketPaths {
+        SocketPaths {
+            api: self.api_socket.clone(),
+            client: self.client_socket.clone(),
         }
     }
 

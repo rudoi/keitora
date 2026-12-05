@@ -94,9 +94,11 @@ it. Every real-terminal run therefore uses a **private server**, never the live 
 
 - **keitora-herdr:** `--live isolated-patched [--herdr-patched-bin path]` adds the
   `focus-typing-isolated-patched` suite. Its gated metrics are `ui_read_to_presented.p50`
-  and `stdin_to_echo_frame.p50`. The default binary is
-  `%LOCALAPPDATA%\keitora-gpui-poc\herdr-build\target-stream\release\keitora-herdr.exe`. The
-  app's guards start it in its own Job and check the teardown and the live identity. The
+  and `stdin_to_echo_frame.p50`. The default binary is the pinned sidecar build,
+  `target/keitora-herdr/<build id>/sidecar/herdr/keitora-herdr.exe` (build it with
+  `python scripts/herdr-fork-build.py`). The app's guards start it in its own Job and check
+  the teardown and both live servers (a stock herdr and the app's managed one; either may be
+  absent). The
   suite is never in the default set, and with `--update-baselines`, `--only` must name it
   alone.
 - **The live smoke** is an app run, not a suite (it has no gated metric):
@@ -258,9 +260,10 @@ pwsh scripts/perf.ps1 --live scale-home --scale-home D:/scratch/scale-home --onl
 - `--scale-home DIR` (default `KEITORA_SCALE_HOME_DIR`) is required. The home must pass the
   Test home's rails and its registry must hold exactly `proj-01` to `proj-11`; otherwise the run
   stops (exit 2) and says to build it with `keitora-test-home create --world scale <DIR>`.
-- The server is `--herdr-patched-bin`, else on Windows the fork's stream build
-  (`%LOCALAPPDATA%\keitora-gpui-poc\herdr-build\target-stream\release\keitora-herdr.exe`, with its
-  `conpty\` set beside it). A missing file is exit 2, naming the path tried.
+- The server is `--herdr-patched-bin`, else (on every OS) the pinned sidecar build
+  (`target/keitora-herdr/<build id>/sidecar/herdr/keitora-herdr[.exe]`, on Windows with its
+  `conpty\` set beside it). A missing file is exit 2, naming the path tried; a missing default
+  says to run `python scripts/herdr-fork-build.py`.
 - `--churn N` (1 to 50) runs `keitora-test-home churn --per-sec N --seconds <timeout> DIR` beside
   every app run and kills it by its own handle when the run ends. A churned run is never a
   baseline: `--churn` with `--update-baselines` is refused.

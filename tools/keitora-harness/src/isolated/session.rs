@@ -2,9 +2,10 @@
 //! guard, a Scratch source aimed at it, and the teardown that accounts for
 //! every pane before the Job ends it.
 //!
-//! The live server is only ever read here: its markers, its process, its
-//! `status server --json` and its `pane list`. Nothing is started, stopped or
-//! closed on it.
+//! The live servers are only ever read here: a stock herdr's markers, its
+//! process, its `status server --json` and its `pane list` (only when one runs),
+//! and the managed server's markers and process (never a herdr call). Nothing is
+//! started, stopped or closed on either.
 
 use super::*;
 use keitora_live::server::herdr::PaneInfo;
@@ -21,19 +22,34 @@ pub const FORK_SERVER_VARS: [(&str, &str); 3] = [
     ("KEITORA_PERF_TIMER", "1"),
 ];
 
-/// The server-only variables, as the guards take them.
-pub fn fork_server_vars() -> Vec<(String, OsString)> {
-    FORK_SERVER_VARS
+/// The fork's trace switch: it takes the file the server writes its trace to.
+pub const PERF_TRACE_VAR: &str = "KEITORA_PERF_TRACE";
+
+/// The trace file's name in the private home.
+pub const PERF_TRACE_FILE: &str = "perf-trace.txt";
+
+/// The private server's variables, as the guards take them: [`FORK_SERVER_VARS`], plus
+/// [`PERF_TRACE_VAR`] pointing at `<trace_home>\perf-trace.txt` when a trace is asked for.
+/// The trace path is always built here, under the private home, never taken from an
+/// operator.
+pub fn fork_server_vars(trace_home: Option<&Path>) -> Vec<(String, OsString)> {
+    let mut vars: Vec<(String, OsString)> = FORK_SERVER_VARS
         .iter()
         .map(|(k, v)| (k.to_string(), OsString::from(v)))
-        .collect()
+        .collect();
+    if let Some(home) = trace_home {
+        vars.push((
+            PERF_TRACE_VAR.to_string(),
+            home.join(PERF_TRACE_FILE).into_os_string(),
+        ));
+    }
+    vars
 }
 
-/// The default private server binary: the fork's stream build,
-/// `%LOCALAPPDATA%\keitora-gpui-poc\herdr-build\target-stream\release\keitora-herdr.exe`.
-pub fn default_fork_bin(vars: &[(OsString, OsString)]) -> Option<PathBuf> {
-    keitora_live::server::herdr::lookup(vars, "LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join(FORK_BUILD_DIR).join(FORK_IMAGE))
+/// Whether this process's environment `vars` asks for a fork trace (`KEITORA_PERF_TRACE=1`).
+pub fn trace_asked(vars: &[(OsString, OsString)]) -> bool {
+    keitora_live::server::herdr::lookup(vars, PERF_TRACE_VAR)
+        .is_some_and(|v| v == std::ffi::OsStr::new("1"))
 }
 
 /// The bundled ConPTY next to the binary: the exact set the fork requires on x64 (it refuses
@@ -163,15 +179,35 @@ pub fn ledger_open(entries: &[LedgerEntry], run: &str) -> Vec<String> {
 pub struct SessionStart {
     /// The private server's PID (its markers name it).
     pub pid: u32,
-    /// The live server's PID and start time, recorded before the start.
-    pub live_pid: u32,
-    pub live_start_time: u64,
+    /// Both live servers, recorded before the start.
+    pub live: LiveServers,
     pub version: Option<String>,
     /// The isolated config dir's evidence.
     pub evidence: Vec<String>,
-    /// Panes on the live server before the start.
-    pub live_panes: usize,
+    /// Panes on the stock live server once the start was verified, before any work on the
+    /// private server (`None`: no stock server ran).
+    pub live_panes: Option<usize>,
     pub server_vars: Vec<String>,
+}
+
+/// The stock live server's client and its `pane list`, read only, when the guards' capture
+/// recorded a stock server (`stock`): the one decision on whether a stock server runs, so
+/// the pane accounting can never disagree with the guards. `None` with no stock server (no
+/// call is made); a recorded stock server with no installed binary to read it
+/// (`live_runner`), or whose pane list fails, fails closed.
+pub fn stock_panes(
+    stock: Option<&LiveIdentity>,
+    live_runner: Option<Arc<dyn Runner>>,
+) -> Result<Option<(HerdrClient, Vec<PaneInfo>)>, IsolationError> {
+    if stock.is_none() {
+        return Ok(None);
+    }
+    let runner = live_runner.ok_or_else(|| IsolationError::Live(STOCK_UNREADABLE.into()))?;
+    let live = HerdrClient::new(runner, OwnedPanes::new());
+    let panes = live
+        .pane_list()
+        .map_err(|e| IsolationError::Live(format!("pane list: {e}")))?;
+    Ok(Some((live, panes)))
 }
 
 /// What a teardown found. `issues` is empty for a clean one.
@@ -186,10 +222,24 @@ pub struct SessionReport {
     pub ledger_open: Vec<String>,
     /// The guards' teardown.
     pub teardown: Option<TeardownReport>,
-    /// The live server's `pane list` before the start and after the teardown.
-    pub live_before: usize,
+    /// The stock live server's `pane list` once the start was verified and after the
+    /// teardown (`None`: the guards recorded no stock server, so no list was taken).
+    pub live_before: Option<usize>,
     pub live_after: Option<usize>,
     pub live_diff: Option<PaneDiff>,
+}
+
+impl SessionStart {
+    /// The stock live server's PID, recorded before the start (`None`: no stock server ran).
+    pub fn live_pid(&self) -> Option<u32> {
+        self.live.stock.as_ref().map(LiveIdentity::pid)
+    }
+
+    /// The managed server's PID, recorded before the start (`None`: none ran, or there was
+    /// none to protect).
+    pub fn managed_pid(&self) -> Option<u32> {
+        self.live.managed.as_ref().map(LiveIdentity::pid)
+    }
 }
 
 impl SessionReport {
@@ -202,9 +252,12 @@ impl SessionReport {
 /// [`PatchedSession::teardown`] still terminates its Job.
 pub struct PatchedSession {
     server: IsolatedServer,
-    live: HerdrClient,
+    /// The stock live server, read only, and its panes before the start; `None` when none
+    /// ran at the start.
+    live: Option<(HerdrClient, Vec<PaneInfo>)>,
+    /// The private home; the server's trace, when one was asked for, is written here.
+    home: PathBuf,
     root: PathBuf,
-    live_before: Vec<PaneInfo>,
     start: SessionStart,
 }
 
@@ -213,9 +266,18 @@ impl PatchedSession {
         &self.start
     }
 
+    /// Where the private server writes its trace ([`PERF_TRACE_FILE`] in the private home);
+    /// the file exists only when the run asked for one ([`trace_asked`]).
+    pub fn trace_file(&self) -> PathBuf {
+        self.home.join(PERF_TRACE_FILE)
+    }
+
     /// Start a private server from `bin` through every guard, in a fresh
     /// `<temp>\keitora-perf\kgp-<id>` home, and a Scratch source aimed at
-    /// it (ledger and pane cwds under `<home>\scratch`). Any failure after the
+    /// it (ledger and pane cwds under `<home>\scratch`). A stock live herdr is
+    /// optional: when the guards' capture found one ([`stock_panes`]), its
+    /// `pane list` is taken once the start is verified and compared at
+    /// teardown; when none runs, no stock call is made. Any failure after the
     /// spawn has already torn the server down.
     #[cfg(windows)]
     #[allow(clippy::disallowed_methods)] // removed when the isolated launcher is deleted
@@ -225,37 +287,64 @@ impl PatchedSession {
     ) -> Result<(Self, ScratchSource), IsolationError> {
         use keitora_live::server::herdr::LiveReadOnly;
         let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        let live_env =
-            super::live_herdr_env(&vars).map_err(|e| IsolationError::Live(e.to_string()))?;
-        check_patched_bin(&bin, Some(&live_env.exe), &vars, &|p: &Path| p.is_file())?;
+        // The stock herdr is optional now: without one, nothing reads a stock server.
+        let live_env = match super::live_herdr_env(&vars) {
+            Ok(env) => Some(env),
+            Err(e) => {
+                eprintln!("keitora-harness: no stock herdr installed ({e})");
+                None
+            }
+        };
+        check_patched_bin(
+            &bin,
+            live_env.as_ref().map(|e| e.exe.as_path()),
+            &vars,
+            &|p: &Path| p.is_file(),
+        )?;
         let home = std::env::temp_dir().join(PERF_DIR).join(new_run_id());
-        let guards = Guards::for_process(bin, home, fork_server_vars())?;
-        // Read-only: the live server's panes, to show afterwards none was touched.
-        let live = HerdrClient::new(Arc::new(LiveReadOnly::over(live_env)), OwnedPanes::new());
-        let live_before = live
-            .pane_list()
-            .map_err(|e| IsolationError::Live(format!("pane list: {e}")))?;
+        let trace_home = trace_asked(&vars).then_some(home.as_path());
+        let server_vars = fork_server_vars(trace_home);
+        let shown_vars: Vec<String> = server_vars
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.to_string_lossy()))
+            .collect();
+        let guards = Guards::for_process(bin, home, server_vars, live_env.clone())?;
         let guards = Arc::new(guards);
         let server = guards.clone().start()?;
+        // Read-only: the stock live server's panes, to show afterwards none was touched;
+        // only when the guards' own capture found a stock server, so one decision covers
+        // both.
+        let live_runner = live_env.map(|env| Arc::new(LiveReadOnly::over(env)) as Arc<dyn Runner>);
+        let live = match stock_panes(server.live.stock.as_ref(), live_runner) {
+            Ok(live) => live,
+            Err(cause) => {
+                let teardown = match server.teardown() {
+                    Ok(_) => Vec::new(),
+                    Err(IsolationError::Teardown(issues)) => issues,
+                    Err(e) => vec![e.to_string()],
+                };
+                return Err(IsolationError::Aborted {
+                    cause: Box::new(cause),
+                    teardown,
+                });
+            }
+        };
         let report = server.start_report.clone();
         let start = SessionStart {
             pid: server.pid,
-            live_pid: server.live.pid,
-            live_start_time: server.live.start_time,
+            live: server.live.clone(),
             version: None,
             evidence: report.map(|r| r.evidence).unwrap_or_default(),
-            live_panes: live_before.len(),
-            server_vars: FORK_SERVER_VARS
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect(),
+            live_panes: live.as_ref().map(|(_, before)| before.len()),
+            server_vars: shown_vars,
         };
-        let root = guards.target().home.join("scratch");
+        let home = guards.target().home.clone();
+        let root = home.join("scratch");
         let mut session = Self {
             server,
             live,
+            home,
             root,
-            live_before,
             start,
         };
         session.start.version =
@@ -302,7 +391,7 @@ impl PatchedSession {
     /// first, so its panes are closed. Every step runs.
     pub fn teardown(self) -> SessionReport {
         let mut r = SessionReport {
-            live_before: self.live_before.len(),
+            live_before: self.live.as_ref().map(|(_, before)| before.len()),
             ..SessionReport::default()
         };
         let iso = HerdrClient::new(Arc::new(self.server.runner()), OwnedPanes::new());
@@ -348,9 +437,13 @@ impl PatchedSession {
             Err(IsolationError::Teardown(issues)) => r.issues.extend(issues),
             Err(e) => r.issues.push(e.to_string()),
         }
-        match self.live.pane_list() {
+        // The stock pane diff runs only when a stock server ran at the start.
+        let Some((live, live_before)) = &self.live else {
+            return r;
+        };
+        match live.pane_list() {
             Ok(after) => {
-                let d = pane_diff(&self.live_before, &after);
+                let d = pane_diff(live_before, &after);
                 if !d.untouched() {
                     r.issues.push(format!(
                         "live panes touched: missing {:?}, changed {:?}",
@@ -386,23 +479,9 @@ mod tests {
         }
     }
 
-    // Windows paths: the private server and its ConPTY folder are Windows-only.
-    #[cfg(windows)]
-    #[test]
-    fn the_default_binary_is_under_local_app_data() {
-        let vars = os(&[("LOCALAPPDATA", r"C:\Users\x\AppData\Local")]);
-        assert_eq!(
-            default_fork_bin(&vars),
-            Some(PathBuf::from(
-                r"C:\Users\x\AppData\Local\keitora-gpui-poc\herdr-build\target-stream\release\keitora-herdr.exe"
-            ))
-        );
-        assert_eq!(default_fork_bin(&[]), None);
-    }
-
     #[test]
     fn the_server_vars_are_the_three_switches_and_pass_the_guard() {
-        let vars = fork_server_vars();
+        let vars = fork_server_vars(None);
         assert_eq!(vars.len(), 3);
         assert!(vars
             .iter()

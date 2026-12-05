@@ -10,6 +10,8 @@ description = "Keitora's perf measurement core: the typing latency run's state m
 keitora-terminal = { path = "../../crates/keitora-terminal" }
 # The Scratch root's canonical spelling, which the scrubber hides.
 keitora-live = { path = "../../crates/keitora-live" }
+# The pinned fork build (its build id and executable name), for the default private server.
+keitora-core = { path = "../../crates/keitora-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

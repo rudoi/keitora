@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{AnyWindowHandle, App, AppContext, AsyncApp, Entity};
-use keitora_harness::isolated::{live_target, pane_diff};
+use keitora_harness::isolated::{live_target, pane_diff, PaneDiff};
 use keitora_live::server::herdr::PaneInfo;
 use keitora_live::server::scratch::{canonical_root, scratch_root};
 use keitora_probe::inject::{self, Injected};
@@ -160,9 +160,9 @@ impl Scenario for DriveRun {
         crate::platform_frames::record(cx);
     }
 
-    fn terminals(&self, settings: &RunSettings) -> Option<keitora_app::boot::Terminals> {
+    fn terminals(&self, _: &RunSettings) -> Option<keitora_app::boot::Terminals> {
         (self.opts.terminals == TerminalsChoice::IsolatedPatched)
-            .then(|| crate::patched::patched_terminals(self.pin.clone(), settings))
+            .then(|| crate::patched::patched_terminals(self.pin.clone(), self.opts.out.clone()))
     }
 
     fn start(&self, ctx: ScenarioCtx, cx: &mut App) {
@@ -225,8 +225,26 @@ pub fn no_pane_note(why: &NoPane) -> Option<String> {
     }
 }
 
-/// The live server's `pane list`, read-only.
-async fn pane_list(cx: &AsyncApp) -> Result<Vec<PaneInfo>, String> {
+/// Whether the private server's guards recorded a stock live server at its start: the
+/// `stock_absent` its start report carries (`start`, [`FocusShell::server_start`]). The one
+/// decision the run's stock pane accounting follows, so it can never disagree with the
+/// guards; a start that records none fails closed.
+pub fn stock_recorded(start: Option<&Value>) -> Result<bool, String> {
+    match start
+        .and_then(|v| v.get("stock_absent"))
+        .and_then(Value::as_bool)
+    {
+        Some(absent) => Ok(!absent),
+        None => Err("the private server's start records no stock server decision".into()),
+    }
+}
+
+/// The stock live server's `pane list`, read-only, when the guards recorded one (`stock`,
+/// [`stock_recorded`]); `None` otherwise (then nothing is called on it).
+async fn pane_list(cx: &AsyncApp, stock: bool) -> Result<Option<Vec<PaneInfo>>, String> {
+    if !stock {
+        return Ok(None);
+    }
     cx.background_executor()
         .spawn(async move {
             let vars: Vec<_> = std::env::vars_os().collect();
@@ -234,9 +252,48 @@ async fn pane_list(cx: &AsyncApp) -> Result<Vec<PaneInfo>, String> {
                 .map_err(|e| e.to_string())?
                 .client()
                 .pane_list()
+                .map(Some)
                 .map_err(|e| e.to_string())
         })
         .await
+}
+
+/// The stock live server's panes before and after a run, as the report's
+/// `live_accounting`, and whether they show it untouched. `None` on either side: no stock
+/// server ran then. A stock server that appears or goes during the run is not clean.
+pub fn live_accounting(before: Option<&[PaneInfo]>, after: Option<&[PaneInfo]>) -> (Value, bool) {
+    let d = match (before, after) {
+        (Some(before), Some(after)) => Some(pane_diff(before, after)),
+        (None, None) => None,
+        (before, after) => {
+            return (
+                json!({
+                    "live_panes_before": before.map(<[PaneInfo]>::len),
+                    "live_panes_after": after.map(<[PaneInfo]>::len),
+                    "stock_absent": false,
+                    "stock_changed": if before.is_none() {
+                        "a stock server appeared during the run"
+                    } else {
+                        "the stock server went during the run"
+                    },
+                }),
+                false,
+            )
+        }
+    };
+    // With no stock server, nothing ran to be touched: the smoke's pass rule still reads it.
+    let untouched = d.as_ref().is_none_or(PaneDiff::untouched);
+    let json = json!({
+        "live_panes_before": before.map(<[PaneInfo]>::len),
+        "live_panes_after": after.map(<[PaneInfo]>::len),
+        "missing": d.as_ref().map(|d| d.missing.len()),
+        "changed": d.as_ref().map(|d| d.changed.len()),
+        "new": d.as_ref().map(|d| d.new.len()),
+        "identical": d.as_ref().map(PaneDiff::identical),
+        "untouched": untouched,
+        "stock_absent": d.is_none(),
+    });
+    (json, untouched)
 }
 
 /// The root the run's panes live under: every isolated run's private home sits in the
@@ -734,6 +791,8 @@ async fn typing_once(
     let t0 = Instant::now();
     let mut injector_error = None;
     let release = |cx: &mut AsyncApp, i: usize, k: Option<&Injected>| {
+        // One key's pane update on the UI side, where the work for it starts.
+        keitora_probe_counters::zone!("keitora.input_handoff");
         if let Some(&ch) = keys.get(i) {
             pane.update(cx, |p, cx| probe.type_key(p, i, ch, k, cx));
         }
@@ -1032,8 +1091,21 @@ pub fn start_smoke(
             finish(&shell, cx);
             return;
         }
+        let stock = if opts.herdr() {
+            match stock_recorded(shell.read_with(cx, |s, _| s.server_start()).as_ref()) {
+                Ok(stock) => stock,
+                Err(e) => {
+                    eprintln!("keitora-harness: smoke: {e}");
+                    FAILED.store(true, Ordering::SeqCst);
+                    finish(&shell, cx);
+                    return;
+                }
+            }
+        } else {
+            false
+        };
         let before = if opts.herdr() {
-            match pane_list(cx).await {
+            match pane_list(cx, stock).await {
                 Ok(l) => Some(l),
                 Err(e) => {
                     eprintln!("keitora-harness: smoke: no pane list before the run: {e}");
@@ -1093,19 +1165,12 @@ pub fn start_smoke(
                     report["private_server"] = json!("no teardown report");
                 }
             }
-            match (before, pane_list(cx).await) {
+            match (before, pane_list(cx, stock).await) {
                 (Some(before), Ok(after)) => {
-                    let d = pane_diff(&before, &after);
-                    clean &= d.untouched();
-                    report["live_accounting"] = json!({
-                        "live_panes_before": before.len(),
-                        "live_panes_after": after.len(),
-                        "missing": d.missing.len(),
-                        "changed": d.changed.len(),
-                        "new": d.new.len(),
-                        "identical": d.identical(),
-                        "untouched": d.untouched(),
-                    });
+                    let (accounting, untouched) =
+                        live_accounting(before.as_deref(), after.as_deref());
+                    clean &= untouched;
+                    report["live_accounting"] = accounting;
                 }
                 (_, after) => {
                     clean = false;
@@ -1142,6 +1207,50 @@ mod tests {
             text.starts_with(keitora_probe::scrub::ROOT_PLACEHOLDER),
             "{text}"
         );
+    }
+
+    #[test]
+    fn live_accounting_reports_an_absent_stock_server_and_fails_one_that_comes_or_goes() {
+        let pane = |id: &str| PaneInfo {
+            workspace_id: format!("w{id}"),
+            pane_id: id.into(),
+            terminal_id: format!("t{id}"),
+            cwd: Some(r"D:\repos\proj".into()),
+        };
+        let panes = vec![pane("1"), pane("2")];
+        // No stock server either side: nulls, stock_absent, clean.
+        let (json, clean) = live_accounting(None, None);
+        assert!(clean);
+        assert_eq!(json["stock_absent"], json!(true));
+        assert_eq!(json["live_panes_before"], Value::Null);
+        assert_eq!(json["live_panes_after"], Value::Null);
+        assert_eq!(json["untouched"], json!(true));
+        // A stock server both sides: the pane diff decides.
+        let (json, clean) = live_accounting(Some(&panes), Some(&panes));
+        assert!(clean);
+        assert_eq!(json["stock_absent"], json!(false));
+        assert_eq!(json["live_panes_before"], json!(2));
+        let (json, clean) = live_accounting(Some(&panes), Some(&panes[..1]));
+        assert!(!clean);
+        assert_eq!(json["missing"], json!(1));
+        // A stock server that appears or goes during the run is not clean.
+        let (json, clean) = live_accounting(None, Some(&panes));
+        assert!(!clean, "{json}");
+        let (json, clean) = live_accounting(Some(&panes), None);
+        assert!(!clean, "{json}");
+    }
+
+    /// The smoke's stock pane accounting follows the guards' own stock decision, as the
+    /// private server's start records it; a start that records none fails closed.
+    #[test]
+    fn the_stock_pane_accounting_follows_the_guards_recorded_decision() {
+        let start =
+            |absent: Value| json!({ "server": "private patched herdr", "stock_absent": absent });
+        assert_eq!(stock_recorded(Some(&start(json!(false)))), Ok(true));
+        assert_eq!(stock_recorded(Some(&start(json!(true)))), Ok(false));
+        for doubtful in [None, Some(json!({})), Some(start(json!("no")))] {
+            assert!(stock_recorded(doubtful.as_ref()).is_err(), "{doubtful:?}");
+        }
     }
 
     #[test]

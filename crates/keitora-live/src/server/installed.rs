@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keitora_core::herdr_bundle::{bundled_dir_for, bundled_or_pinned, BUNDLED_EXE_NAME};
-use keitora_core::run::RunSettings;
+use keitora_core::run::{Homes, RunSettings};
 
 use super::lifecycle::{Server, ServerHome, StopFound};
+use super::paths::ServerPaths;
 use super::{ServerOps, ServerSettings};
 
 /// The exit code of a stop that stopped the server or found none.
@@ -43,6 +44,15 @@ pub fn installed_server(
         homes,
         bundled.as_deref().unwrap_or(Path::new("")),
     ))
+}
+
+/// The paths of the server an installed app runs on `homes`, as another process names them
+/// (the perf harness's guards keep clear of it): the Run settings' herdr home and sockets.
+/// Only the home and sockets are meant to be read: `bin` is the Run settings' own herdr
+/// when they name one, else empty, since the bundled build sits beside the installed app,
+/// which another process can't locate.
+pub fn installed_server_paths(homes: &Homes) -> ServerPaths {
+    ServerPaths::new(&ServerSettings::from_homes(homes, Path::new("")))
 }
 
 /// Stop the home's server for an install: see the module doc. `exe` is the running app.

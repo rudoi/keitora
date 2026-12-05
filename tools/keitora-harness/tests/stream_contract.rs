@@ -16,7 +16,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use keitora_harness::isolated::{new_run_id, Guards, IsolatedServer, PERF_DIR};
+use keitora_harness::isolated::{live_herdr_env, new_run_id, Guards, IsolatedServer, PERF_DIR};
 use keitora_harness::perf::typing::Stats;
 use keitora_live::server::herdr::HerdrClient;
 use keitora_live::server::owned::OwnedPanes;
@@ -309,7 +309,10 @@ fn pipe_port_matches_mem_server_against_an_isolated_server() {
     );
 
     let home = std::env::temp_dir().join(PERF_DIR).join(new_run_id());
-    let guards = Arc::new(Guards::for_process(bin.into(), home, Vec::new()).expect("guards"));
+    let vars: Vec<_> = std::env::vars_os().collect();
+    let live_env = live_herdr_env(&vars).ok();
+    let guards =
+        Arc::new(Guards::for_process(bin.into(), home, Vec::new(), live_env).expect("guards"));
     let server = guards.clone().start().expect("isolated start");
     if let Some(r) = &server.start_report {
         eprintln!(
