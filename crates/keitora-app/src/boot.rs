@@ -172,7 +172,7 @@ impl Launch {
 }
 
 /// The Run settings' arguments this build's identity brings: its data folder names.
-fn identity_args() -> RunArgs {
+pub fn identity_args() -> RunArgs {
     RunArgs {
         data_dir_name: shell::identity::DATA_DIR_NAME,
         app_version: shell::identity::VERSION,
@@ -261,7 +261,7 @@ fn window_options(
     });
     let mut options = WindowOptions {
         titlebar: Some(TitlebarOptions {
-            title: Some("keitora-app".into()),
+            title: Some("Keitora".into()),
             ..Default::default()
         }),
         window_bounds: Some(bounds),

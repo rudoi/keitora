@@ -52,6 +52,9 @@ pub struct BundledBuild {
     pub version: String,
     /// The herdr protocol it speaks.
     pub protocol: u64,
+    /// The first 12 characters of the pinned fork commit, as the pin names it. The fork
+    /// build script names its output folder after it (`target/keitora-herdr/<build id>`).
+    pub build_id: String,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +85,7 @@ fn parse_pin(json: &str) -> Result<BundledBuild, String> {
     Ok(BundledBuild {
         version: pin.version,
         protocol: pin.protocol,
+        build_id: pin.build_id,
     })
 }
 
@@ -113,6 +117,11 @@ pub fn judge_bundled(found_version: &str, found_protocol: u64) -> BundledVerdict
 }
 
 impl BundledBuild {
+    /// The build id: the first 12 characters of the pinned fork commit.
+    pub fn build_id(&self) -> &str {
+        &self.build_id
+    }
+
     /// Judge a server reporting `found_version` and `found_protocol` against this build.
     pub fn judge(&self, found_version: &str, found_protocol: u64) -> BundledVerdict {
         judge_against(self, found_version, found_protocol)
@@ -284,10 +293,28 @@ mod tests {
     }
 
     #[test]
+    fn the_build_id_is_the_first_12_characters_of_the_pinned_commit() {
+        let pin: Pin = serde_json::from_str(PIN_JSON).unwrap();
+        assert_eq!(expected().build_id(), &pin.commit[..12]);
+        assert_eq!(expected().build_id(), pin.build_id);
+        let b = parse_pin(&pin_json_for(COMMIT)).unwrap();
+        assert_eq!(b.build_id(), "0123456789ab");
+    }
+
+    fn pin_json_for(commit: &str) -> String {
+        pin(
+            commit,
+            &commit[..12],
+            &format!("0.9.5-keitora.{}", &commit[..12]),
+        )
+    }
+
+    #[test]
     fn only_the_exact_build_passes_the_gate() {
         let want = BundledBuild {
             version: "0.9.5-keitora.0123456789ab".into(),
             protocol: 22,
+            build_id: "0123456789ab".into(),
         };
         assert_eq!(
             judge_against(&want, "0.9.5-keitora.0123456789ab", 22),

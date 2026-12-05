@@ -521,10 +521,7 @@ impl ServerHome {
             env.set_var("SHELL", shell.clone().into_os_string());
         }
 
-        let sockets = SocketPaths {
-            client: paths.client_socket.clone(),
-            api: paths.api_socket.clone(),
-        };
+        let sockets = paths.sockets();
         #[allow(clippy::disallowed_methods)]
         // the live Keitora home this server must stay clear of, from its spawn env
         let live_endpoints: Vec<String> = match keitora_home(vars) {

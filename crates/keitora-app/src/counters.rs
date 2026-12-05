@@ -171,7 +171,13 @@ mod tests {
         assert_eq!(v["link_row_scans"], 1);
         // 10 / 3, to two decimals.
         assert_eq!(v["events_per_subscriber"], 3.33);
-        for h in ["worker_queue_wait_us", "pump_visible_us", "pump_hidden_us"] {
+        for h in [
+            "worker_queue_wait_us",
+            "pump_visible_us",
+            "pump_hidden_us",
+            "stream_send_lock_wait_us",
+            "stream_reader_lock_wait_us",
+        ] {
             for k in ["n", "mean", "p50", "p95", "max"] {
                 assert!(v["hist"][h][k].is_u64(), "{h}.{k}: {v}");
             }

@@ -35,8 +35,9 @@ pub struct LivePaths {
     pub profile: PathBuf,
     /// The Keitora home (`%KEITORA_HOME%` or `%USERPROFILE%\.keitora`).
     pub keitora_home: PathBuf,
-    /// The installed herdr, discovered as the live calls discover it.
-    pub live_exe: PathBuf,
+    /// The installed stock herdr, discovered as the live calls discover it; `None` when
+    /// none is installed.
+    pub live_exe: Option<PathBuf>,
     /// `<temp>\keitora-perf`.
     pub perf_root: PathBuf,
 }
@@ -44,12 +45,15 @@ pub struct LivePaths {
 /// Everything an isolated run needs, checked once on construction.
 pub struct Guards {
     os: Arc<dyn IsolationOs>,
-    live_runner: Arc<dyn Runner>,
+    /// The stock live server's read-only runner; `None` when no stock herdr is installed.
+    live_runner: Option<Arc<dyn Runner>>,
     iso_runner: Arc<dyn Runner>,
     target: IsolatedTarget,
     iso_env: HerdrEnv,
     paths: LivePaths,
     live_sockets: SocketPaths,
+    /// The app's managed server, when its paths could be named.
+    managed: Option<ServerPaths>,
     iso_sockets: SocketPaths,
     /// Where the isolated server writes its log and session file.
     iso_data_dir: PathBuf,
@@ -62,36 +66,56 @@ pub struct Guards {
 impl Guards {
     /// Check the configuration. Pure apart from what `os` is never asked
     /// here: refuses
-    /// - a binary that is the installed herdr, or under `.herdr`, `.keitora`
-    ///   or the Keitora home, or that is neither `herdr.exe` nor the
-    ///   `keitora-herdr.exe` fork ([`IsolatedBuild`]);
+    /// - a binary that is the installed herdr, or under `.herdr`, `.keitora`,
+    ///   the Keitora home, the managed server's home or its build's folder, or
+    ///   that is neither `herdr.exe` nor the `keitora-herdr.exe` fork
+    ///   ([`IsolatedBuild`]);
     /// - a home that is not `<perf root>\<run>` with a distinctive run id
-    ///   ([`is_run_id`]), that is or lies under a live home, or that holds one;
-    /// - isolated socket paths or pipe names equal to the live ones;
+    ///   ([`is_run_id`]), that is or lies under a live home (the managed
+    ///   server's included), or that holds one;
+    /// - isolated socket paths or pipe names equal to the live ones (stock or
+    ///   managed);
     /// - a server variable that is not server-only.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         os: Arc<dyn IsolationOs>,
-        live_runner: Arc<dyn Runner>,
+        live_runner: Option<Arc<dyn Runner>>,
         iso_runner: Arc<dyn Runner>,
         target: IsolatedTarget,
         iso_env: &HerdrEnv,
         paths: LivePaths,
         server_vars: Vec<(String, OsString)>,
+        managed: Option<ServerPaths>,
     ) -> Result<Self, IsolationError> {
         let bin = target.bin.to_string_lossy().into_owned();
         let home = target.home.to_string_lossy().into_owned();
         let bin_norm = normalize_path(&bin);
-        if bin_norm == normalize_path(&paths.live_exe.to_string_lossy()) {
+        if paths
+            .live_exe
+            .as_ref()
+            .is_some_and(|l| bin_norm == normalize_path(&l.to_string_lossy()))
+        {
             return Err(IsolationError::Refused(
                 "--herdr-bin is the installed herdr".into(),
             ));
         }
-        let live_homes = [
+        let mut live_homes = vec![
             paths.profile.join(".keitora"),
             paths.profile.join(".herdr"),
             paths.keitora_home.clone(),
         ];
+        if let Some(m) = &managed {
+            live_homes.push(m.home.clone());
+            // The managed build's folder, when it is named: the private binary is never the
+            // app's own server.
+            if let Some(dir) = m.bin.parent() {
+                if is_under(&bin, &dir.to_string_lossy()) {
+                    return Err(IsolationError::Refused(
+                        "--herdr-bin lies under the managed server's build folder".into(),
+                    ));
+                }
+            }
+        }
         for h in &live_homes {
             let h = h.to_string_lossy();
             if is_under(&bin, &h) {
@@ -144,10 +168,11 @@ impl Guards {
                 "the isolated socket is outside the isolated home".into(),
             ));
         }
+        let protected = protected_pipes(&live_sockets, managed.as_ref());
         for iso in iso_sockets.pipes() {
-            if live_sockets.pipes().iter().any(|l| same_pipe(l, &iso)) {
+            if let Some((what, _)) = protected.iter().find(|(_, p)| same_pipe(p, &iso)) {
                 return Err(IsolationError::Refused(format!(
-                    "isolated pipe {iso} is a live pipe"
+                    "isolated pipe {iso} is {what}"
                 )));
             }
         }
@@ -171,6 +196,7 @@ impl Guards {
             iso_env: iso_env.clone(),
             paths,
             live_sockets,
+            managed,
             iso_sockets,
             iso_data_dir,
             server_vars,
@@ -197,53 +223,96 @@ impl Guards {
         &self.iso_data_dir
     }
 
-    /// Record the live server: both markers (plain reads, the same PID), that
-    /// PID alive with a `herdr.exe` image and its start time, and a running
-    /// status from the installed binary whose socket is the live one.
-    pub fn capture_live(&self) -> Result<LiveIdentity, IsolationError> {
-        let read = |p: &Path| {
-            self.os
-                .read_file(p)
-                .map_err(|e| IsolationError::Live(format!("marker {}: {e}", p.display())))
-                .and_then(|t| parse_marker(&t).map_err(|e| IsolationError::Live(e.to_string())))
+    /// Record both live servers ([`LiveServers`]); either may be absent.
+    ///
+    /// The stock slot mirrors the live gate's first steps over [`IsolationOs`]:
+    /// no markers is no server; one marker, an unreadable or malformed one, or
+    /// two naming different PIDs fail closed; a marker whose PID is dead, or
+    /// gone or reused while the server's API pipe is absent, is stale (no
+    /// server); a PID that can't be opened or was reused while the pipe is
+    /// there, or a live PID that is not `herdr.exe`, fails closed. A live stock
+    /// server is then read through the installed binary's `status`, whose
+    /// socket must be the live one; with no installed binary to read it, the
+    /// capture fails closed.
+    ///
+    /// The managed slot reads the managed server's markers and process the same
+    /// way (its image must be the `keitora-herdr.exe` fork) and makes no herdr
+    /// call at all.
+    pub fn capture_live(&self) -> Result<LiveServers, IsolationError> {
+        let stock = match self.marked("stock", &self.live_sockets, is_herdr_image)? {
+            None => None,
+            Some(marked) => {
+                let runner = self
+                    .live_runner
+                    .clone()
+                    .ok_or_else(|| IsolationError::Live(STOCK_UNREADABLE.into()))?;
+                let status = HerdrClient::new(runner, OwnedPanes::new())
+                    .server_up()
+                    .map_err(|e| IsolationError::Live(e.to_string()))?;
+                let socket = status.socket.as_deref().map(normalize_path);
+                if socket != Some(normalize_path(&self.live_sockets.api.to_string_lossy())) {
+                    return Err(IsolationError::Live(
+                        "the live status reports another socket".into(),
+                    ));
+                }
+                Some(LiveIdentity::new(marked, status.version))
+            }
         };
-        let api = read(&self.live_sockets.api)?;
-        let client = read(&self.live_sockets.client)?;
-        if api.pid != client.pid {
-            return Err(IsolationError::Live(format!(
-                "markers disagree: {} vs {}",
-                api.pid, client.pid
-            )));
-        }
-        let facts = self
-            .os
-            .process(api.pid)
-            .ok_or_else(|| IsolationError::Live(format!("pid {} cannot be opened", api.pid)))?;
-        if !facts.alive {
-            return Err(IsolationError::Live(format!("pid {} has exited", api.pid)));
-        }
-        if !is_herdr_image(&facts.image) {
-            return Err(IsolationError::Live(format!(
-                "pid {} is not {HERDR_IMAGE}",
-                api.pid
-            )));
-        }
-        let status = HerdrClient::new(self.live_runner.clone(), OwnedPanes::new())
-            .server_up()
-            .map_err(|e| IsolationError::Live(e.to_string()))?;
-        let socket = status.socket.as_deref().map(normalize_path);
-        if socket != Some(normalize_path(&self.live_sockets.api.to_string_lossy())) {
-            return Err(IsolationError::Live(
-                "the live status reports another socket".into(),
-            ));
-        }
-        Ok(LiveIdentity {
-            api,
-            client,
-            pid: api.pid,
-            image: facts.image,
-            start_time: facts.start_time,
-            version: status.version,
+        let managed = match &self.managed {
+            None => None,
+            Some(m) => self
+                .marked("managed", &m.sockets(), is_fork_image)?
+                .map(|marked| LiveIdentity::new(marked, None)),
+        };
+        Ok(LiveServers { stock, managed })
+    }
+
+    /// A live server by its two markers, through the steps the live gate shares
+    /// ([`marked_server`]): `None` when both markers are missing or are stale (their PID
+    /// dead, or gone or reused while the server's API pipe is absent). Stricter than the
+    /// gate, an unreadable or malformed marker fails closed here before those steps; so does
+    /// one marker alone, two naming different PIDs, a PID that can't be opened (elevated,
+    /// another session's) or was reused while the pipe is there or can't be probed, or a
+    /// process whose image `image_ok` refuses.
+    fn marked(
+        &self,
+        slot: &str,
+        sockets: &SocketPaths,
+        image_ok: fn(&str) -> bool,
+    ) -> Result<Option<MarkedServer>, IsolationError> {
+        let read = |p: &Path| match self.os.read_file(p) {
+            Ok(t) => parse_marker(&t)
+                .map(Some)
+                .map_err(|e| IsolationError::Live(format!("{slot} marker: {e}"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(IsolationError::Live(format!(
+                "{slot} marker {}: {e}",
+                p.display()
+            ))),
+        };
+        let markers = (read(&sockets.api)?, read(&sockets.client)?);
+        let api_pipe = pipe_name(&sockets.api);
+        marked_server(markers, &|pid| self.os.process(pid), &image_ok, &|| {
+            self.os.pipe_probe(&api_pipe)
+        })
+        .map_err(|e| {
+            IsolationError::Live(match e {
+                MarkedRefusal::OneMarker => format!("only one {slot} marker is there"),
+                MarkedRefusal::Disagree { api, client } => {
+                    format!("{slot} markers disagree: {api} vs {client}")
+                }
+                MarkedRefusal::Image { pid, image } => {
+                    format!("the {slot} marker's pid {pid} runs another image ({image})")
+                }
+                MarkedRefusal::ReusedPid { pid } => format!(
+                    "{slot} pid {pid} started after its marker was written (a reused pid) and \
+                     its pipe isn't provably gone"
+                ),
+                MarkedRefusal::Unopenable { pid, probe } => format!(
+                    "{slot} pid {pid} cannot be opened and its pipe isn't provably gone \
+                     ({probe:?})"
+                ),
+            })
         })
     }
 
@@ -265,9 +334,16 @@ impl Guards {
             .unwrap_or_default()
     }
 
+    /// The managed server's own config folder (its markers, config and
+    /// session files), when there is a managed server to protect.
+    pub fn managed_config_dir(&self) -> Option<PathBuf> {
+        self.managed.as_ref().map(ServerPaths::app_dir)
+    }
+
     /// The live state an isolated run must leave alone, read-only: both live
-    /// markers' contents, the live `config.toml`'s hash, and names and
-    /// modified times under `%USERPROFILE%\.herdr\packages`.
+    /// markers' contents, the live `config.toml`'s hash, names and modified
+    /// times under `%USERPROFILE%\.herdr\packages`, and the managed server's
+    /// two markers' contents.
     pub fn shared_state(&self) -> Result<SharedState, IsolationError> {
         let read_opt = |p: &Path| match self.os.read_file(p) {
             Ok(t) => Ok(Some(t)),
@@ -284,11 +360,17 @@ impl Guards {
             SNAPSHOT_MAX_DEPTH,
             SNAPSHOT_MAX_ENTRIES,
         )?;
+        let (managed_api_marker, managed_client_marker) = match &self.managed {
+            Some(m) => (read_opt(&m.api_socket)?, read_opt(&m.client_socket)?),
+            None => (None, None),
+        };
         Ok(SharedState {
             api_marker: read_opt(&self.live_sockets.api)?,
             client_marker: read_opt(&self.live_sockets.client)?,
             config_hash: config.map(|c| fnv1a64(c.as_bytes())),
             packages,
+            managed_api_marker,
+            managed_client_marker,
         })
     }
 
@@ -317,15 +399,15 @@ impl Guards {
         isolated_evidence(&sockets, &data, &self.iso_sockets)
     }
 
-    /// [`live_leaks`] for this run; any leak is an error. Returns how many
-    /// were found (so always 0 on success, but measured).
+    /// [`live_leaks`] for this run over each live config dir (the stock one and
+    /// the managed server's own); any leak is an error. Returns how many were
+    /// found (so always 0 on success, but measured).
     pub fn check_leaks(&self, iso_marker: Option<Marker>) -> Result<usize, IsolationError> {
-        let leaks = live_leaks(
-            self.os.as_ref(),
-            &self.live_config_dir(),
-            &self.run_id(),
-            iso_marker,
-        )?;
+        let run = self.run_id();
+        let mut leaks = Vec::new();
+        for dir in std::iter::once(self.live_config_dir()).chain(self.managed_config_dir()) {
+            leaks.extend(live_leaks(self.os.as_ref(), &dir, &run, iso_marker)?);
+        }
         if leaks.is_empty() {
             Ok(0)
         } else {
@@ -374,23 +456,22 @@ impl Guards {
     }
 
     /// Before start: both isolated pipes absent (probed, never opened), their
-    /// names unlike the live ones, the live image not the isolated binary,
-    /// nothing already running the isolated binary, and no isolated server
-    /// reporting in.
-    pub fn pre_checks(&self, live: &LiveIdentity) -> Result<(), IsolationError> {
-        if normalize_path(&live.image) == self.bin_norm {
-            return Err(IsolationError::Refused(
-                "--herdr-bin is the live server's image".into(),
-            ));
+    /// names unlike the live ones, neither live server's image the isolated
+    /// binary, nothing already running the isolated binary, and no isolated
+    /// server reporting in.
+    pub fn pre_checks(&self, live: &LiveServers) -> Result<(), IsolationError> {
+        for (slot, server) in live.iter() {
+            if server.is_some_and(|s| normalize_path(&s.image) == self.bin_norm) {
+                let whose = if slot == "stock" { "live" } else { slot };
+                return Err(IsolationError::Refused(format!(
+                    "--herdr-bin is the {whose} server's image"
+                )));
+            }
         }
+        let protected = protected_pipes(&self.live_sockets, self.managed.as_ref());
         for name in self.iso_sockets.pipes() {
-            if self
-                .live_sockets
-                .pipes()
-                .iter()
-                .any(|l| same_pipe(l, &name))
-            {
-                return Err(IsolationError::Refused(format!("{name} is a live pipe")));
+            if let Some((what, _)) = protected.iter().find(|(_, p)| same_pipe(p, &name)) {
+                return Err(IsolationError::Refused(format!("{name} is {what}")));
             }
             let probe = self.os.pipe_probe(&name);
             if probe != PipeProbe::Absent {
@@ -476,6 +557,23 @@ impl Guards {
     }
 }
 
+/// The pipes an isolated one must never be, each with what it is: the stock live server's,
+/// then the managed server's (when its paths could be named).
+fn protected_pipes(
+    live: &SocketPaths,
+    managed: Option<&ServerPaths>,
+) -> Vec<(&'static str, String)> {
+    let mut out: Vec<_> = live.pipes().map(|p| ("a live pipe", p)).to_vec();
+    if let Some(m) = managed {
+        out.extend(
+            m.sockets()
+                .pipes()
+                .map(|p| ("the managed server's pipe", p)),
+        );
+    }
+    out
+}
+
 // ---- the running server -----------------------------------------------------
 
 type SharedProcess = Arc<Mutex<Box<dyn ServerProcess>>>;
@@ -531,8 +629,8 @@ pub struct StartReport {
 pub struct IsolatedServer {
     guards: Arc<Guards>,
     process: SharedProcess,
-    /// The live server as recorded before start.
-    pub live: LiveIdentity,
+    /// The live servers as recorded before start.
+    pub live: LiveServers,
     /// The shared state as recorded before start.
     pub shared: SharedState,
     pub pid: u32,
@@ -642,7 +740,7 @@ impl IsolatedServer {
             )));
         }
         let now = g.capture_live()?;
-        let changes = identity_changes(&self.live, &now);
+        let changes = servers_changes(&self.live, &now);
         if !changes.is_empty() {
             return Err(IsolationError::LiveChanged(changes));
         }
@@ -733,8 +831,13 @@ impl IsolatedServer {
         for (pid, parent) in after.parents {
             parents.entry(pid).or_insert(parent);
         }
+        let live_pids: Vec<u32> = self
+            .live
+            .iter()
+            .filter_map(|(_, l)| l.map(LiveIdentity::pid))
+            .collect();
         for pid in after.image_pids {
-            if pid == self.live.pid {
+            if live_pids.contains(&pid) {
                 issues.push(format!(
                     "live pid {pid} runs the isolated binary; not killed"
                 ));
@@ -764,7 +867,7 @@ impl IsolatedServer {
         }
         match g.capture_live() {
             Ok(now) => {
-                let changes = identity_changes(&self.live, &now);
+                let changes = servers_changes(&self.live, &now);
                 report.live_changes = changes.len();
                 if !changes.is_empty() {
                     issues.push(IsolationError::LiveChanged(changes).to_string());
@@ -849,12 +952,18 @@ impl Guards {
     /// Guards over the real OS for `bin` and `home`. The binary is resolved
     /// to its canonical path, the perf root is created under `%TEMP%` and the
     /// home's parent canonicalised, so the comparisons see real paths. The
-    /// live calls use the installed herdr, discovered as the live source does.
+    /// stock live calls use `live_env`, the installed herdr's env as the caller
+    /// discovered it ([`live_herdr_env`](super::live_herdr_env); `None`: none
+    /// installed, so no stock runner, and a live stock server then fails the
+    /// capture). The managed server's paths are the installed app's, from
+    /// the OS's own folders ([`managed_to_protect`]); when they can't be named
+    /// the run is refused.
     #[allow(clippy::disallowed_methods)] // removed when the isolated launcher is deleted
     pub fn for_process(
         bin: PathBuf,
         home: PathBuf,
         server_vars: Vec<(String, OsString)>,
+        live_env: Option<HerdrEnv>,
     ) -> Result<Self, IsolationError> {
         use keitora_live::server::herdr::RealRunner;
         use keitora_terminal::text::strip_verbatim;
@@ -864,8 +973,7 @@ impl Guards {
                 .map_err(|e| IsolationError::Refused(format!("{}: {e}", p.display())))
         };
         let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        let live_env =
-            super::live_herdr_env(&vars).map_err(|e| IsolationError::Live(e.to_string()))?;
+        let managed = managed_to_protect(&keitora_core::run::OsDirs::current())?;
         let profile = keitora_live::server::herdr::lookup(&vars, "USERPROFILE")
             .map(PathBuf::from)
             .ok_or_else(|| IsolationError::Refused("no USERPROFILE".into()))?;
@@ -889,10 +997,15 @@ impl Guards {
         let target = IsolatedTarget::new(bin, home, &vars)
             .map_err(|e| IsolationError::Refused(e.to_string()))?;
         let iso_env = isolated_env(&target, &vars);
-        let live_exe = canon(&live_env.exe).unwrap_or_else(|_| live_env.exe.clone());
+        let live_exe = live_env
+            .as_ref()
+            .map(|e| canon(&e.exe).unwrap_or_else(|_| e.exe.clone()));
+        let live_runner = live_env.map(|e| {
+            Arc::new(keitora_live::server::herdr::LiveReadOnly::over(e)) as Arc<dyn Runner>
+        });
         Self::new(
             Arc::new(RealOs),
-            Arc::new(keitora_live::server::herdr::LiveReadOnly::over(live_env)),
+            live_runner,
             Arc::new(RealRunner {
                 env: iso_env.clone(),
             }),
@@ -905,6 +1018,45 @@ impl Guards {
                 perf_root,
             },
             server_vars,
+            Some(managed),
         )
     }
+}
+
+/// The installed app's managed server, from the OS's own folders `os` alone: the installed
+/// app's Run settings, with its identity ([`keitora_app::boot::identity_args`]), resolved
+/// read-only ([`Guard::Off`](keitora_core::run::Guard): this only reads where the real home
+/// is, never uses it), then the server's paths
+/// ([`installed_server_paths`](keitora_live::server::installed::installed_server_paths)):
+/// the guards need its home and sockets, not a bundled binary beside this one.
+///
+/// No environment variable is consulted: a perf run sets `KEITORA_CONFIG_HOME` and
+/// `KEITORA_DATA_DIR` to temp folders, and a Test-home shell moves `LOCALAPPDATA`,
+/// `USERPROFILE` and the rest, while the server to protect is the one the installed app runs
+/// on the user's own home. Reading none of them, rather than stripping a list of them, means
+/// a new override can't slip through.
+pub fn managed_server_paths(os: &keitora_core::run::OsDirs) -> Result<ServerPaths, String> {
+    use keitora_core::run::{resolve_with, Guard, RunArgs};
+    let args = RunArgs {
+        installed: true,
+        ..keitora_app::boot::identity_args()
+    };
+    let settings =
+        resolve_with(&args, &|_| None, os, &[], Guard::Off).map_err(|e| e.to_string())?;
+    let homes = settings
+        .homes
+        .ok_or_else(|| "the Run settings have no homes".to_string())?;
+    Ok(keitora_live::server::installed::installed_server_paths(
+        &homes,
+    ))
+}
+
+/// The managed server an isolated run must protect ([`managed_server_paths`]); a run whose
+/// managed server can't be named is refused, never run unprotected.
+pub fn managed_to_protect(os: &keitora_core::run::OsDirs) -> Result<ServerPaths, IsolationError> {
+    managed_server_paths(os).map_err(|e| {
+        IsolationError::Refused(format!(
+            "the installed app's managed server can't be named, so it can't be protected: {e}"
+        ))
+    })
 }

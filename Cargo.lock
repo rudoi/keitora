@@ -4631,12 +4631,14 @@ dependencies = [
  "keitora-surfaces",
  "keitora-test-home",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
 name = "keitora-probe"
 version = "0.1.0"
 dependencies = [
+ "keitora-core",
  "keitora-live",
  "keitora-stream",
  "keitora-terminal",

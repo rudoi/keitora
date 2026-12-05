@@ -38,7 +38,7 @@ pub const FORK_IMAGE: &str = "keitora-herdr.exe";
 pub const FORK_APP_DIR: &str = "keitora-herdr";
 
 /// 100 ns intervals between 1601-01-01 and 1970-01-01.
-pub(crate) const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+pub const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 
 /// `ft` (a `FILETIME`) as nanoseconds since the Unix epoch.
 pub(crate) fn filetime_unix_nanos(ft: u64) -> u128 {

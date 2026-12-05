@@ -24,6 +24,8 @@ keitora-core = { path = "../../crates/keitora-core" }
 
 [dev-dependencies]
 keitora-surfaces = { path = "../../crates/keitora-surfaces" }
+# Scratch run folders for the log scrubbing test.
+tempfile = "3"
 
 [lints]
 workspace = true

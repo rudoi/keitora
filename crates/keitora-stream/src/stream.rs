@@ -16,6 +16,7 @@ use crate::wire::{
 use crate::wire::{HISTORY_CHUNK_ROWS_MAX, HISTORY_ROWS_MAX};
 use crate::{lock, wait_while};
 use crate::{EndReason, Out, PaneId, Pump, Screen, SendError, Size, StreamDiagnostics, Wake};
+use keitora_probe_counters::{Global, Hist, Probe};
 
 /// Bytes one `pump` feeds at most.
 pub(crate) const PUMP_BUDGET: usize = 256 * 1024;
@@ -542,6 +543,20 @@ impl Shared {
         lock(&self.state)
     }
 
+    /// [`Shared::lock`], recording how long the lock took into `probe` as `hist`. The clock
+    /// is read only when the probe records (never in a build without counters).
+    #[inline(always)]
+    fn lock_timed<P: Probe>(&self, probe: &P, hist: Hist) -> MutexGuard<'_, State> {
+        if !P::ACTIVE {
+            return self.lock();
+        }
+        let asked = Instant::now();
+        let st = self.lock();
+        let waited = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
+        probe.record_us(hist, waited);
+        st
+    }
+
     fn wake(&self) {
         if !self.wake_pending.swap(true, Ordering::AcqRel) {
             (self.wake)();
@@ -723,6 +738,11 @@ impl Reader {
     }
 
     fn run_link(&self, link: &dyn Link) -> LinkOutcome {
+        self.run_link_probed(link, &Global)
+    }
+
+    /// [`Reader::run_link`], recording each message's wait for the shared state into `probe`.
+    fn run_link_probed<P: Probe>(&self, link: &dyn Link, probe: &P) -> LinkOutcome {
         let mut snapshot_at = None;
         loop {
             let msg = match link.recv() {
@@ -737,7 +757,9 @@ impl Reader {
                     };
                 }
             };
-            let mut st = self.shared.lock();
+            // One received message: the lock and its apply, not the idle wait in `recv`.
+            keitora_probe_counters::zone!("keitora.stream_reader_msg");
+            let mut st = self.shared.lock_timed(probe, Hist::StreamReaderLockWait);
             if st.shutdown {
                 return LinkOutcome::Finished;
             }
@@ -1033,7 +1055,12 @@ impl ByteStream {
     /// work: written on the calling thread when the transport takes it at once,
     /// else on the writer lane, always in order.
     pub fn send(&self, out: Out) -> Result<(), SendError> {
-        let mut st = self.shared.lock();
+        self.send_probed(out, &Global)
+    }
+
+    /// [`ByteStream::send`], recording its wait for the shared state into `probe`.
+    fn send_probed<P: Probe>(&self, out: Out, probe: &P) -> Result<(), SendError> {
+        let mut st = self.shared.lock_timed(probe, Hist::StreamSendLockWait);
         if self.ended.is_some() || st.ended {
             return Err(SendError::Ended);
         }
@@ -1288,5 +1315,68 @@ mod tests {
     fn size_clamps_to_one_cell() {
         assert_eq!(Size::new(0, 0), Size { cols: 1, rows: 1 });
         assert_eq!(Size::new(80, 24), Size { cols: 80, rows: 24 });
+    }
+
+    // Every send takes the shared state once, and that wait is recorded, even for a send
+    // that turns out to be a no-op.
+    #[test]
+    fn send_records_its_lock_wait_when_probing() {
+        let server = crate::MemServer::new(Size::new(80, 24));
+        let stream = ByteStream::connect(
+            server.port(),
+            PaneId("p".into()),
+            Size::new(80, 24),
+            0,
+            Arc::new(|| {}),
+        );
+        let reg = keitora_probe_counters::Registry::new();
+        stream.send_probed(Out::Input(b"a".to_vec()), &reg).unwrap();
+        stream.send_probed(Out::Input(Vec::new()), &reg).unwrap();
+        let wait = reg.hist(Hist::StreamSendLockWait);
+        assert_eq!(wait.n, 2);
+        assert_eq!(
+            reg.hist(Hist::StreamReaderLockWait).n,
+            0,
+            "only the send side"
+        );
+    }
+
+    // The reader takes the shared state once per received message, its last one included,
+    // and records each wait.
+    #[test]
+    fn the_reader_records_its_lock_wait_per_message() {
+        let server = crate::MemServer::new(Size::new(80, 24));
+        let (st, _lane) = state_with_lane();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(st),
+            stop: Condvar::new(),
+            wake: Arc::new(|| {}),
+            wake_pending: AtomicBool::new(false),
+        });
+        let pane = PaneId("p".into());
+        let reader = Reader {
+            shared,
+            port: server.port(),
+            pane: pane.clone(),
+            history_rows: 0,
+            sleeper: None,
+        };
+        // Queued before the reader runs: the Snapshot, two writes and the exit, so the
+        // run returns on its own with every message delivered.
+        let link = server.port().open(&pane, Size::new(80, 24), 0).unwrap();
+        server.push(b"one");
+        server.push(b"two");
+        server.exit();
+        let reg = keitora_probe_counters::Registry::new();
+        assert!(matches!(
+            reader.run_link_probed(&*link, &reg),
+            LinkOutcome::Finished
+        ));
+        assert_eq!(reg.hist(Hist::StreamReaderLockWait).n, 4);
+        assert_eq!(
+            reg.hist(Hist::StreamSendLockWait).n,
+            0,
+            "only the reader side"
+        );
     }
 }

@@ -23,6 +23,10 @@ const FORK_BIN: &str = r"D:\scratch\herdr-build\target-stream\release\keitora-he
 const LIVE_EXE: &str =
     r"C:\Users\x\.herdr\packages\standalone\releases\0.9.5-x86_64-pc-windows-msvc\herdr.exe";
 const LIVE_PID: u32 = 4242;
+/// The app's managed keitora-herdr server.
+const MANAGED_PID: u32 = 5151;
+const MANAGED_HOME: &str = r"C:\Users\x\AppData\Local\com.keitora.dispatch\live-herdr\herdr";
+const MANAGED_EXE: &str = r"C:\Program Files\Keitora\herdr\keitora-herdr.exe";
 const CHILD_PID: u32 = 7000;
 const CHILD_START: u64 = 100;
 
@@ -46,6 +50,21 @@ fn live_config() -> PathBuf {
 
 fn packages() -> PathBuf {
     PathBuf::from(PROFILE).join(".herdr").join("packages")
+}
+
+/// The managed server's paths, as the app's Run settings name them.
+fn managed_paths() -> ServerPaths {
+    ServerPaths::new(&keitora_core::run::ServerSettings::for_tests(
+        MANAGED_EXE.into(),
+        MANAGED_HOME.into(),
+    ))
+}
+
+/// A managed server whose paths are `edit`ed from the default ones.
+fn managed_with(edit: impl FnOnce(&mut ServerPaths)) -> ServerPaths {
+    let mut paths = managed_paths();
+    edit(&mut paths);
+    paths
 }
 
 fn file(name: &str, len: u64) -> EntryFacts {
@@ -153,6 +172,48 @@ struct FakeOs {
     fork: bool,
     /// Write the log here instead of where the build writes it.
     log_dir_override: Option<PathBuf>,
+    /// What happens to the managed server when the isolated one is spawned.
+    managed_on_spawn: Option<ManagedChange>,
+    /// Directories whose listing fails with this error (anything but a plain miss).
+    list_errors: Mutex<HashMap<PathBuf, io::ErrorKind>>,
+}
+
+/// A managed server's change during a run.
+#[derive(Clone, Copy, Debug)]
+enum ManagedChange {
+    /// Same PID, a new start time (a restart onto a reused PID).
+    Restart,
+    /// It starts: markers and a process show up.
+    Appear,
+    /// It ends: its markers are removed.
+    Go,
+}
+
+/// The managed server's markers and process, written into `os`.
+fn put_managed(os: &FakeOs) {
+    let m = managed_paths();
+    {
+        let mut f = os.files.lock().unwrap();
+        f.insert(m.api_socket.clone(), format!("{MANAGED_PID}:888"));
+        f.insert(m.client_socket.clone(), format!("{MANAGED_PID}:888"));
+    }
+    os.processes.lock().unwrap().insert(
+        MANAGED_PID,
+        ProcessFacts {
+            alive: true,
+            image: MANAGED_EXE.into(),
+            start_time: 7,
+            uid: None,
+        },
+    );
+    os.dirs.lock().unwrap().insert(
+        m.app_dir(),
+        vec![
+            file("herdr.sock", 25),
+            file("herdr-client.sock", 25),
+            file("config.toml", 40),
+        ],
+    );
 }
 
 impl FakeOs {
@@ -188,6 +249,9 @@ impl IsolationOs for FakeOs {
         Ok(self.home_state.lock().unwrap().unwrap_or(DirState::Missing))
     }
     fn list_dir(&self, path: &Path) -> io::Result<Vec<EntryFacts>> {
+        if let Some(kind) = self.list_errors.lock().unwrap().get(path) {
+            return Err(io::Error::from(*kind));
+        }
         self.dirs
             .lock()
             .unwrap()
@@ -258,6 +322,21 @@ impl IsolationOs for FakeOs {
                 p.start_time += 1;
             }
         }
+        match self.managed_on_spawn {
+            Some(ManagedChange::Restart) => {
+                if let Some(p) = self.processes.lock().unwrap().get_mut(&MANAGED_PID) {
+                    p.start_time += 1;
+                }
+            }
+            Some(ManagedChange::Appear) => put_managed(self),
+            Some(ManagedChange::Go) => {
+                let m = managed_paths();
+                let mut f = self.files.lock().unwrap();
+                f.remove(&m.api_socket);
+                f.remove(&m.client_socket);
+            }
+            None => {}
+        }
         if let Some((a, c)) = *self.spawn_markers.lock().unwrap() {
             let iso = SocketPaths::isolated(&iso_env()).unwrap();
             let socket_dir = iso.api.parent().unwrap().to_path_buf();
@@ -322,7 +401,7 @@ fn paths() -> LivePaths {
     LivePaths {
         profile: PROFILE.into(),
         keitora_home: kh(),
-        live_exe: LIVE_EXE.into(),
+        live_exe: Some(LIVE_EXE.into()),
         perf_root: PERF.into(),
     }
 }
@@ -346,6 +425,10 @@ struct World {
     os: Arc<FakeOs>,
     live: Arc<FakeRunner>,
     iso: Arc<FakeRunner>,
+    /// The managed server the guards protect (`None`: none could be named).
+    managed: Option<ServerPaths>,
+    /// Whether a stock herdr is installed to read the stock server with.
+    stock_runner: bool,
 }
 
 impl World {
@@ -392,7 +475,39 @@ impl World {
             os: Arc::new(os),
             live: Arc::new(FakeRunner::default()),
             iso: Arc::new(FakeRunner::default()),
+            managed: None,
+            stock_runner: true,
         }
+    }
+
+    /// The world with the app's managed server running (markers, a fork-image process,
+    /// its config folder) and protected by the guards.
+    fn with_managed(mut self) -> Self {
+        put_managed(&self.os);
+        self.managed = Some(managed_paths());
+        self
+    }
+
+    /// The world with no stock herdr at all: no installed binary, no markers, no stock
+    /// config folder or packages.
+    fn without_stock(mut self) -> Self {
+        let live = SocketPaths::live(&kh());
+        {
+            let mut f = self.os.files.lock().unwrap();
+            f.remove(&live.api);
+            f.remove(&live.client);
+            f.remove(&live_config().join("config.toml"));
+        }
+        {
+            let mut d = self.os.dirs.lock().unwrap();
+            d.remove(&live_config());
+            d.remove(&live_config().join("session-snapshots"));
+            d.remove(&packages());
+            d.remove(&packages().join("standalone"));
+        }
+        self.os.processes.lock().unwrap().remove(&LIVE_PID);
+        self.stock_runner = false;
+        self
     }
 
     fn guards(&self) -> Result<Guards, IsolationError> {
@@ -408,12 +523,14 @@ impl World {
     ) -> Result<Guards, IsolationError> {
         let mut g = Guards::new(
             self.os.clone(),
-            self.live.clone(),
+            self.stock_runner
+                .then(|| self.live.clone() as Arc<dyn Runner>),
             self.iso.clone(),
             target,
             &env,
             paths,
             server_vars,
+            self.managed.clone(),
         )?;
         g.timing = Timing {
             marker_wait: Duration::from_millis(20),
@@ -441,7 +558,6 @@ fn identity_comparison_covers_start_time_and_markers() {
     let base = LiveIdentity {
         api: Marker { pid: 1, nanos: 10 },
         client: Marker { pid: 1, nanos: 11 },
-        pid: 1,
         image: LIVE_EXE.into(),
         start_time: 100,
         version: Some("0.9.5".into()),
@@ -461,10 +577,19 @@ fn identity_comparison_covers_start_time_and_markers() {
         vec!["api marker changed"]
     );
     let mut other = base.clone();
-    other.pid = 2;
+    other.api.pid = 2;
     other.client.pid = 2;
     other.version = None;
-    assert_eq!(identity_changes(&base, &other).len(), 3);
+    // The PID is the markers': both markers changed, and the version.
+    assert_eq!(
+        identity_changes(&base, &other),
+        vec![
+            "pid 1 -> 2",
+            "api marker changed",
+            "client marker changed",
+            "version Some(\"0.9.5\") -> None"
+        ]
+    );
 }
 
 #[test]
@@ -631,8 +756,10 @@ fn guards_refuse_a_mismatched_env_and_bad_server_vars() {
 fn capture_live_reads_markers_process_and_status() {
     let w = World::new();
     w.live.push_json(&live_status());
-    let id = w.guards().unwrap().capture_live().unwrap();
-    assert_eq!(id.pid, LIVE_PID);
+    let servers = w.guards().unwrap().capture_live().unwrap();
+    assert_eq!(servers.managed, None);
+    let id = servers.stock.unwrap();
+    assert_eq!(id.pid(), LIVE_PID);
     assert_eq!(id.start_time, 5);
     assert_eq!(id.version.as_deref(), Some("0.9.5"));
     assert_eq!(w.live.calls(), vec![vec!["status", "server", "--json"]]);
@@ -644,29 +771,28 @@ fn capture_live_reads_markers_process_and_status() {
 fn capture_live_refuses_bad_markers_processes_and_status() {
     type Breaker = Box<dyn Fn(&World)>;
     let cases: Vec<Breaker> = vec![
+        // Only one marker.
         Box::new(|w| {
             w.os.files
                 .lock()
                 .unwrap()
                 .remove(&SocketPaths::live(&kh()).client);
         }),
+        // Markers naming different PIDs.
         Box::new(|w| {
             w.os.files
                 .lock()
                 .unwrap()
                 .insert(SocketPaths::live(&kh()).client, "1:1".into());
         }),
+        // A malformed marker.
         Box::new(|w| {
-            w.os.processes.lock().unwrap().clear();
-        }),
-        Box::new(|w| {
-            w.os.processes
+            w.os.files
                 .lock()
                 .unwrap()
-                .get_mut(&LIVE_PID)
-                .unwrap()
-                .alive = false;
+                .insert(SocketPaths::live(&kh()).api, "not a marker".into());
         }),
+        // Another image behind the marker.
         Box::new(|w| {
             w.os.processes
                 .lock()
@@ -674,6 +800,17 @@ fn capture_live_refuses_bad_markers_processes_and_status() {
                 .get_mut(&LIVE_PID)
                 .unwrap()
                 .image = r"C:\Windows\notepad.exe".into();
+        }),
+        // A process started after its marker was written (a reused PID) while the live
+        // pipe is there.
+        Box::new(|w| {
+            set_pipe(w, &SocketPaths::live(&kh()).api, PipeProbe::Present);
+            w.os.processes
+                .lock()
+                .unwrap()
+                .get_mut(&LIVE_PID)
+                .unwrap()
+                .start_time = FILETIME_UNIX_EPOCH + 1_000;
         }),
     ];
     for (i, break_it) in cases.iter().enumerate() {
@@ -688,6 +825,28 @@ fn capture_live_refuses_bad_markers_processes_and_status() {
             "case {i}"
         );
     }
+    // A marker whose PID has exited, or can't be read while the live pipe is absent, is
+    // stale: no stock server, and no herdr call.
+    let stale: Vec<Breaker> = vec![
+        Box::new(|w| {
+            w.os.processes.lock().unwrap().clear();
+        }),
+        Box::new(|w| {
+            w.os.processes
+                .lock()
+                .unwrap()
+                .get_mut(&LIVE_PID)
+                .unwrap()
+                .alive = false;
+        }),
+    ];
+    for (i, break_it) in stale.iter().enumerate() {
+        let w = World::new();
+        break_it(&w);
+        let servers = w.guards().unwrap().capture_live().unwrap();
+        assert_eq!(servers.stock, None, "stale case {i}");
+        assert!(w.live.calls().is_empty(), "stale case {i}");
+    }
     // Not running, and running on another socket.
     let w = World::new();
     w.live.push_json(r#"{"running":false}"#);
@@ -696,6 +855,88 @@ fn capture_live_refuses_bad_markers_processes_and_status() {
     let g = w.guards().unwrap();
     assert!(matches!(g.capture_live(), Err(IsolationError::Live(_))));
     assert!(matches!(g.capture_live(), Err(IsolationError::Live(_))));
+}
+
+/// What a probe of the pipe `socket` is served on says in `w`.
+fn set_pipe(w: &World, socket: &Path, probe: PipeProbe) {
+    w.os.pipes.lock().unwrap().insert(pipe_name(socket), probe);
+}
+
+/// The slot's marker PID made unreadable (`None` from the process seam), or reused by
+/// another program (started after its marker, another image).
+#[derive(Clone, Copy, Debug)]
+enum Leftover {
+    Unopenable,
+    Reused,
+}
+
+fn spoil_pid(w: &World, pid: u32, how: Leftover) {
+    let mut procs = w.os.processes.lock().unwrap();
+    match how {
+        Leftover::Unopenable => {
+            procs.remove(&pid);
+        }
+        Leftover::Reused => {
+            let p = procs.get_mut(&pid).unwrap();
+            p.start_time = FILETIME_UNIX_EPOCH + 1_000_000_000;
+            p.image = r"C:\x\notepad.exe".into();
+        }
+    }
+}
+
+// A marker PID that can't be opened (an elevated server, another session's) is not taken
+// for a dead one: the server's API pipe decides. Present or unprobeable refuses; absent is
+// a stale marker. A reused PID is judged the same way, before its image.
+#[test]
+fn an_unreadable_or_reused_stock_pid_is_stale_only_while_its_pipe_is_absent() {
+    let api = SocketPaths::live(&kh()).api;
+    for how in [Leftover::Unopenable, Leftover::Reused] {
+        for probe in [PipeProbe::Present, PipeProbe::Other(5)] {
+            let w = World::new();
+            spoil_pid(&w, LIVE_PID, how);
+            set_pipe(&w, &api, probe);
+            let g = Arc::new(w.guards().unwrap());
+            let e = g.capture_live().expect_err("refused");
+            let IsolationError::Live(m) = &e else {
+                panic!("{how:?} {probe:?}: {e:?}");
+            };
+            assert!(m.contains(&LIVE_PID.to_string()), "{how:?} {probe:?}: {m}");
+            if matches!(how, Leftover::Unopenable) {
+                assert!(m.contains("cannot be opened"), "{m}");
+            }
+            assert!(matches!(g.start(), Err(IsolationError::Live(_))));
+            assert!(w.os.spawned.lock().unwrap().is_empty());
+            assert!(w.live.calls().is_empty(), "{how:?} {probe:?}");
+        }
+        let w = World::new();
+        spoil_pid(&w, LIVE_PID, how);
+        set_pipe(&w, &api, PipeProbe::Absent);
+        let servers = w.guards().unwrap().capture_live().unwrap();
+        assert_eq!(servers.stock, None, "{how:?}");
+        assert!(w.live.calls().is_empty(), "{how:?}");
+    }
+}
+
+#[test]
+fn an_unreadable_or_reused_managed_pid_is_stale_only_while_its_pipe_is_absent() {
+    let api = managed_paths().api_socket;
+    for how in [Leftover::Unopenable, Leftover::Reused] {
+        let w = World::new().with_managed();
+        spoil_pid(&w, MANAGED_PID, how);
+        set_pipe(&w, &api, PipeProbe::Present);
+        w.live.push_json(&live_status());
+        let e = w.guards().unwrap().capture_live().expect_err("refused");
+        assert!(
+            matches!(&e, IsolationError::Live(m) if m.contains("managed") && m.contains(&MANAGED_PID.to_string())),
+            "{how:?}: {e:?}"
+        );
+        let w = World::new().with_managed();
+        spoil_pid(&w, MANAGED_PID, how);
+        w.live.push_json(&live_status());
+        let servers = w.guards().unwrap().capture_live().unwrap();
+        assert_eq!(servers.managed, None, "{how:?}");
+        assert!(servers.stock.is_some(), "{how:?}");
+    }
 }
 
 #[test]
@@ -810,10 +1051,29 @@ fn pre_checks_need_absent_pipes_and_no_isolated_server() {
     ));
     // The live image being the isolated binary is refused outright.
     let mut odd = live.clone();
-    odd.image = BIN.to_lowercase();
+    odd.stock.as_mut().unwrap().image = BIN.to_lowercase();
     assert!(matches!(
         g.pre_checks(&odd),
         Err(IsolationError::Refused(_))
+    ));
+    // So is the managed server's image.
+    let mut odd = live.clone();
+    odd.managed = Some(LiveIdentity {
+        api: Marker {
+            pid: MANAGED_PID,
+            nanos: 888,
+        },
+        client: Marker {
+            pid: MANAGED_PID,
+            nanos: 888,
+        },
+        image: BIN.to_uppercase(),
+        start_time: 7,
+        version: None,
+    });
+    assert!(matches!(
+        g.pre_checks(&odd),
+        Err(IsolationError::Refused(m)) if m.contains("managed")
     ));
 }
 
@@ -852,7 +1112,8 @@ fn start_verify_and_teardown_happy_path() {
     );
     let server = g.start().unwrap();
     assert_eq!(server.pid, CHILD_PID);
-    assert_eq!(server.live.pid, LIVE_PID);
+    assert_eq!(server.live.stock.as_ref().map(|l| l.pid()), Some(LIVE_PID));
+    assert_eq!(server.live.managed, None);
     // The server was spawned with the isolated socket and the knob, and
     // without the inherited live socket.
     let spawned = w.os.spawned.lock().unwrap().clone();
@@ -962,10 +1223,15 @@ fn a_live_restart_during_start_aborts() {
     let err = g.start().err().unwrap();
     match err {
         IsolationError::Aborted { cause, teardown } => {
-            assert!(matches!(*cause, IsolationError::LiveChanged(_)), "{cause}");
+            match &*cause {
+                IsolationError::LiveChanged(c) => {
+                    assert_eq!(c, &vec!["stock: start time 5 -> 6".to_string()])
+                }
+                other => panic!("{other}"),
+            }
             // The teardown re-check sees the change too.
             assert!(
-                teardown.iter().any(|t| t.contains("start time")),
+                teardown.iter().any(|t| t.contains("stock: start time")),
                 "{teardown:?}"
             );
         }
@@ -1317,11 +1583,6 @@ fn leaks_are_run_ids_or_the_isolated_marker_in_the_live_config_dir() {
         .filter(|e| e.name == "stray.sock")
         .for_each(|e| e.len = Some(LEAK_READ_MAX + 1));
     assert_eq!(check().unwrap().len(), 1);
-    // A missing live config dir fails closed.
-    assert!(matches!(
-        live_leaks(w.os.as_ref(), Path::new(r"C:\none"), RUN, None),
-        Err(IsolationError::Snapshot(_))
-    ));
 }
 
 // The whole protocol with the fork as the isolated binary: it starts, its
@@ -1342,7 +1603,7 @@ fn the_fork_starts_verifies_and_tears_down() {
         server.start_report.as_ref().unwrap().evidence,
         vec!["herdr.sock", "herdr-client.sock", SERVER_LOG]
     );
-    assert_eq!(server.live.image, LIVE_EXE);
+    assert_eq!(server.live.stock.as_ref().unwrap().image, LIVE_EXE);
     w.live.push_json(&live_status());
     let report = server.teardown().unwrap();
     assert_eq!(
@@ -1377,19 +1638,20 @@ fn a_fork_with_its_log_in_the_stock_place_aborts() {
     assert!(w.os.proc_state.lock().unwrap().terminated);
 }
 
-// With the fork isolated, a live server that runs the fork's image is still
-// refused: accepting the fork on the isolated side never widens the live
-// identity.
+// Each live slot takes only its own build: a stock marker whose process runs the fork's
+// image fails closed, and so does a managed marker whose process runs a stock herdr.
+// Accepting the fork on the isolated side never widens either live identity.
 #[test]
-fn the_live_server_must_stay_stock_herdr_with_a_fork_isolated() {
-    let mut w = World::new();
+fn a_stock_marker_must_name_stock_herdr_and_a_managed_marker_the_fork() {
+    let mut w = World::new().with_managed();
     Arc::get_mut(&mut w.os).unwrap().fork = true;
     let fork = target_for(FORK_BIN);
     let g = w
         .guards_with(fork.clone(), iso_env_for(&fork), paths(), vec![])
         .unwrap();
     w.live.push_json(&live_status());
-    assert!(g.capture_live().is_ok());
+    let servers = g.capture_live().unwrap();
+    assert!(servers.stock.is_some() && servers.managed.is_some());
     let live_fork = PathBuf::from(PROFILE)
         .join(".herdr")
         .join("bin")
@@ -1402,6 +1664,20 @@ fn the_live_server_must_stay_stock_herdr_with_a_fork_isolated() {
         .image = live_fork.to_string_lossy().into_owned();
     w.live.push_json(&live_status());
     assert!(matches!(g.capture_live(), Err(IsolationError::Live(_))));
+
+    let w = World::new().with_managed();
+    let g = w.guards().unwrap();
+    w.os.processes
+        .lock()
+        .unwrap()
+        .get_mut(&MANAGED_PID)
+        .unwrap()
+        .image = LIVE_EXE.into();
+    w.live.push_json(&live_status());
+    assert!(matches!(
+        g.capture_live(),
+        Err(IsolationError::Live(m)) if m.contains("managed")
+    ));
 }
 
 #[test]
@@ -1472,4 +1748,545 @@ fn an_isolated_server_reports_its_job_s_cpu() {
     let server = Arc::new(w.guards().unwrap()).start().unwrap();
     w.os.proc_state.lock().unwrap().cpu = b;
     assert_eq!(server.cpu().unwrap(), b);
+}
+
+// ---- two optional live servers ----
+
+// With no stock herdr installed or running there is no stock server to read: nothing calls
+// a stock binary, and a whole run starts and tears down clean.
+#[test]
+fn a_world_with_no_stock_herdr_captures_no_stock_server() {
+    let w = World::new().without_stock();
+    let g = w.guards().unwrap();
+    assert_eq!(g.capture_live().unwrap(), LiveServers::default());
+    assert!(w.live.calls().is_empty());
+
+    let w = World::new().without_stock();
+    w.iso.push_json(&iso_status(false, None));
+    w.iso.push_json(&iso_status(true, Some(false)));
+    let server = Arc::new(w.guards().unwrap()).start().unwrap();
+    assert_eq!(server.live, LiveServers::default());
+    let report = server.teardown().unwrap();
+    assert_eq!(
+        (
+            report.live_changes,
+            report.shared_state_changes,
+            report.live_leaks
+        ),
+        (0, 0, 0)
+    );
+    assert!(w.live.calls().is_empty());
+}
+
+// The session's stock pane list follows the guards' own capture, taken after the start: a
+// stock server they recorded gets its pane list read; none recorded gets no call at all,
+// whatever else is installed; a recorded one with no binary to read it fails closed.
+#[test]
+fn the_stock_pane_list_follows_the_guards_capture() {
+    let w = World::new();
+    w.script_happy_start();
+    let server = Arc::new(w.guards().unwrap()).start().unwrap();
+    let stock = server.live.stock.clone();
+    assert!(stock.is_some());
+    w.live.push_json(
+        r#"{"result":{"panes":[{"workspace_id":"w1","pane_id":"p1","terminal_id":"t1","cwd":"D:\\repos\\proj"}]}}"#,
+    );
+    let runner = Some(w.live.clone() as Arc<dyn Runner>);
+    let (_, panes) = stock_panes(stock.as_ref(), runner).unwrap().unwrap();
+    assert_eq!(panes.len(), 1);
+    assert_eq!(w.live.calls().last().unwrap(), &vec!["pane", "list"]);
+    assert!(matches!(
+        stock_panes(stock.as_ref(), None),
+        Err(IsolationError::Live(m)) if m == STOCK_UNREADABLE
+    ));
+    w.live.push_json(&live_status());
+    server.teardown().unwrap();
+
+    let w = World::new().without_stock();
+    w.iso.push_json(&iso_status(false, None));
+    w.iso.push_json(&iso_status(true, Some(false)));
+    let server = Arc::new(w.guards().unwrap()).start().unwrap();
+    let runner = Some(w.live.clone() as Arc<dyn Runner>);
+    assert!(stock_panes(server.live.stock.as_ref(), runner)
+        .unwrap()
+        .is_none());
+    assert!(w.live.calls().is_empty());
+    server.teardown().unwrap();
+}
+
+// Stock markers naming a live herdr.exe with no installed binary to read it: fail closed,
+// before anything is spawned.
+#[test]
+fn stock_markers_with_no_herdr_binary_fail_closed() {
+    let mut w = World::new();
+    w.stock_runner = false;
+    let g = w.guards().unwrap();
+    assert!(matches!(
+        g.capture_live(),
+        Err(IsolationError::Live(m)) if m.contains("no herdr binary")
+    ));
+    assert!(matches!(Arc::new(g).start(), Err(IsolationError::Live(_))));
+    assert!(w.os.spawned.lock().unwrap().is_empty());
+    assert!(w.iso.calls().is_empty());
+}
+
+// The managed server is known from its markers and its process alone: no herdr call is
+// ever made for it, with or without a stock server beside it.
+#[test]
+fn a_managed_server_is_recorded_from_markers_and_process_only() {
+    let w = World::new().with_managed();
+    w.live.push_json(&live_status());
+    let servers = w.guards().unwrap().capture_live().unwrap();
+    let m = servers.managed.unwrap();
+    assert_eq!(m.pid(), MANAGED_PID);
+    assert_eq!(m.image, MANAGED_EXE);
+    assert_eq!(m.start_time, 7);
+    assert_eq!(m.version, None);
+    assert_eq!(
+        m.api,
+        Marker {
+            pid: MANAGED_PID,
+            nanos: 888
+        }
+    );
+    // The one live call is the stock server's status.
+    assert_eq!(w.live.calls(), vec![vec!["status", "server", "--json"]]);
+    assert!(w.iso.calls().is_empty());
+
+    let w = World::new().without_stock().with_managed();
+    let servers = w.guards().unwrap().capture_live().unwrap();
+    assert_eq!(servers.stock, None);
+    assert_eq!(servers.managed.map(|m| m.pid()), Some(MANAGED_PID));
+    assert!(w.live.calls().is_empty());
+
+    // Its markers' rules are the stock ones: stale is none, doubtful fails closed.
+    let w = World::new().without_stock().with_managed();
+    w.os.processes
+        .lock()
+        .unwrap()
+        .get_mut(&MANAGED_PID)
+        .unwrap()
+        .alive = false;
+    assert_eq!(w.guards().unwrap().capture_live().unwrap().managed, None);
+    type Breaker = Box<dyn Fn(&World)>;
+    let cases: Vec<Breaker> = vec![
+        Box::new(|w| {
+            w.os.files
+                .lock()
+                .unwrap()
+                .remove(&managed_paths().client_socket);
+        }),
+        Box::new(|w| {
+            w.os.files
+                .lock()
+                .unwrap()
+                .insert(managed_paths().client_socket, "1:888".into());
+        }),
+        // A reused PID while the managed pipe is there.
+        Box::new(|w| {
+            set_pipe(w, &managed_paths().api_socket, PipeProbe::Present);
+            w.os.processes
+                .lock()
+                .unwrap()
+                .get_mut(&MANAGED_PID)
+                .unwrap()
+                .start_time = FILETIME_UNIX_EPOCH + 1_000;
+        }),
+    ];
+    for (i, break_it) in cases.iter().enumerate() {
+        let w = World::new().without_stock().with_managed();
+        break_it(&w);
+        assert!(
+            matches!(
+                w.guards().unwrap().capture_live(),
+                Err(IsolationError::Live(_))
+            ),
+            "case {i}"
+        );
+    }
+}
+
+// A managed server that restarts, starts or ends while the private server starts is a
+// change: the start aborts, and its teardown sees the change too.
+#[test]
+fn a_managed_server_that_restarts_or_appears_or_goes_fails_verify_and_teardown() {
+    for (change, want) in [
+        (ManagedChange::Restart, "managed: start time 7 -> 8"),
+        (ManagedChange::Appear, "managed: appeared during the run"),
+        (ManagedChange::Go, "managed: gone"),
+    ] {
+        let mut w = World::new();
+        Arc::get_mut(&mut w.os).unwrap().managed_on_spawn = Some(change);
+        w = match change {
+            // Not running at the start, but protected.
+            ManagedChange::Appear => {
+                w.managed = Some(managed_paths());
+                w
+            }
+            _ => w.with_managed(),
+        };
+        w.script_happy_start();
+        w.live.push_json(&live_status()); // teardown's live re-check
+        let err = Arc::new(w.guards().unwrap()).start().err().unwrap();
+        match err {
+            IsolationError::Aborted { cause, teardown } => {
+                match &*cause {
+                    IsolationError::LiveChanged(c) => {
+                        assert!(c.iter().any(|l| l == want), "{change:?}: {c:?}")
+                    }
+                    other => panic!("{change:?}: {other}"),
+                }
+                assert!(
+                    teardown.iter().any(|t| t.contains(want)),
+                    "{change:?}: {teardown:?}"
+                );
+            }
+            e => panic!("{change:?}: {e}"),
+        }
+        assert!(w.os.proc_state.lock().unwrap().terminated, "{change:?}");
+    }
+}
+
+#[test]
+fn servers_changes_names_the_slot() {
+    let id = |pid: u32, start_time: u64| LiveIdentity {
+        api: Marker { pid, nanos: 10 },
+        client: Marker { pid, nanos: 10 },
+        image: LIVE_EXE.into(),
+        start_time,
+        version: None,
+    };
+    let none = LiveServers::default();
+    assert!(servers_changes(&none, &none).is_empty());
+    let both = LiveServers {
+        stock: Some(id(1, 5)),
+        managed: Some(id(2, 7)),
+    };
+    assert!(servers_changes(&both, &both.clone()).is_empty());
+    let mut restarted = both.clone();
+    restarted.managed = Some(id(2, 8));
+    assert_eq!(
+        servers_changes(&both, &restarted),
+        vec!["managed: start time 7 -> 8"]
+    );
+    let mut stock_moved = both.clone();
+    stock_moved.stock = Some(id(3, 5));
+    let c = servers_changes(&both, &stock_moved);
+    assert!(
+        !c.is_empty() && c.iter().all(|l| l.starts_with("stock: ")),
+        "{c:?}"
+    );
+    assert_eq!(
+        servers_changes(&none, &both),
+        vec![
+            "stock: appeared during the run",
+            "managed: appeared during the run"
+        ]
+    );
+    assert_eq!(
+        servers_changes(&both, &none),
+        vec!["stock: gone", "managed: gone"]
+    );
+}
+
+#[test]
+fn an_isolated_pipe_equal_to_the_managed_pipe_is_refused() {
+    let iso = SocketPaths::isolated(&iso_env()).unwrap();
+    for m in [
+        managed_with(|p| p.api_socket = iso.api.clone()),
+        // Pipe names are case-insensitive.
+        managed_with(|p| {
+            p.client_socket = PathBuf::from(iso.client.to_string_lossy().to_uppercase())
+        }),
+        managed_with(|p| p.api_socket = iso.client.clone()),
+    ] {
+        let mut w = World::new();
+        w.managed = Some(m);
+        assert!(
+            matches!(w.guards(), Err(IsolationError::Refused(e)) if e.contains("managed")),
+            "{:?}",
+            w.managed
+        );
+    }
+    // The default managed paths are nowhere near the private ones.
+    assert!(World::new().with_managed().guards().is_ok());
+}
+
+#[test]
+fn a_private_home_or_bin_under_the_managed_home_is_refused() {
+    for m in [
+        // The private home lies under (or is) the managed home.
+        managed_with(|p| p.home = PERF.into()),
+        managed_with(|p| p.home = HOME.into()),
+        // The private binary lies under the managed home.
+        managed_with(|p| p.home = r"D:\scratch\herdr-target".into()),
+        // The private binary lies under the managed build's folder.
+        managed_with(|p| p.bin = r"D:\scratch\herdr-target\release\keitora-herdr.exe".into()),
+    ] {
+        let mut w = World::new();
+        w.managed = Some(m);
+        assert!(
+            matches!(w.guards(), Err(IsolationError::Refused(_))),
+            "{:?}",
+            w.managed
+        );
+    }
+}
+
+#[test]
+fn a_private_home_holding_the_managed_home_is_refused() {
+    let mut w = World::new();
+    w.managed = Some(managed_with(|p| {
+        p.home = PathBuf::from(HOME).join("live-herdr").join("herdr")
+    }));
+    assert!(matches!(
+        w.guards(),
+        Err(IsolationError::Refused(e)) if e.contains("holds a live home")
+    ));
+}
+
+// A managed PID that shows the isolated binary's name is never killed by the teardown.
+#[test]
+fn teardown_never_kills_the_managed_pid() {
+    let w = World::new().with_managed();
+    w.script_happy_start();
+    let server = Arc::new(w.guards().unwrap()).start().unwrap();
+    assert_eq!(
+        server.live.managed.as_ref().map(|m| m.pid()),
+        Some(MANAGED_PID)
+    );
+    w.os.image_pids.lock().unwrap().push(MANAGED_PID);
+    w.os.parents.lock().unwrap().push((MANAGED_PID, CHILD_PID));
+    w.live.push_json(&live_status());
+    let issues = match server.teardown() {
+        Err(IsolationError::Teardown(i)) => i,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        issues
+            .iter()
+            .any(|i| i == &format!("live pid {MANAGED_PID} runs the isolated binary; not killed")),
+        "{issues:?}"
+    );
+    assert!(w.os.killed.lock().unwrap().is_empty());
+}
+
+// A live config dir that isn't there has nothing to leak into; any other failure to read
+// it, or a failure below it, still fails closed.
+#[test]
+fn live_leaks_tolerate_a_missing_live_config_dir() {
+    let w = World::new();
+    assert_eq!(
+        live_leaks(w.os.as_ref(), Path::new(r"C:\none"), RUN, None).unwrap(),
+        Vec::<String>::new()
+    );
+    w.os.list_errors
+        .lock()
+        .unwrap()
+        .insert(live_config(), io::ErrorKind::PermissionDenied);
+    assert!(matches!(
+        live_leaks(w.os.as_ref(), &live_config(), RUN, None),
+        Err(IsolationError::Snapshot(_))
+    ));
+    let w = World::new();
+    w.os.dirs
+        .lock()
+        .unwrap()
+        .remove(&live_config().join("session-snapshots"));
+    assert!(matches!(
+        live_leaks(w.os.as_ref(), &live_config(), RUN, None),
+        Err(IsolationError::Snapshot(_))
+    ));
+}
+
+#[test]
+fn live_leaks_check_the_managed_app_dir() {
+    let w = World::new().with_managed();
+    let g = w.guards().unwrap();
+    assert_eq!(g.managed_config_dir(), Some(managed_paths().app_dir()));
+    assert_eq!(g.check_leaks(None), Ok(0));
+    w.os.dirs
+        .lock()
+        .unwrap()
+        .get_mut(&managed_paths().app_dir())
+        .unwrap()
+        .push(file(&format!("{RUN}.lock"), 0));
+    assert!(matches!(
+        g.check_leaks(None),
+        Err(IsolationError::Leak(l)) if l.iter().any(|l| l.contains(RUN))
+    ));
+    // The isolated marker copied there is a leak too.
+    let w = World::new().with_managed();
+    let g = w.guards().unwrap();
+    let stray = managed_paths().app_dir().join("stray.sock");
+    w.os.dirs
+        .lock()
+        .unwrap()
+        .get_mut(&managed_paths().app_dir())
+        .unwrap()
+        .push(file("stray.sock", 20));
+    w.os.files
+        .lock()
+        .unwrap()
+        .insert(stray, format!("{CHILD_PID}:111"));
+    let iso = Marker {
+        pid: CHILD_PID,
+        nanos: 111,
+    };
+    assert!(matches!(
+        g.check_leaks(Some(iso)),
+        Err(IsolationError::Leak(l)) if l.iter().any(|l| l.contains("stray.sock"))
+    ));
+}
+
+#[test]
+fn shared_state_includes_the_managed_markers() {
+    let w = World::new().with_managed();
+    let g = w.guards().unwrap();
+    let before = g.shared_state().unwrap();
+    assert_eq!(
+        before.managed_api_marker,
+        Some(format!("{MANAGED_PID}:888"))
+    );
+    assert_eq!(
+        before.managed_client_marker,
+        Some(format!("{MANAGED_PID}:888"))
+    );
+    w.os.files
+        .lock()
+        .unwrap()
+        .insert(managed_paths().api_socket, format!("{MANAGED_PID}:889"));
+    assert_eq!(
+        shared_state_changes(&before, &g.shared_state().unwrap()),
+        vec!["managed api marker contents changed"]
+    );
+    w.os.files
+        .lock()
+        .unwrap()
+        .remove(&managed_paths().client_socket);
+    assert!(shared_state_changes(&before, &g.shared_state().unwrap())
+        .contains(&"managed client marker contents changed".to_string()));
+    // Without a managed server to protect, the slots stay empty.
+    let w = World::new();
+    let s = w.guards().unwrap().shared_state().unwrap();
+    assert_eq!(
+        (s.managed_api_marker, s.managed_client_marker),
+        (None, None)
+    );
+}
+
+#[test]
+fn the_trace_var_is_added_only_when_asked_and_points_into_the_private_home() {
+    assert!(!fork_server_vars(None)
+        .iter()
+        .any(|(k, _)| k == PERF_TRACE_VAR));
+    let vars = fork_server_vars(Some(Path::new(HOME)));
+    let trace = vars
+        .iter()
+        .find(|(k, _)| k == PERF_TRACE_VAR)
+        .map(|(_, v)| PathBuf::from(v))
+        .unwrap();
+    assert_eq!(trace, PathBuf::from(HOME).join("perf-trace.txt"));
+    assert!(is_under(&trace.to_string_lossy(), HOME));
+    assert_eq!(check_server_vars(&vars), Ok(()));
+    // Only `KEITORA_PERF_TRACE=1` asks; an operator's path is never taken.
+    assert!(trace_asked(&os_vars(&[("KEITORA_PERF_TRACE", "1")])));
+    assert!(trace_asked(&os_vars(&[("keitora_perf_trace", "1")])));
+    for v in ["0", "", r"C:\Users\x\trace.txt", "true"] {
+        assert!(!trace_asked(&os_vars(&[("KEITORA_PERF_TRACE", v)])), "{v}");
+    }
+    assert!(!trace_asked(&[]));
+}
+
+const LOCAL_APP_DATA: &str = r"C:\Users\x\AppData\Local";
+
+/// The OS's own folders for the profile [`PROFILE`].
+fn os_dirs() -> keitora_core::run::OsDirs {
+    keitora_core::run::OsDirs {
+        home: Some(PROFILE.into()),
+        config: Some(r"C:\Users\x\AppData\Roaming".into()),
+        data_local: Some(LOCAL_APP_DATA.into()),
+        state: None,
+    }
+}
+
+/// `<local app data>\<app id>\live-herdr\herdr`: the installed app's managed server home.
+fn installed_managed_home() -> PathBuf {
+    PathBuf::from(LOCAL_APP_DATA)
+        .join(keitora_app::boot::identity_args().data_dir_name)
+        .join(keitora_core::run::SERVER_DIR)
+        .join("herdr")
+}
+
+// The managed server is found where the installed app keeps it: its data folder under the
+// OS's local app data, then `live-herdr\herdr`, its sockets in the fork's own folder.
+#[test]
+fn the_managed_server_is_found_in_the_installed_apps_data_folder() {
+    let m = managed_server_paths(&os_dirs()).unwrap();
+    let home = installed_managed_home();
+    assert_eq!(m.home, home);
+    let app = home.join("config").join("keitora-herdr");
+    assert_eq!(m.api_socket, app.join("herdr.sock"));
+    assert_eq!(m.client_socket, app.join("herdr-client.sock"));
+    assert_eq!(m.bin, PathBuf::new());
+}
+
+// A perf run's temp `KEITORA_CONFIG_HOME` / `KEITORA_DATA_DIR`, or a Test-home shell's moved
+// `LOCALAPPDATA` and profile, never move the server the guards protect: it is the installed
+// app's, from the OS's own folders. The same Run settings over that env land elsewhere, so
+// reading the env would protect the wrong server.
+#[test]
+fn the_managed_server_ignores_every_run_override_in_the_env() {
+    use keitora_core::run::{env_names, resolve_with, Guard, RunArgs};
+    let scratch = r"D:\scratch\perf-run";
+    let at = |sub: &str| format!(r"{scratch}\{sub}");
+    let overrides = [
+        (env_names::KEITORA_HOME, at("home")),
+        (env_names::CONFIG_HOME, at("config")),
+        (env_names::DATA_DIR, at("data")),
+        (env_names::USER_HOME, at("user")),
+        (env_names::HERDR_BIN, at("herdr.exe")),
+        (env_names::USERPROFILE, at("profile")),
+        (env_names::HOME, at("profile")),
+        (env_names::LOCALAPPDATA, at("local")),
+        (env_names::XDG_STATE_HOME, at("state")),
+        (env_names::PANE_ENV, "process".to_string()),
+    ];
+    let env = |k: &str| {
+        overrides
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|(_, v)| OsString::from(v))
+    };
+    let args = RunArgs {
+        installed: true,
+        ..keitora_app::boot::identity_args()
+    };
+    let homes = resolve_with(&args, &env, &os_dirs(), &[], Guard::Off)
+        .unwrap()
+        .homes
+        .unwrap();
+    let moved = keitora_live::server::installed::installed_server_paths(&homes);
+    assert!(
+        is_under(&moved.home.to_string_lossy(), scratch),
+        "{moved:?}"
+    );
+    let m = managed_to_protect(&os_dirs()).unwrap();
+    assert_eq!(m.home, installed_managed_home());
+    assert_ne!(m.home, moved.home);
+}
+
+// With no OS folder to name it from, the run is refused rather than left unprotected.
+#[test]
+fn a_managed_server_that_cannot_be_named_refuses_the_run() {
+    let none = keitora_core::run::OsDirs {
+        home: None,
+        config: None,
+        data_local: None,
+        state: None,
+    };
+    assert!(matches!(
+        managed_to_protect(&none),
+        Err(IsolationError::Refused(m)) if m.contains("managed server")
+    ));
 }

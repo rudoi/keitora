@@ -98,12 +98,7 @@ fn open_scale_home(opts: &Options) -> Result<(ScaleHome, Option<(PathBuf, u32)>)
     let bracketed =
         scale_home::is_bracketed(std::env::var_os(scale_home::BRACKETED_ENV).as_deref());
     scale_home::live_guard(std::env::consts::OS, bracketed, opts.allow_unguarded_live)?;
-    let bin = scale_home::resolve_fork_bin(
-        opts.patched_bin.as_deref(),
-        cfg!(windows),
-        std::env::var_os("LOCALAPPDATA").as_deref(),
-        Path::is_file,
-    )?;
+    let bin = scale_home::resolve_fork_bin(opts.patched_bin.as_deref(), Path::is_file)?;
     let dir = opts
         .scale_home
         .as_deref()
@@ -578,18 +573,30 @@ fn scrubbers(out: &Path, scale_root: Option<&Path>) -> Vec<Scrubber> {
     s
 }
 
-/// Scrub every run log in place. The per-run reports are already scrubbed: the app
-/// writes them through the same boundary.
+/// Whether `path` is a file the runner scrubs in place after the runs: a run log, or a run's
+/// copy of the private server's trace. The trace's lines are event names, counter ticks and
+/// numeric ids, but they are the fork's text, not the app's, so they get the same pass.
+fn scrubbed_in_place(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x == "log") || keitora_probe::is_fork_trace(path)
+}
+
+/// Scrub every run log (and fork trace copy) in place. The per-run reports are already
+/// scrubbed: the app writes them through the same boundary.
 fn scrub_logs(out: &Path, suites: &[Suite], scrubbers: &[Scrubber]) {
     for s in suites {
         let Ok(entries) = std::fs::read_dir(out.join(s.name)) else {
             continue;
         };
         for p in entries.flatten().map(|e| e.path()) {
-            if p.extension().is_some_and(|x| x == "log") {
-                if let Ok(t) = std::fs::read_to_string(&p) {
-                    let clean = scrubbers.iter().fold(t, |t, s| s.scrub_str(&t));
-                    let _ = std::fs::write(&p, clean);
+            if scrubbed_in_place(&p) {
+                // Read as bytes: a log with a stray non-UTF-8 byte (a child's codepage
+                // output) is still scrubbed, its bad bytes replaced, never skipped whole.
+                if let Ok(bytes) = std::fs::read(&p) {
+                    let t = String::from_utf8_lossy(&bytes);
+                    let clean = scrubbers.iter().fold(t.to_string(), |t, s| s.scrub_str(&t));
+                    if clean != t {
+                        let _ = std::fs::write(&p, clean);
+                    }
                 }
             }
         }
@@ -715,6 +722,73 @@ mod tests {
             .iter()
             .fold(line, |t, s| s.scrub_str(&t));
         assert!(clean.starts_with("pane cwd <run-root>"), "{clean}");
+    }
+
+    /// The fork trace a patched run copies beside its report is scrubbed with the logs;
+    /// the reports themselves are left alone (the app already scrubbed them).
+    #[test]
+    fn scrub_logs_covers_the_fork_trace_copies() {
+        assert!(scrubbed_in_place(Path::new("r0.log")));
+        assert!(scrubbed_in_place(Path::new("r0.fork-trace.txt")));
+        assert!(!scrubbed_in_place(Path::new("r0.json")));
+        assert!(!scrubbed_in_place(Path::new("notes.txt")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let suite = suites::loaded_suites(Source::IsolatedPatched, None)
+            .into_iter()
+            .last()
+            .unwrap();
+        let runs = dir.path().join(suite.name);
+        std::fs::create_dir_all(&runs).unwrap();
+        let secret = "D:/scratch/proj";
+        let line = format!(
+            "open {secret}/pane
+"
+        );
+        for f in ["r0.log", "r0.fork-trace.txt", "r0.json"] {
+            std::fs::write(runs.join(f), &line).unwrap();
+        }
+        let scrubber = Scrubber::none().with(secret, "<run-root>");
+        scrub_logs(dir.path(), &[suite], &[scrubber]);
+        let read = |f: &str| std::fs::read_to_string(runs.join(f)).unwrap();
+        assert_eq!(
+            read("r0.log"),
+            "open <run-root>/pane
+"
+        );
+        assert_eq!(
+            read("r0.fork-trace.txt"),
+            "open <run-root>/pane
+"
+        );
+        assert_eq!(read("r0.json"), line, "reports are not rewritten");
+    }
+
+    /// A log with bytes that aren't UTF-8 is still scrubbed (the bad bytes replaced), and a
+    /// file the scrubbers leave alone is never rewritten, bad bytes and all.
+    #[test]
+    fn scrub_logs_scrubs_a_log_that_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let suite = suites::loaded_suites(Source::IsolatedPatched, None)
+            .into_iter()
+            .last()
+            .unwrap();
+        let runs = dir.path().join(suite.name);
+        std::fs::create_dir_all(&runs).unwrap();
+        let secret = "D:/scratch/proj";
+        let mut dirty = b"cp850 \x82t\xe9 ".to_vec();
+        dirty.extend_from_slice(format!("open {secret}/pane").as_bytes());
+        assert!(std::str::from_utf8(&dirty).is_err());
+        std::fs::write(runs.join("r0.log"), &dirty).unwrap();
+        let untouched = b"cp850 \x82t\xe9 nothing to scrub".to_vec();
+        std::fs::write(runs.join("r1.log"), &untouched).unwrap();
+        let scrubber = Scrubber::none().with(secret, "<run-root>");
+        scrub_logs(dir.path(), &[suite], &[scrubber]);
+        let clean = std::fs::read_to_string(runs.join("r0.log")).unwrap();
+        assert!(!clean.contains(secret), "{clean}");
+        assert!(clean.ends_with("open <run-root>/pane"), "{clean}");
+        assert!(clean.contains('\u{fffd}'), "{clean}");
+        assert_eq!(std::fs::read(runs.join("r1.log")).unwrap(), untouched);
     }
 
     /// A scale-home run's logs name the Test home: its root is scrubbed too.

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use keitora_core::herdr_bundle::CONPTY_FILES;
-use keitora_probe::{FORK_BUILD_DIR, FORK_IMAGE};
+use keitora_probe::pick_fork_bin;
 use keitora_test_home::TestHome;
 
 use crate::suites::{all_groups, SCALE};
@@ -57,39 +57,25 @@ pub fn is_bracketed(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
 }
 
-/// The keitora-herdr a scale-home run starts: `flag` (`--herdr-patched-bin`), else on
-/// Windows the fork's stream build under `localappdata`. The file must be there, and on
-/// Windows its `conpty/` set beside it. A miss names the path tried.
+/// The keitora-herdr a scale-home run starts: `flag` (`--herdr-patched-bin`), else the
+/// pinned sidecar build ([`keitora_probe::sidecar_fork_bin`]), on every OS. The file must be
+/// there, and on Windows its `conpty/` set beside it. A miss names the path tried (and, for the default,
+/// the build script that makes it).
 pub fn resolve_fork_bin(
     flag: Option<&str>,
-    windows: bool,
-    localappdata: Option<&OsStr>,
     is_file: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, String> {
-    let bin = match (flag, localappdata) {
-        (Some(f), _) => PathBuf::from(f),
-        (None, Some(d)) if windows && !d.is_empty() => {
-            PathBuf::from(d).join(FORK_BUILD_DIR).join(FORK_IMAGE)
-        }
-        (None, _) if windows => {
-            return Err(
-                "--live scale-home: no --herdr-patched-bin and no %LOCALAPPDATA% to find the \
-                 fork build under"
-                    .into(),
-            )
-        }
-        (None, _) => {
-            return Err("--live scale-home needs --herdr-patched-bin on this OS".into());
-        }
-    };
-    if !is_file(&bin) {
+    let bin = pick_fork_bin(flag.map(Path::new), &is_file)
+        .map_err(|e| format!("--live scale-home: {e}"))?;
+    // The default was checked by the pick; a flagged path is checked here.
+    if flag.is_some() && !is_file(&bin) {
         return Err(format!(
             "--live scale-home: no keitora-herdr at {} (build the fork, or pass \
              --herdr-patched-bin)",
             bin.display()
         ));
     }
-    if windows {
+    if cfg!(windows) {
         let dir = bin.parent().unwrap_or(Path::new(""));
         for f in CONPTY_FILES {
             let p = dir.join(f);
@@ -241,39 +227,46 @@ mod tests {
         // Exit 2 is the runner's answer to any `Err` here (a broken run); each miss names
         // the path it tried.
         let none = |_: &Path| false;
-        let e =
-            resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), true, None, none).unwrap_err();
+        let e = resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), none).unwrap_err();
         assert!(e.contains("D:/scratch/h/keitora-herdr.exe"), "{e}");
-        let local = OsStr::new("C:/Users/x/AppData/Local");
-        let e = resolve_fork_bin(None, true, Some(local), none).unwrap_err();
+        // The binary without its ConPTY set (Windows): the missing file is named.
+        let only_bin = |p: &Path| p.ends_with("keitora-herdr.exe");
+        let flagged = resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), only_bin);
+        if cfg!(windows) {
+            assert!(flagged.unwrap_err().contains("conpty"));
+        } else {
+            assert!(flagged.is_ok());
+        }
+    }
+
+    #[test]
+    fn a_missing_default_names_the_build_script() {
+        let none = |_: &Path| false;
+        let e = resolve_fork_bin(None, none).unwrap_err();
+        let default = keitora_probe::sidecar_fork_bin();
+        assert!(e.contains(&default.display().to_string()), "{e}");
         assert!(
-            e.contains("keitora-gpui-poc") && e.contains("keitora-herdr.exe"),
+            e.contains("target") && e.contains("herdr-fork-build.py"),
             "{e}"
         );
-        // The binary without its ConPTY set: the missing file is named.
-        let only_bin = |p: &Path| p.ends_with("keitora-herdr.exe");
-        let e = resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), true, None, only_bin)
-            .unwrap_err();
-        assert!(e.contains("conpty"), "{e}");
-        // Everything there: the flag wins over the default.
+        assert!(!e.contains("keitora-gpui-poc"), "{e}");
+    }
+
+    #[test]
+    fn the_flag_wins_over_the_default() {
         let all = |_: &Path| true;
         assert_eq!(
-            resolve_fork_bin(
-                Some("D:/scratch/h/keitora-herdr.exe"),
-                true,
-                Some(local),
-                all
-            )
-            .unwrap(),
+            resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), all).unwrap(),
             PathBuf::from("D:/scratch/h/keitora-herdr.exe")
         );
-        let d = resolve_fork_bin(None, true, Some(local), all).unwrap();
-        assert!(d.starts_with(local) && d.ends_with(FORK_IMAGE));
-        // Off Windows there is no default, and no ConPTY set to check.
-        assert!(resolve_fork_bin(None, false, Some(local), all).is_err());
-        assert!(resolve_fork_bin(Some("/u/me/keitora-herdr"), false, None, only_bin).is_err());
-        let unix = |p: &Path| p == Path::new("/u/me/keitora-herdr");
-        assert!(resolve_fork_bin(Some("/u/me/keitora-herdr"), false, None, unix).is_ok());
+        // Without the flag the default is the pinned sidecar, on every OS.
+        assert_eq!(
+            resolve_fork_bin(None, all).unwrap(),
+            keitora_probe::sidecar_fork_bin()
+        );
+        // A flagged binary is taken even when the default is missing.
+        let only_flag = |p: &Path| p.starts_with("D:/scratch/h");
+        assert!(resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), only_flag).is_ok());
     }
 
     #[test]

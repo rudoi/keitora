@@ -9,8 +9,9 @@
 //! when either is unset. Both servers start only through the isolated guards
 //! (`keitora_harness::isolated`): their own `<temp>\keitora-perf\kgp-<id>` homes, their
 //! own Jobs, the live server's identity and shared state checked before and after, teardown
-//! by Job and by PID only. The live server is only read (`pane list`, before and after).
-//! Nothing here runs `integration install`.
+//! by Job and by PID only. The live server is only read (`pane list`, before and after), so
+//! this test also needs a stock herdr installed and its live server running (the isolated
+//! runs themselves treat a stock server as optional). Nothing here runs `integration install`.
 
 #![cfg(windows)]
 
@@ -20,7 +21,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keitora_core::herdr_bundle::{judge_bundled, BundledVerdict};
-use keitora_harness::isolated::{live_target, new_run_id, Guards, IsolatedServer, PERF_DIR};
+use keitora_harness::isolated::{
+    live_herdr_env, live_target, new_run_id, Guards, IsolatedServer, PERF_DIR,
+};
 use keitora_live::server::herdr::{configure_command, HerdrClient};
 use keitora_live::server::owned::OwnedPanes;
 use keitora_terminal::text::resolve_path;
@@ -37,9 +40,13 @@ struct Side {
 }
 
 impl Side {
+    #[allow(clippy::disallowed_methods)] // a test reads its own environment
     fn start(bin: PathBuf) -> Side {
         let home = std::env::temp_dir().join(PERF_DIR).join(new_run_id());
-        let guards = Arc::new(Guards::for_process(bin.clone(), home, Vec::new()).expect("guards"));
+        let vars: Vec<_> = std::env::vars_os().collect();
+        let live_env = live_herdr_env(&vars).ok();
+        let guards =
+            Arc::new(Guards::for_process(bin.clone(), home, Vec::new(), live_env).expect("guards"));
         let server = guards.clone().start().expect("isolated start");
         let client = HerdrClient::new(Arc::new(server.runner()), OwnedPanes::new());
         Side {

@@ -1350,6 +1350,10 @@ fn loaded(name: &'static str, base: Suite, hops: &[&str]) -> Suite {
         info("process.self.page_faults", Unit::Count).os_optional(),
         info("counters.pane_wakes", Unit::Count),
         info("counters.hist.pump_visible_us.p95", Unit::Count),
+        // Which side of the stream's shared state waits under load: the sender (the UI
+        // thread typing) or the reader (applying what the server sent).
+        info("counters.hist.stream_send_lock_wait_us.p95", Unit::Count),
+        info("counters.hist.stream_reader_lock_wait_us.p95", Unit::Count),
     ]);
     let flagged = value_path!("repeats_flagged");
     let checks = base
@@ -1377,7 +1381,9 @@ pub fn loaded_suites(source: Source, patched_bin: Option<&str>) -> Vec<Suite> {
             .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("no suite {name}"))
     };
-    let ui = ["t0_to_painted", "ui_read_to_presented"];
+    // The harness injector's own wake lateness rides along, so a slow key can be told apart
+    // from a late injector in the same report.
+    let ui = ["t0_to_painted", "ui_read_to_presented", "injector_late"];
     let mut out = vec![
         loaded(LOADED_SUITES[0], find("focus-typing-mock"), &ui),
         loaded(LOADED_SUITES[1], find("focus-typing-scale"), &ui),
@@ -1403,6 +1409,7 @@ pub fn loaded_suites(source: Source, patched_bin: Option<&str>) -> Vec<Suite> {
             &[
                 "t0_to_painted",
                 "ui_read_to_presented",
+                "injector_late",
                 "stdin_to_echo_frame",
             ],
         ));
@@ -2014,8 +2021,19 @@ mod tests {
                 "process.self.page_faults",
                 "counters.pane_wakes",
                 "counters.hist.pump_visible_us.p95",
+                "counters.hist.stream_send_lock_wait_us.p95",
+                "counters.hist.stream_reader_lock_wait_us.p95",
             ] {
                 assert!(s.metrics.iter().any(|m| m.path == p), "{} {p}", s.name);
+            }
+            // The injector's lateness: every percentile, never budgeted.
+            for p in ["p50", "p95", "p99", "max"] {
+                assert_eq!(
+                    metric(s, &hop("injector_late", p)).budget,
+                    None,
+                    "{}",
+                    s.name
+                );
             }
             // A flagged repeat is a result under load, not a broken run.
             assert!(
