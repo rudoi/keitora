@@ -1531,6 +1531,38 @@ fn a_resume_whose_transcript_went_falls_back_to_continue_then_fresh() {
     assert!(flags(&sb).get("proj", W).live);
 }
 
+/// A resume and the continue after it each exit within the window after being bound; the
+/// fresh start stays, bound on its own pane with the generation after theirs.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_chain_of_exits_within_the_window_falls_back_to_fresh() {
+    use keitora_surfaces::ResumeOutcome;
+    let (_tmp, sb) = test_home();
+    let (b, host) = on_transcripts(&sb);
+    block_on(b.session_launch(P, W, false)).unwrap();
+    // The resume and the continue are seen at their first read, then gone at their next.
+    keitora_core::locks::lock(&host.exit_after_lists_queue).extend([1, 1]);
+    host.clear();
+    let mut rx = b.subscribe();
+    let first = fake_conversation(1);
+    let gen = block_on(b.session_restart(P, W, false)).unwrap();
+    let (runs, panes) = runs_and_panes(&host);
+    assert_eq!(
+        runs,
+        [
+            claude_line(&sb, &format!("--resume {first}")),
+            claude_line(&sb, "--continue"),
+            claude_line(&sb, ""),
+        ]
+    );
+    assert_eq!(panes, ["p2", "p3", "p4"]);
+    assert_eq!(gen, 4);
+    let bound = b.session_map().unwrap().get("proj", W).unwrap();
+    assert_eq!((bound.gen, bound.pane_id.as_str()), (4, "p4"));
+    assert_eq!(host.panes(), [bound.pane()]);
+    assert_eq!(notices(&drain(&mut rx)), [(ResumeOutcome::Fresh, true)]);
+}
+
 /// An agent that exits at every step (its transcript gone before the resume and the
 /// continue, the fresh one's pane gone at once) did not start: the error names the CLI,
 /// the last step's reason and every step tried, the last pane
@@ -1597,7 +1629,81 @@ fn a_continue_with_nothing_to_continue_falls_back_to_fresh_and_keeps_the_stored_
     assert_eq!(stored(&b), (Some(first), None));
 }
 
-/// An agent seen running that exits within the window falls back one step.
+/// What a probe records at each pane list read: `P`/`W`'s binding generation and pending
+/// flag.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) type Reads = Arc<Mutex<Vec<(Option<u64>, bool)>>>;
+
+/// What `P`/`W`'s binding and pending flag were at every pane list read from now on.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn probe_lists(b: &Live, host: &FakeHost) -> Reads {
+    probe_lists_with(b, host, |_| {})
+}
+
+/// [`probe_lists`], running `on_read` with each read's count (from 1) once it is recorded.
+#[cfg(any(windows, target_os = "macos"))]
+fn probe_lists_with(
+    b: &Live,
+    host: &FakeHost,
+    on_read: impl Fn(usize) + Send + Sync + 'static,
+) -> Reads {
+    let seen: Reads = Arc::default();
+    let (map, record) = (b.session_map().unwrap(), seen.clone());
+    *keitora_core::locks::lock(&host.on_every_list) = Some(Arc::new(move || {
+        // Raw: the probe looks inside the launch, while the lane is pending.
+        let now = (
+            map.get_raw("proj", W).map(|b| b.gen),
+            map.pending("proj", W),
+        );
+        let n = {
+            let mut record = keitora_core::locks::lock(&record);
+            record.push(now);
+            record.len()
+        };
+        on_read(n);
+    }));
+    seen
+}
+
+/// A resumed agent is bound as soon as it is seen, while its lane is still pending: every
+/// read of the watch finds the new binding, and a quit check mid-window takes nothing.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_resumed_agent_is_bound_before_the_window_ends() {
+    let (_tmp, sb) = test_home();
+    let (b, host) = on_transcripts(&sb);
+    block_on(b.session_launch(P, W, false)).unwrap();
+    let live = flags(&sb).get("proj", W).live;
+    // On the second read (the watch's first), a quit check runs.
+    let (se, st) = quit_parts(&b);
+    let map = b.session_map().unwrap();
+    let checked = Arc::new(Mutex::new(None::<(Option<u64>, bool)>));
+    let (c, m, home) = (checked.clone(), map.clone(), sb.herdr_home());
+    let seen = probe_lists_with(&b, &host, move |n| {
+        if n == 2 {
+            se.check_quit(&st);
+            let live = FlagStore::open(&home).0.load().unwrap().get("proj", W).live;
+            *keitora_core::locks::lock(&c) = Some((m.get_raw("proj", W).map(|b| b.gen), live));
+        }
+    });
+    let gen = block_on(b.session_restart(P, W, false)).unwrap();
+    *keitora_core::locks::lock(&host.on_every_list) = None;
+    assert_eq!(gen, 2);
+    let seen = keitora_core::locks::lock(&seen).clone();
+    assert_eq!(seen[0], (None, true), "the seen check: {seen:?}");
+    assert!(seen.len() >= 2, "the watch read at least once: {seen:?}");
+    assert!(seen[1..].iter().all(|r| *r == (Some(2), true)), "{seen:?}");
+    assert_eq!(
+        *keitora_core::locks::lock(&checked),
+        Some((Some(2), live)),
+        "a pane mid-window is never a quit"
+    );
+    assert!(!map.pending("proj", W));
+    assert_eq!(map.get("proj", W).map(|b| b.gen), Some(2));
+}
+
+/// An agent seen running that exits within the window falls back one step: its early
+/// binding is dropped, and the next step binds its own pane with the next generation.
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_resumed_agent_that_exits_within_the_window_falls_back_one_step() {
@@ -1610,7 +1716,9 @@ fn a_resumed_agent_that_exits_within_the_window_falls_back_one_step() {
     host.clear();
     let mut rx = b.subscribe();
     let first = fake_conversation(1);
-    block_on(b.session_restart(P, W, false)).unwrap();
+    let seen = probe_lists(&b, &host);
+    let gen = block_on(b.session_restart(P, W, false)).unwrap();
+    *keitora_core::locks::lock(&host.on_every_list) = None;
     let (runs, _) = runs_and_panes(&host);
     assert_eq!(
         runs,
@@ -1621,6 +1729,18 @@ fn a_resumed_agent_that_exits_within_the_window_falls_back_one_step() {
     );
     assert_eq!(notices(&drain(&mut rx)), [(ResumeOutcome::Continued, true)]);
     assert_eq!(stored(&b), (Some(first), None));
+    let seen = keitora_core::locks::lock(&seen).clone();
+    assert!(seen.len() >= 4, "{seen:?}");
+    assert_eq!(
+        seen[..3],
+        [(None, true), (Some(2), true), (None, true)],
+        "seen, gone within the window, the next step's seen check"
+    );
+    assert!(seen[3..].iter().all(|r| *r == (Some(3), true)), "{seen:?}");
+    assert_eq!(gen, 3);
+    let bound = b.session_map().unwrap().get("proj", W).unwrap();
+    assert_eq!((bound.gen, bound.pane_id.as_str()), (3, "p3"));
+    assert_eq!(flags(&sb).pane("proj", W).map(|p| p.generation), Some(3));
 }
 
 /// A plain fresh launch is never watched: one list read (the seen check), no window. A
@@ -1781,7 +1901,75 @@ fn a_pending_binding_is_not_a_quit() {
         "nothing to look at: {:?}",
         host.calls()
     );
-    assert_eq!(map.get("proj", W), Some(bound));
+    assert_eq!(map.get_raw("proj", W), Some(bound));
+    map.set_pending("proj", W, false);
+}
+
+/// Launching a terminated lane tells the rail its flag cleared before the new pane is even
+/// seen (so its terminated pane opens again and attaches on the bind), and only a terminated
+/// lane's launch does.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn launching_a_terminated_lane_says_so_before_its_pane_binds() {
+    let (_tmp, sb) = test_home();
+    let (b, host) = on_transcripts(&sb);
+    block_on(b.session_launch(P, W, false)).unwrap();
+    block_on(b.session_terminate(P, W)).unwrap();
+    let rx = Arc::new(Mutex::new(b.subscribe()));
+    // At the first pane list read (the seen check, before any bind): what the rail heard.
+    let heard = Arc::new(Mutex::new(None::<bool>));
+    let (r, h) = (rx.clone(), heard.clone());
+    let changed = |rx: &Mutex<keitora_surfaces::EventReceiver>| {
+        let mut rx = keitora_core::locks::lock(rx);
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| e == keitora_surfaces::Event::WorktreesChanged)
+    };
+    probe_lists_with(&b, &host, move |n| {
+        if n == 1 {
+            *keitora_core::locks::lock(&h) = Some(changed(&r));
+        }
+    });
+    block_on(b.session_launch(P, W, false)).unwrap();
+    assert_eq!(
+        *keitora_core::locks::lock(&heard),
+        Some(true),
+        "told before the bind"
+    );
+    // A lane that wasn't terminated says nothing before its bind.
+    changed(&rx);
+    *keitora_core::locks::lock(&heard) = None;
+    let (r, h) = (rx.clone(), heard.clone());
+    probe_lists_with(&b, &host, move |n| {
+        if n == 1 {
+            *keitora_core::locks::lock(&h) = Some(changed(&r));
+        }
+    });
+    block_on(b.session_restart(P, W, false)).unwrap();
+    assert_eq!(*keitora_core::locks::lock(&heard), Some(false));
+}
+
+/// A lane mid-launch is its launch's: a release (its project removed) or a stop of every
+/// pane leaves its pane alone, as when it had no binding yet, so the launch never takes
+/// the close for its agent exiting early.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_release_or_a_stop_leaves_a_lane_mid_launch_to_its_launch() {
+    let (_tmp, sb) = test_home();
+    let (b, host) = on_transcripts(&sb);
+    block_on(b.session_launch(P, W, false)).unwrap();
+    let (se, st) = quit_parts(&b);
+    let map = b.session_map().unwrap();
+    let bound = map.get("proj", W).unwrap();
+    map.set_pending("proj", W, true);
+    host.clear();
+    se.release(&st, "proj", W).unwrap();
+    se.stop_all(&st).unwrap();
+    assert!(
+        !host.calls().iter().any(|c| c.starts_with("close")),
+        "no close: {:?}",
+        host.calls()
+    );
+    assert_eq!(map.get_raw("proj", W), Some(bound));
     map.set_pending("proj", W, false);
 }
 

@@ -16,7 +16,7 @@
 //! an agent ran in it, that agent's image (an `.exe` runs as itself). A test can script the
 //! list (empty, missing, other images).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -33,6 +33,8 @@ pub(crate) type Created = (PathBuf, Vec<(String, OsString)>);
 
 /// A test's hook, run once.
 pub(crate) type Hook = Box<dyn FnOnce() + Send>;
+/// A hook run on every call, not once. Shared, so a hook may read the host's list itself.
+pub(crate) type EveryHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// The image a pane's shell reports.
 pub(crate) const CMD_IMAGE: &str = if cfg!(unix) {
@@ -138,10 +140,15 @@ pub struct FakeHost {
     pub(crate) no_agent_shell: Mutex<Option<String>>,
     /// Run (once) by the next pane list read, before it answers.
     pub(crate) on_list: Mutex<Option<Hook>>,
+    /// Run by every pane list read, after `on_list` and before it answers.
+    pub(crate) on_every_list: Mutex<Option<EveryHook>>,
     /// Every agent run is refused with this before anything is typed, until cleared.
     pub(crate) refuse_run: Mutex<Option<HostError>>,
     /// The next agent run runs, then exits once this many pane list reads answered with it.
     pub(crate) exit_after_lists: Mutex<Option<u32>>,
+    /// Each agent run takes the front as its `exit_after_lists`, before the single setting
+    /// is looked at; an empty queue changes nothing.
+    pub(crate) exit_after_lists_queue: Mutex<VecDeque<u32>>,
     /// The panes whose agent exits after a number of list reads, by pane id.
     leaving: Mutex<BTreeMap<String, u32>>,
 }
@@ -472,7 +479,8 @@ impl SessionHost for FakeHost {
         let (_, agent) = pids_of(pane);
         lock(&self.images).insert(agent, image.clone());
         lock(&self.agents).insert(pane.pane_id.clone(), image);
-        if let Some(n) = lock(&self.exit_after_lists).take() {
+        let queued = lock(&self.exit_after_lists_queue).pop_front();
+        if let Some(n) = queued.or_else(|| lock(&self.exit_after_lists).take()) {
             lock(&self.leaving).insert(pane.pane_id.clone(), n);
         }
         Ok(())
@@ -523,6 +531,10 @@ impl SessionHost for FakeHost {
         let hook = lock(&self.on_list).take();
         if let Some(hook) = hook {
             hook();
+        }
+        let every = lock(&self.on_every_list).clone();
+        if let Some(every) = every {
+            every();
         }
         self.call("list".into())?;
         if self.fail_list.load(Ordering::SeqCst) {
@@ -945,6 +957,33 @@ mod tests {
         assert_eq!(host.list().unwrap(), [leaving.clone(), staying.clone()]);
         assert_eq!(host.list().unwrap(), std::slice::from_ref(&staying));
         assert_eq!(host.list().unwrap(), [staying]);
+    }
+
+    #[test]
+    fn queued_exits_go_first_and_every_list_hook_runs_on_each_read() {
+        let (_tmp, host, _projects, cwd) = rig();
+        let codex = Path::new(r"C:\sbin\codex.exe");
+        let reads = std::sync::Arc::new(AtomicU32::new(0));
+        let r = reads.clone();
+        *lock(&host.on_every_list) = Some(std::sync::Arc::new(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+        }));
+        lock(&host.exit_after_lists_queue).extend([0, 1]);
+        *lock(&host.exit_after_lists) = Some(0);
+        let first = host.create(&cwd, &[], None).unwrap();
+        host.run_agent(&first, codex, AgentArgs::none()).unwrap();
+        let second = host.create(&cwd, &[], None).unwrap();
+        host.run_agent(&second, codex, AgentArgs::none()).unwrap();
+        // The queue is empty now: the single setting is taken.
+        let third = host.create(&cwd, &[], None).unwrap();
+        host.run_agent(&third, codex, AgentArgs::none()).unwrap();
+        // An empty queue and no setting: the next agent stays.
+        let fourth = host.create(&cwd, &[], None).unwrap();
+        host.run_agent(&fourth, codex, AgentArgs::none()).unwrap();
+        assert_eq!(host.list().unwrap(), [second.clone(), fourth.clone()]);
+        assert_eq!(host.list().unwrap(), std::slice::from_ref(&fourth));
+        assert_eq!(host.list().unwrap(), [fourth]);
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
     }
 
     #[test]

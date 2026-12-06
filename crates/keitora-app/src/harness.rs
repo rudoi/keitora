@@ -67,8 +67,8 @@ pub mod focus {
     pub mod probe {
         pub use crate::focus::probe::{
             at_prompt, eligible_lanes, has_row, open_load_panes, ready_pane, show_lane, shown,
-            shows, typing_start, wait_for, SwitchProbe, SwitchSample, TypingProbe, Wake,
-            START_TIMEOUT, SWITCH_TIMEOUT,
+            shows, shows_at_prompt, typing_start, wait_for, SwitchProbe, SwitchSample, TypingProbe,
+            Wake, START_TIMEOUT, SWITCH_TIMEOUT,
         };
     }
 }

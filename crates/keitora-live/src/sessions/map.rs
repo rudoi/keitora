@@ -70,8 +70,17 @@ fn k(key: &str, wt: &str) -> Key {
 }
 
 impl SessionMap {
+    /// The binding of `key`/`wt` once its launch has settled: a lane whose launch is still
+    /// under way answers `None`, as if it had no binding (its pane may yet exit and be
+    /// replaced). Every reader uses this but the launch path itself and the pane feed, which
+    /// take [`SessionMap::get_raw`].
     pub fn get(&self, key: &str, wt: &str) -> Option<Binding> {
-        lock(&self.0).bindings.get(&k(key, wt)).cloned()
+        self.read_one(key, wt, false)
+    }
+
+    /// The binding of `key`/`wt`, whether or not its launch is still under way.
+    pub fn get_raw(&self, key: &str, wt: &str) -> Option<Binding> {
+        self.read_one(key, wt, true)
     }
 
     /// Whether a launch of `key`/`wt` is under way.
@@ -79,11 +88,34 @@ impl SessionMap {
         lock(&self.0).pending.contains(&k(key, wt))
     }
 
-    /// Every running session, as `((key, worktree), binding)`, in key order.
+    /// Every running session, as `((key, worktree), binding)`, in key order, leaving out the
+    /// lanes whose launch is still under way (see [`SessionMap::get`]).
     pub fn all(&self) -> Vec<(Key, Binding)> {
-        let mut v: Vec<_> = lock(&self.0)
+        self.read_all(false)
+    }
+
+    /// [`SessionMap::all`] with the lanes whose launch is still under way.
+    pub fn all_raw(&self) -> Vec<(Key, Binding)> {
+        self.read_all(true)
+    }
+
+    /// One lane's binding, the binding and the launch flag read under one lock.
+    fn read_one(&self, key: &str, wt: &str, with_pending: bool) -> Option<Binding> {
+        let inner = lock(&self.0);
+        let key = k(key, wt);
+        if !with_pending && inner.pending.contains(&key) {
+            return None;
+        }
+        inner.bindings.get(&key).cloned()
+    }
+
+    /// Every binding in key order, under one lock.
+    fn read_all(&self, with_pending: bool) -> Vec<(Key, Binding)> {
+        let inner = lock(&self.0);
+        let mut v: Vec<_> = inner
             .bindings
             .iter()
+            .filter(|(k, _)| with_pending || !inner.pending.contains(*k))
             .map(|(k, b)| (k.clone(), b.clone()))
             .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -230,7 +262,8 @@ impl SessionMap {
 /// The map as the pane source reads it.
 impl BindingFeed for SessionMap {
     fn binding(&self, key: &str, worktree: &str) -> Option<PaneBinding> {
-        self.get(key, worktree).map(|b| PaneBinding {
+        // The pane attaches as soon as its launch binds it, before the launch settles.
+        self.get_raw(key, worktree).map(|b| PaneBinding {
             terminal_id: b.terminal_id,
             generation: b.gen,
             cwd: b.cwd,
@@ -378,5 +411,30 @@ mod tests {
             heard.push(k.1);
         }
         assert_eq!(heard, ["alpha", "alpha", "bravo"]);
+    }
+
+    #[test]
+    fn reads_leave_out_a_lane_whose_launch_is_under_way_unless_raw() {
+        let map = SessionMap::default();
+        map.bind("proj", "alpha", pane(1), "C:/x".into(), "proj-core");
+        map.bind("proj", "bravo", pane(2), "C:/x".into(), "proj-core");
+        let names = |v: Vec<((String, String), Binding)>| -> Vec<String> {
+            v.into_iter().map(|((_, wt), _)| wt).collect()
+        };
+        assert_eq!(map.get("proj", "alpha").unwrap().pane_id, "p1");
+        assert_eq!(names(map.all()), ["alpha", "bravo"]);
+        map.set_pending("proj", "alpha", true);
+        // The raw reads still see the binding; the others act as if it had none.
+        assert_eq!(map.get_raw("proj", "alpha").unwrap().pane_id, "p1");
+        assert_eq!(names(map.all_raw()), ["alpha", "bravo"]);
+        assert!(map.get("proj", "alpha").is_none());
+        assert_eq!(map.get("proj", "bravo").unwrap().pane_id, "p2");
+        assert_eq!(names(map.all()), ["bravo"]);
+        // A pending lane with no binding stays absent either way.
+        map.set_pending("proj", "charlie", true);
+        assert!(map.get("proj", "charlie").is_none());
+        map.set_pending("proj", "alpha", false);
+        assert_eq!(map.get("proj", "alpha").unwrap().pane_id, "p1");
+        assert_eq!(names(map.all()), ["alpha", "bravo"]);
     }
 }
