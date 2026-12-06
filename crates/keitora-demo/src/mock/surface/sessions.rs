@@ -21,12 +21,17 @@ impl Sessions for Demo {
     }
 
     fn worktree_activity(&self) -> BackendFuture<Vec<WorktreeActivity>> {
-        self.read(|st| {
-            st.projects
-                .iter()
-                .flat_map(|p| p.activity.iter().cloned())
-                .collect()
-        })
+        self.gated_read(
+            |st| &mut st.activity_reads,
+            "WorktreeActivity",
+            |st| {
+                Ok(st
+                    .projects
+                    .iter()
+                    .flat_map(|p| p.activity.iter().cloned())
+                    .collect())
+            },
+        )
     }
 
     fn daemon_status(&self) -> BackendFuture<DaemonInfo> {

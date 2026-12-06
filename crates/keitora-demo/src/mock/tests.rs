@@ -1109,6 +1109,46 @@ mod diff {
     }
 
     #[test]
+    fn held_activity_reads_resolve_on_release_in_call_order() {
+        let (m, _) = mock("normal");
+        m.hold_activity_reads();
+        let mut first = m.worktree_activity();
+        // A tick moves the builds: the second read answers from the later state.
+        m.tick();
+        let mut second = m.worktree_activity();
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(m.activity_reads(), 2);
+        m.release_activity_reads();
+        let Poll::Ready(Ok(a)) = first.as_mut().poll(&mut cx) else {
+            panic!("released")
+        };
+        let Poll::Ready(Ok(b)) = second.as_mut().poll(&mut cx) else {
+            panic!("released")
+        };
+        assert!(!a.is_empty());
+        assert_ne!(a, b, "each read answers from the state at its call");
+        // No longer held; an armed failure fails once.
+        assert!(block_on(m.worktree_activity()).is_ok());
+        m.fail_next_activity_read();
+        assert!(block_on(m.worktree_activity()).is_err());
+        assert!(block_on(m.worktree_activity()).is_ok());
+        assert_eq!(m.activity_reads(), 5);
+    }
+
+    #[test]
+    fn announcing_an_activity_change_reaches_subscribers() {
+        let (m, _) = mock("normal");
+        let mut rx = m.subscribe();
+        m.announce_activity_changed();
+        assert!(drain(&mut rx)
+            .iter()
+            .any(|e| matches!(e, Event::ActivityChanged)));
+    }
+
+    #[test]
     fn an_armed_read_failure_fails_once() {
         let (m, _) = mock("normal");
         m.fail_next_diff_read(DiffRead::File);

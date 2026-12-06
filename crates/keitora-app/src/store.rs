@@ -137,6 +137,15 @@ reads! {
     ActiveTasks => tasks.active_tasks as "read_active_tasks",
 }
 
+/// The rail's first batch: every startup read but `Activity`, which follows in its own
+/// read so the rail can show before workflow states are known.
+pub fn first_batch_reads() -> Vec<Read> {
+    initial_reads()
+        .into_iter()
+        .filter(|r| *r != Read::Activity)
+        .collect()
+}
+
 /// A read's result, or an event's payload, as a store update.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
@@ -308,6 +317,10 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
         Event::DepsStatus(s) => (vec![Update::Deps(s)], vec![]),
         Event::DepsProgress(p) => (vec![Update::DepsProgress(p)], vec![]),
         Event::DrivesChanged { project } => (vec![], vec![Read::Drives(project)]),
+        // A background workflow discovery changed a selection: the stage rows read again.
+        // The rail takes this event before routing, to run the read off its event loop and
+        // coalesce a burst of them into one.
+        Event::ActivityChanged => (vec![], vec![Read::Activity]),
         // The rail shows each worktree's claimed task; the board reads the rest itself.
         Event::TasksChanged => (vec![], vec![Read::ActiveTasks, Read::Overview]),
         // Only an open diff view reads diffs; the rail has nothing to repeat.
@@ -2374,6 +2387,19 @@ mod tests {
         }
         assert_eq!(Read::Projects.phase(), "read_projects");
         assert_eq!(Read::Drives("x".into()).phase(), "read_drives");
+        assert!(names.contains(&"read_activity"));
+    }
+
+    #[test]
+    fn the_first_batch_is_every_startup_read_but_activity() {
+        let all = initial_reads();
+        assert!(all.contains(&Read::Activity));
+        let first = first_batch_reads();
+        assert!(!first.contains(&Read::Activity));
+        for r in all.iter().filter(|r| **r != Read::Activity) {
+            assert!(first.contains(r), "{r:?} is in the first batch");
+        }
+        assert_eq!(first.len() + 1, all.len());
     }
 
     #[test]
@@ -2509,6 +2535,15 @@ mod tests {
         let (ups, reads) = route_event(Event::TasksChanged);
         assert!(ups.is_empty());
         assert_eq!(reads, vec![Read::ActiveTasks, Read::Overview]);
+    }
+
+    /// A finished workflow discovery re-reads activity and nothing else.
+    #[test]
+    fn an_activity_change_routes_to_the_activity_read_only() {
+        assert_eq!(
+            route_event(Event::ActivityChanged),
+            (vec![], vec![Read::Activity])
+        );
     }
 
     /// A resume notice is for the pane overlay store: the rail neither updates nor

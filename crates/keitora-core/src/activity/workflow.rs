@@ -4,6 +4,7 @@
 //! read-only: Keitora never creates, writes, renames, or deletes the file.**
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use keitora_probe_counters::{Counter, Global, Probe};
@@ -262,8 +263,18 @@ const STATE_FILENAME: &str = "WORKFLOW_STATE.json";
 const MAX_DISCOVERY_DEPTH: usize = 4;
 /// Hard cap on directories visited during one discovery pass.
 const MAX_DIRS_VISITED: usize = 2000;
-/// Directory names skipped at every depth during discovery.
-const EXCLUDED_DIRS: [&str; 5] = ["node_modules", "target", ".git", "Saved", "Intermediate"];
+/// Directory names skipped at every depth during discovery. Besides package and VCS
+/// dirs, these are build output trees (Rust, Unreal) that can hold thousands of dirs and
+/// never contain a workflow file.
+const EXCLUDED_DIRS: [&str; 7] = [
+    "node_modules",
+    "target",
+    ".git",
+    "Saved",
+    "Intermediate",
+    "Binaries",
+    "DerivedDataCache",
+];
 /// Re-run discovery at most this often while no file matches the current branch.
 const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// Re-run discovery at most this often once a file matches — only to pick up a newer
@@ -287,16 +298,42 @@ fn candidate_branch(path: &Path) -> Option<(String, i64)> {
 /// [`MAX_DIRS_VISITED`] dirs, skipping [`EXCLUDED_DIRS`] and dot-dirs. Only files named
 /// exactly `WORKFLOW_STATE.json` count.
 pub fn discover(worktree: &Path, current_branch: &str) -> Option<PathBuf> {
-    discover_counted(worktree, current_branch, Global)
+    discover_counted(worktree, current_branch, Global, || false).unwrap_or(None)
 }
 
-/// [`discover`], counting the walk and every directory it reads into `probe`.
-fn discover_counted(worktree: &Path, current_branch: &str, probe: impl Probe) -> Option<PathBuf> {
+/// A walk given up because its stop flag was set; it saw only part of the tree, so it
+/// has no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Aborted;
+
+/// [`discover`], giving up between directories once `stop` is set, so whoever owns the
+/// walking thread can let it go without waiting for the whole tree.
+pub fn discover_until(
+    worktree: &Path,
+    current_branch: &str,
+    stop: &AtomicBool,
+) -> Result<Option<PathBuf>, Aborted> {
+    discover_counted(worktree, current_branch, Global, || {
+        stop.load(Ordering::SeqCst)
+    })
+}
+
+/// [`discover`], counting the walk and every directory it reads into `probe`, and
+/// checking `abort` before each directory.
+fn discover_counted(
+    worktree: &Path,
+    current_branch: &str,
+    probe: impl Probe,
+    abort: impl Fn() -> bool,
+) -> Result<Option<PathBuf>, Aborted> {
     probe.inc(Counter::DiscoverWalk);
     let mut best: Option<(i64, PathBuf)> = None;
     let mut visited = 0usize;
     let mut queue: Vec<(PathBuf, usize)> = vec![(worktree.to_path_buf(), 0)];
     while let Some((dir, depth)) = queue.pop() {
+        if abort() {
+            return Err(Aborted);
+        }
         if visited >= MAX_DIRS_VISITED {
             break;
         }
@@ -334,7 +371,7 @@ fn discover_counted(worktree: &Path, current_branch: &str, probe: impl Probe) ->
             }
         }
     }
-    best.map(|(_, path)| path)
+    Ok(best.map(|(_, path)| path))
 }
 
 /// Per-worktree cached discovery + last-good state.
@@ -345,10 +382,17 @@ pub struct WorkflowSlot {
     branch: Option<String>,
     last_good: Option<WorkflowState>,
     last_mtime: i64,
-    /// When discovery last ran; `None` until the first probe, which is therefore immediate.
-    /// Never backdated: `Instant` counts from boot on Windows, so `now - interval` panics
-    /// when the machine has been up for less than `interval`.
+    /// When discovery was last queued; `None` until the first probe, which is therefore
+    /// immediate. Never backdated: `Instant` counts from boot on Windows, so
+    /// `now - interval` panics when the machine has been up for less than `interval`.
+    /// "Due now" is always expressed as `None`.
     last_probe: Option<Instant>,
+    /// A discovery job is queued or running; no second job is queued for the slot until
+    /// it is installed. The job carries its own branch.
+    pending: bool,
+    /// Mtime of the root `WORKFLOW_STATE.json` at its last fast-path check (`None` when
+    /// it was missing or never checked), so an unchanged root file is not re-parsed.
+    root_seen: Option<i64>,
 }
 
 impl WorkflowSlot {
@@ -360,15 +404,120 @@ impl WorkflowSlot {
     }
 }
 
-/// Read (and cache) one worktree's workflow state for this tick. Returns `None` when no
-/// file records the current branch; a last-good value (with `unreadable=true`) when the
-/// latest read failed; the fresh value on success. Never panics, never retries in a loop.
+/// A directory walk to run off the caller's thread: find the newest workflow file under
+/// `path` recording `branch` (see [`discover`]), then hand the result to
+/// [`install_discovery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryJob {
+    pub path: PathBuf,
+    pub branch: String,
+}
+
+/// Branch bookkeeping and the due check for one worktree's discovery. The only place
+/// `slot.branch` and `slot.last_probe` advance. Returns a job when a walk is due (branch
+/// changed, the selection vanished, or the probe interval elapsed) and none is pending
+/// yet; the walk itself is the caller's to run, followed by [`install_discovery`].
+///
+/// While the branch is unknown or HEAD is detached no job is queued, so the current
+/// selection is held.
+pub fn queue_discovery(
+    slot: &mut WorkflowSlot,
+    worktree: &Path,
+    branch: Option<&str>,
+) -> Option<DiscoveryJob> {
+    let known_branch = branch.filter(|b| !super::branch::is_detached(b));
+    let branch_changed = slot.branch.as_deref() != branch;
+    if branch_changed {
+        slot.branch = branch.map(str::to_string);
+        slot.last_mtime = 0;
+        slot.root_seen = None;
+    }
+
+    let cur = known_branch?;
+    let vanished = slot.path.as_ref().is_some_and(|p| !p.is_file());
+    let interval = if slot.path.is_some() {
+        MATCHED_PROBE_INTERVAL
+    } else {
+        PROBE_INTERVAL
+    };
+    let due = slot.last_probe.is_none_or(|at| at.elapsed() >= interval);
+    if !(branch_changed || vanished || due) {
+        return None;
+    }
+    if slot.pending {
+        return None;
+    }
+    slot.pending = true;
+    slot.last_probe = Some(Instant::now());
+    Some(DiscoveryJob {
+        path: worktree.to_path_buf(),
+        branch: cur.to_string(),
+    })
+}
+
+/// Apply a finished walk for `job_branch` to the slot; returns whether the selection
+/// changed (a new file, or none any more). A result for a branch the slot has since left
+/// is dropped and the slot made due on the next tick rather than after the probe
+/// interval; otherwise `found` becomes the selection. A branch that left and came back
+/// while the walk ran still gets the result, which is valid for it.
+pub fn install_discovery(
+    slot: &mut WorkflowSlot,
+    job_branch: &str,
+    found: Option<PathBuf>,
+) -> bool {
+    slot.pending = false;
+    if slot.branch.as_deref() != Some(job_branch) {
+        slot.last_probe = None;
+        return false;
+    }
+    if found == slot.path {
+        return false;
+    }
+    slot.clear();
+    slot.path = found;
+    // The walk may have started before a root file the fast path has since adopted;
+    // forget the root check so a cleared selection looks at the root file again.
+    slot.root_seen = None;
+    true
+}
+
+/// Give up on a slot's queued or running walk without a result (the walk panicked or
+/// could not be started): nothing is pending any more and the slot is due again.
+pub fn abandon_discovery(slot: &mut WorkflowSlot) {
+    slot.pending = false;
+    slot.last_probe = None;
+}
+
+/// Queue, walk inline, install, then read: one worktree's workflow state with discovery
+/// run synchronously on the calling thread.
+#[cfg(test)]
+fn read_workflow_blocking(
+    slot: &mut WorkflowSlot,
+    worktree: &Path,
+    branch: Option<&str>,
+    now_ms: i64,
+) -> Option<WorkflowState> {
+    if let Some(job) = queue_discovery(slot, worktree, branch) {
+        let found = discover(&job.path, &job.branch);
+        install_discovery(slot, &job.branch, found);
+    }
+    read_workflow(slot, worktree, branch, now_ms)
+}
+
+/// Read (and cache) one worktree's workflow state for this tick from the slot's current
+/// selection. Never walks: selection changes come from [`install_discovery`], plus one
+/// fast path — with nothing selected, a root `WORKFLOW_STATE.json` recording the current
+/// branch is adopted at once (checked again only when its mtime changes).
+///
+/// Returns `None` when nothing is selected; a last-good value (with `unreadable=true`)
+/// when the latest read failed; the fresh value on success. Never panics, never retries
+/// in a loop.
 ///
 /// `branch` is the worktree's current git branch, supplied by the caller (the activity
-/// engine's pure-fs branch reader). Only a file recording that branch is shown (see
-/// [`discover`]). While the branch is unknown or HEAD is detached (e.g. mid-rebase) the
-/// current selection is held rather than re-selected. This reader never spawns a
-/// subprocess.
+/// engine's pure-fs branch reader); the slot's branch bookkeeping is done by
+/// [`queue_discovery`]. A selection rewritten to record another branch is dropped. While
+/// the branch is unknown or HEAD is detached the current selection is held. This reader
+/// never spawns a subprocess.
 pub fn read_workflow(
     slot: &mut WorkflowSlot,
     worktree: &Path,
@@ -376,26 +525,16 @@ pub fn read_workflow(
     now_ms: i64,
 ) -> Option<WorkflowState> {
     let known_branch = branch.filter(|b| !super::branch::is_detached(b));
-    let branch_changed = slot.branch.as_deref() != branch;
-    if branch_changed {
-        slot.branch = branch.map(str::to_string);
-        slot.last_mtime = 0;
-    }
 
-    if let Some(cur) = known_branch {
-        let vanished = slot.path.as_ref().is_some_and(|p| !p.is_file());
-        let interval = if slot.path.is_some() {
-            MATCHED_PROBE_INTERVAL
-        } else {
-            PROBE_INTERVAL
-        };
-        let due = slot.last_probe.is_none_or(|at| at.elapsed() >= interval);
-        if branch_changed || vanished || due {
-            slot.last_probe = Some(Instant::now());
-            let found = discover(worktree, cur);
-            if found != slot.path {
-                slot.clear();
-                slot.path = found;
+    if let (None, Some(cur)) = (&slot.path, known_branch) {
+        let root = worktree.join(STATE_FILENAME);
+        let mtime = mtime_ms(&root);
+        if mtime != slot.root_seen {
+            slot.root_seen = mtime;
+            if mtime.is_some()
+                && candidate_branch(&root).is_some_and(|(recorded, _)| recorded == cur)
+            {
+                slot.path = Some(root);
             }
         }
     }
@@ -435,8 +574,13 @@ pub fn read_workflow(
             Some(st)
         }
         None => {
-            // Keep serving the last good value, flagged unreadable; next tick retries.
-            slot.last_good.clone().map(|mut good| {
+            // Keep serving the last good value, flagged unreadable; next tick retries. A
+            // value read for another branch is not served: after a branch switch the old
+            // selection's stage would show until the walk for the new branch installs.
+            let ours = |good: &WorkflowState| {
+                known_branch.is_none() || good.branch.as_deref() == known_branch
+            };
+            slot.last_good.clone().filter(ours).map(|mut good| {
                 good.stale = is_stale(&good.stage, good.file_mtime, now_ms);
                 good.unreadable = true;
                 good
@@ -679,6 +823,8 @@ mod tests {
         write_state(&sub, "plan", "me/feat");
         // Excluded dirs, dot-dirs and backup names never count, even on a match.
         write_state(&root.join("node_modules").join("pkg"), "plan", "me/feat");
+        write_state(&root.join("Binaries").join("Win64"), "plan", "me/feat");
+        write_state(&root.join("DerivedDataCache"), "plan", "me/feat");
         write_state(&root.join(".hidden"), "plan", "me/feat");
         std::fs::write(
             root.join("WORKFLOW_STATE-before-rebase.json"),
@@ -699,15 +845,38 @@ mod tests {
         write_state(&root.join(".hidden"), "plan", "me/feat");
         let reg = keitora_probe_counters::Registry::new();
         assert_eq!(
-            discover_counted(root, "me/feat", &reg),
-            Some(sub.join(STATE_FILENAME))
+            discover_counted(root, "me/feat", &reg, || false),
+            Ok(Some(sub.join(STATE_FILENAME)))
         );
         assert_eq!(reg.counter(Counter::DiscoverWalk), 1);
         // The root, `plans` and `plans/wt`.
         assert_eq!(reg.counter(Counter::DirRead), 3);
-        discover_counted(root, "me/other", &reg);
+        discover_counted(root, "me/other", &reg, || false).unwrap();
         assert_eq!(reg.counter(Counter::DiscoverWalk), 2);
         assert_eq!(reg.counter(Counter::DirRead), 6);
+    }
+
+    #[test]
+    fn a_walk_gives_up_between_directories_once_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_state(&root.join("a").join("b"), "plan", "me/feat");
+        let stop = AtomicBool::new(true);
+        assert_eq!(discover_until(root, "me/feat", &stop), Err(Aborted));
+        // Stopped after the root: the nested file is never reached.
+        let reg = keitora_probe_counters::Registry::new();
+        let checks = std::cell::Cell::new(0);
+        let abort = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        };
+        assert_eq!(discover_counted(root, "me/feat", &reg, abort), Err(Aborted));
+        assert_eq!(reg.counter(Counter::DirRead), 1);
+        stop.store(false, Ordering::SeqCst);
+        assert_eq!(
+            discover_until(root, "me/feat", &stop),
+            Ok(Some(root.join("a").join("b").join(STATE_FILENAME)))
+        );
     }
 
     #[test]
@@ -724,7 +893,7 @@ mod tests {
         let root = tmp.path();
         write_state(root, "implementing", "me/finished");
         let mut slot = WorkflowSlot::default();
-        assert!(read_workflow(&mut slot, root, Some("me/parking"), now_ms()).is_none());
+        assert!(read_workflow_blocking(&mut slot, root, Some("me/parking"), now_ms()).is_none());
         // A file that records no branch never matches either.
         std::fs::write(root.join(STATE_FILENAME), r#"{"stage":"plan"}"#).unwrap();
         assert_eq!(discover(root, "me/parking"), None);
@@ -737,7 +906,7 @@ mod tests {
         write_state(root, "review_gate", "old/work");
         write_state(&root.join("FEATURE"), "implementing", "me/feature");
         let mut slot = WorkflowSlot::default();
-        let st = read_workflow(&mut slot, root, Some("me/feature"), now_ms()).unwrap();
+        let st = read_workflow_blocking(&mut slot, root, Some("me/feature"), now_ms()).unwrap();
         assert_eq!(st.stage, "implementing");
         assert!(!st.branch_mismatch);
     }
@@ -750,7 +919,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         write_state(&root.join("B"), "plan", "feat");
         let mut slot = WorkflowSlot::default();
-        let st = read_workflow(&mut slot, root, Some("feat"), now_ms()).unwrap();
+        let st = read_workflow_blocking(&mut slot, root, Some("feat"), now_ms()).unwrap();
         assert_eq!(st.stage, "plan");
         // Equal mtimes resolve deterministically (largest path).
         let a = root.join("A").join(STATE_FILENAME);
@@ -773,11 +942,11 @@ mod tests {
         write_state(&root.join("B"), "testing", "br/b");
         let mut slot = WorkflowSlot::default();
         let now = now_ms();
-        let a = read_workflow(&mut slot, root, Some("br/a"), now).unwrap();
+        let a = read_workflow_blocking(&mut slot, root, Some("br/a"), now).unwrap();
         assert_eq!(a.stage, "implementing");
-        let b = read_workflow(&mut slot, root, Some("br/b"), now).unwrap();
+        let b = read_workflow_blocking(&mut slot, root, Some("br/b"), now).unwrap();
         assert_eq!(b.stage, "testing");
-        assert!(read_workflow(&mut slot, root, Some("me/parking"), now).is_none());
+        assert!(read_workflow_blocking(&mut slot, root, Some("me/parking"), now).is_none());
     }
 
     #[test]
@@ -787,15 +956,17 @@ mod tests {
         write_state(&root.join("F"), "finalization", "me/feat");
         let mut slot = WorkflowSlot::default();
         let now = now_ms() + 100 * HOUR;
-        assert!(read_workflow(&mut slot, root, Some("me/feat"), now).is_some());
+        assert!(read_workflow_blocking(&mut slot, root, Some("me/feat"), now).is_some());
         // Mid-rebase: detached, and well past every probe interval.
         age_probe(&mut slot, MATCHED_PROBE_INTERVAL);
-        let st = read_workflow(&mut slot, root, Some("0123456 (detached)"), now).unwrap();
+        let st = read_workflow_blocking(&mut slot, root, Some("0123456 (detached)"), now).unwrap();
         assert_eq!(st.stage, "finalization");
         assert!(!st.branch_mismatch);
         // Never matched and detached → nothing.
         let mut fresh = WorkflowSlot::default();
-        assert!(read_workflow(&mut fresh, root, Some("0123456 (detached)"), now).is_none());
+        assert!(
+            read_workflow_blocking(&mut fresh, root, Some("0123456 (detached)"), now).is_none()
+        );
     }
 
     #[test]
@@ -805,10 +976,10 @@ mod tests {
         write_state(root, "implementing", "me/feat");
         let mut slot = WorkflowSlot::default();
         let now = now_ms();
-        assert!(read_workflow(&mut slot, root, Some("me/feat"), now).is_some());
+        assert!(read_workflow_blocking(&mut slot, root, Some("me/feat"), now).is_some());
         std::thread::sleep(Duration::from_millis(20));
         write_state(root, "plan", "me/next");
-        assert!(read_workflow(&mut slot, root, Some("me/feat"), now).is_none());
+        assert!(read_workflow_blocking(&mut slot, root, Some("me/feat"), now).is_none());
     }
 
     #[test]
@@ -818,19 +989,19 @@ mod tests {
         write_state(&root.join("OLD"), "complete", "feat");
         let mut slot = WorkflowSlot::default();
         let now = now_ms();
-        let old = read_workflow(&mut slot, root, Some("feat"), now).unwrap();
+        let old = read_workflow_blocking(&mut slot, root, Some("feat"), now).unwrap();
         assert_eq!(old.stage, "complete");
         // A new workflow starts on the same branch.
         std::thread::sleep(Duration::from_millis(20));
         write_state(&root.join("NEW"), "plan", "feat");
         age_probe(&mut slot, PROBE_INTERVAL);
-        let held = read_workflow(&mut slot, root, Some("feat"), now).unwrap();
+        let held = read_workflow_blocking(&mut slot, root, Some("feat"), now).unwrap();
         assert_eq!(
             held.stage, "complete",
             "no re-walk at the fast interval once matched"
         );
         age_probe(&mut slot, MATCHED_PROBE_INTERVAL);
-        let new = read_workflow(&mut slot, root, Some("feat"), now).unwrap();
+        let new = read_workflow_blocking(&mut slot, root, Some("feat"), now).unwrap();
         assert_eq!(new.stage, "plan");
     }
 
@@ -841,19 +1012,233 @@ mod tests {
         let mut slot = WorkflowSlot::default();
         assert!(slot.last_probe.is_none(), "a new slot is never backdated");
         let now = now_ms();
-        // Nothing yet: the first tick still probes (and records when).
-        assert!(read_workflow(&mut slot, root, Some("feat"), now).is_none());
+        // Nothing yet: the first tick still queues a probe (and records when).
+        let job = queue_discovery(&mut slot, root, Some("feat")).expect("first tick probes");
+        assert_eq!(
+            job,
+            DiscoveryJob {
+                path: root.to_path_buf(),
+                branch: "feat".into()
+            }
+        );
         assert!(slot.last_probe.is_some());
-        // A matching file appears, but the unmatched interval has not elapsed.
-        write_state(root, "plan", "feat");
+        // Pending: no second job until the first is installed.
+        assert!(queue_discovery(&mut slot, root, Some("feat")).is_none());
+        let found = discover(&job.path, &job.branch);
+        assert_eq!(found, None);
+        assert!(!install_discovery(&mut slot, &job.branch, found));
+        // A nested match appears (a root file would be adopted by the fast path), but the
+        // unmatched interval has not elapsed.
+        write_state(&root.join("sub"), "plan", "feat");
+        assert!(queue_discovery(&mut slot, root, Some("feat")).is_none());
         assert!(read_workflow(&mut slot, root, Some("feat"), now).is_none());
         age_probe(&mut slot, PROBE_INTERVAL);
+        let job = queue_discovery(&mut slot, root, Some("feat")).expect("due after interval");
+        let found = discover(&job.path, &job.branch);
+        assert!(install_discovery(&mut slot, &job.branch, found));
         assert_eq!(
             read_workflow(&mut slot, root, Some("feat"), now)
                 .unwrap()
                 .stage,
             "plan"
         );
+    }
+
+    #[test]
+    fn a_pending_slot_is_not_requeued_even_when_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut slot = WorkflowSlot::default();
+        let job = queue_discovery(&mut slot, root, Some("feat")).unwrap();
+        assert!(slot.pending);
+        age_probe(&mut slot, MATCHED_PROBE_INTERVAL);
+        assert!(queue_discovery(&mut slot, root, Some("feat")).is_none());
+        install_discovery(&mut slot, &job.branch, None);
+        assert!(!slot.pending);
+        // Installed and still past the interval: due again.
+        assert!(queue_discovery(&mut slot, root, Some("feat")).is_some());
+    }
+
+    #[test]
+    fn a_branch_change_while_pending_drops_the_stale_result_and_requeues_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_state(&root.join("A"), "implementing", "br/a");
+        write_state(&root.join("B"), "testing", "br/b");
+        let mut slot = WorkflowSlot::default();
+        let now = now_ms();
+        let job = queue_discovery(&mut slot, root, Some("br/a")).unwrap();
+        // The branch moves on while the walk for `br/a` runs.
+        assert!(queue_discovery(&mut slot, root, Some("br/b")).is_none());
+        let found = discover(&job.path, &job.branch);
+        assert!(found.is_some());
+        assert!(!install_discovery(&mut slot, &job.branch, found));
+        assert!(!slot.pending);
+        assert!(
+            slot.last_probe.is_none(),
+            "a stale result leaves the slot due"
+        );
+        assert!(slot.path.is_none(), "a stale result is never selected");
+        // Due on the very next tick, not after the probe interval.
+        let job = queue_discovery(&mut slot, root, Some("br/b")).expect("requeued at once");
+        assert_eq!(job.branch, "br/b");
+        let found = discover(&job.path, &job.branch);
+        assert!(install_discovery(&mut slot, &job.branch, found));
+        assert_eq!(
+            read_workflow(&mut slot, root, Some("br/b"), now)
+                .unwrap()
+                .stage,
+            "testing"
+        );
+        // Settled: not due again until the interval.
+        assert!(queue_discovery(&mut slot, root, Some("br/b")).is_none());
+    }
+
+    #[test]
+    fn install_reports_changed_then_unchanged_on_a_matching_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sub = root.join("plans").join("x");
+        write_state(&sub, "plan", "feat");
+        let mut slot = WorkflowSlot::default();
+        let now = now_ms();
+        let job = queue_discovery(&mut slot, root, Some("feat")).unwrap();
+        let found = discover(&job.path, &job.branch);
+        assert_eq!(found, Some(sub.join(STATE_FILENAME)));
+        assert!(install_discovery(&mut slot, &job.branch, found.clone()));
+        assert_eq!(
+            read_workflow(&mut slot, root, Some("feat"), now)
+                .unwrap()
+                .stage,
+            "plan"
+        );
+        age_probe(&mut slot, MATCHED_PROBE_INTERVAL);
+        let job = queue_discovery(&mut slot, root, Some("feat")).unwrap();
+        assert!(!install_discovery(&mut slot, &job.branch, found));
+        // An unchanged install keeps the cached read.
+        assert!(slot.last_good.is_some());
+    }
+
+    #[test]
+    fn the_root_fast_path_adopts_a_matching_root_file_without_walking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_state(root, "implementing", "feat");
+        let mut slot = WorkflowSlot::default();
+        let now = now_ms();
+        let st = read_workflow(&mut slot, root, Some("feat"), now).expect("root adopted");
+        assert_eq!(st.stage, "implementing");
+        assert_eq!(slot.path, Some(root.join(STATE_FILENAME)));
+        assert!(slot.last_probe.is_none(), "no discovery was queued or run");
+    }
+
+    #[test]
+    fn the_root_fast_path_ignores_another_branch_and_skips_an_unchanged_root_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_state(root, "review_gate", "old-work");
+        let mut slot = WorkflowSlot::default();
+        let now = now_ms();
+        assert!(read_workflow(&mut slot, root, Some("feat"), now).is_none());
+        assert!(slot.path.is_none());
+        let seen = slot.root_seen.expect("the root file's mtime is remembered");
+        // Make the root file match without touching its mtime: a skipped check never
+        // notices, which proves the file is not re-parsed while `root_seen` holds.
+        let file = root.join(STATE_FILENAME);
+        let t = std::fs::metadata(&file).unwrap().modified().unwrap();
+        write_state(root, "plan", "feat");
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        assert_eq!(mtime_ms(&file), Some(seen));
+        assert!(read_workflow(&mut slot, root, Some("feat"), now).is_none());
+        assert_eq!(slot.root_seen, Some(seen));
+        assert!(slot.path.is_none());
+        // A new mtime is noticed and the now-matching file adopted.
+        std::thread::sleep(Duration::from_millis(20));
+        filetime_bump(&file);
+        assert_eq!(
+            read_workflow(&mut slot, root, Some("feat"), now)
+                .unwrap()
+                .stage,
+            "plan"
+        );
+        assert_ne!(slot.root_seen, Some(seen));
+        // A branch change forgets the check, so the root file is looked at again.
+        queue_discovery(&mut slot, root, Some("other"));
+        assert!(slot.root_seen.is_none());
+    }
+
+    #[test]
+    fn a_newer_nested_match_replaces_the_root_selection_after_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_state(root, "complete", "feat");
+        let mut slot = WorkflowSlot::default();
+        let now = now_ms();
+        let job = queue_discovery(&mut slot, root, Some("feat")).unwrap();
+        // The fast path shows the root file while the walk is still pending.
+        assert_eq!(
+            read_workflow(&mut slot, root, Some("feat"), now)
+                .unwrap()
+                .stage,
+            "complete"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        let nested = root.join("plans").join("next");
+        write_state(&nested, "plan", "feat");
+        let found = discover(&job.path, &job.branch);
+        assert_eq!(found, Some(nested.join(STATE_FILENAME)));
+        assert!(install_discovery(&mut slot, &job.branch, found));
+        assert_eq!(
+            read_workflow(&mut slot, root, Some("feat"), now)
+                .unwrap()
+                .stage,
+            "plan"
+        );
+    }
+
+    #[test]
+    fn an_install_that_clears_the_selection_rechecks_the_root_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut slot = WorkflowSlot::default();
+        let now = now_ms();
+        // The walk is queued before the root file exists, so it will find nothing.
+        let job = queue_discovery(&mut slot, root, Some("feat")).unwrap();
+        let found = discover(&job.path, &job.branch);
+        assert_eq!(found, None);
+        // Meanwhile the root file appears and the fast path adopts it.
+        write_state(root, "implementing", "feat");
+        assert!(read_workflow(&mut slot, root, Some("feat"), now).is_some());
+        assert!(slot.root_seen.is_some());
+        // The late install clears the selection; the root file is adopted again at once
+        // rather than after the next walk.
+        assert!(install_discovery(&mut slot, &job.branch, found));
+        assert!(slot.path.is_none());
+        assert!(slot.root_seen.is_none());
+        assert_eq!(
+            read_workflow(&mut slot, root, Some("feat"), now)
+                .unwrap()
+                .stage,
+            "implementing"
+        );
+    }
+
+    #[test]
+    fn an_abandoned_walk_clears_pending_and_is_due_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut slot = WorkflowSlot::default();
+        queue_discovery(&mut slot, root, Some("br/a")).unwrap();
+        assert!(queue_discovery(&mut slot, root, Some("br/b")).is_none());
+        abandon_discovery(&mut slot);
+        assert!(!slot.pending);
+        assert!(slot.last_probe.is_none());
+        assert!(queue_discovery(&mut slot, root, Some("br/b")).is_some());
     }
 
     fn write_state(dir: &Path, stage: &str, branch: &str) {
@@ -874,7 +1259,7 @@ mod tests {
         .unwrap();
         let mut slot = WorkflowSlot::default();
         let now = now_ms();
-        let first = read_workflow(&mut slot, root, Some("me/feat"), now).unwrap();
+        let first = read_workflow_blocking(&mut slot, root, Some("me/feat"), now).unwrap();
         assert_eq!(first.stage, "implementing");
         assert!(!first.unreadable);
 
@@ -882,14 +1267,38 @@ mod tests {
         std::fs::write(&file, "{ broken").unwrap();
         // ensure mtime differs
         filetime_bump(&file);
-        let second = read_workflow(&mut slot, root, Some("me/feat"), now);
+        let second = read_workflow_blocking(&mut slot, root, Some("me/feat"), now);
         let second = second.expect("serves last good");
         assert_eq!(second.stage, "implementing");
         assert!(second.unreadable);
 
         // Delete → None.
         std::fs::remove_file(&file).unwrap();
-        assert!(read_workflow(&mut slot, root, Some("me/feat"), now).is_none());
+        assert!(read_workflow_blocking(&mut slot, root, Some("me/feat"), now).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_selection_after_a_branch_switch_serves_nothing_from_the_old_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_state(&root.join("A"), "implementing", "br/a");
+        let mut slot = WorkflowSlot::default();
+        let now = now_ms();
+        let a = read_workflow_blocking(&mut slot, root, Some("br/a"), now).unwrap();
+        assert_eq!(a.stage, "implementing");
+        // The old selection turns unreadable as the branch switches, before the walk for
+        // the new branch has installed.
+        std::fs::write(root.join("A").join(STATE_FILENAME), "{ broken").unwrap();
+        assert!(queue_discovery(&mut slot, root, Some("br/b")).is_some());
+        assert_eq!(read_workflow(&mut slot, root, Some("br/b"), now), None);
+        // On the branch it was read for, the last good value is still served.
+        let mut held = WorkflowSlot::default();
+        write_state(&root.join("C"), "testing", "br/c");
+        assert!(read_workflow_blocking(&mut held, root, Some("br/c"), now).is_some());
+        std::fs::write(root.join("C").join(STATE_FILENAME), "{ broken").unwrap();
+        filetime_bump(&root.join("C").join(STATE_FILENAME));
+        let st = read_workflow(&mut held, root, Some("br/c"), now).unwrap();
+        assert!(st.unreadable && st.stage == "testing");
     }
 
     // Nudge mtime forward so the cache re-reads (resolution can be coarse).

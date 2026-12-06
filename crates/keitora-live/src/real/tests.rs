@@ -1571,6 +1571,58 @@ fn a_build_in_the_home_s_ubt_log_lights_its_worktree_lane() {
     b.quiesce();
 }
 
+/// Remove alpha's root workflow file and put a nested one in its place, recording alpha's
+/// own branch, so only a discovery walk can find it.
+fn nest_alpha_workflow(sb: &TestHome) {
+    let alpha = sb.root().join("repos").join("proj-wt").join("alpha");
+    let _ = std::fs::remove_file(alpha.join("WORKFLOW_STATE.json"));
+    let dir = alpha.join("plans").join("x");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("WORKFLOW_STATE.json"),
+        r#"{"stage":"testing","branch":"alpha"}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_nested_workflow_file_is_announced_once_discovery_finishes() {
+    let (b, _, tmp) = real_backend(&World::standard());
+    nest_alpha_workflow(&th_of(&tmp));
+    let mut rx = b.subscribe();
+    let first = block_on(b.worktree_activity()).unwrap();
+    let alpha = first.iter().find(|r| r.worktree == "alpha").unwrap();
+    assert!(alpha.workflow.is_none(), "the read never walks");
+    b.quiesce();
+    let told = received(&mut rx);
+    assert!(
+        told.iter().any(|e| matches!(e, Event::ActivityChanged)),
+        "{told:?}"
+    );
+    let again = block_on(b.worktree_activity()).unwrap();
+    let alpha = again.iter().find(|r| r.worktree == "alpha").unwrap();
+    assert_eq!(
+        alpha.workflow.as_ref().map(|w| w.stage.as_str()),
+        Some("testing")
+    );
+    b.quiesce();
+}
+
+#[test]
+fn nothing_is_announced_once_the_backend_is_dropped() {
+    let (b, _, tmp) = real_backend(&World::standard());
+    nest_alpha_workflow(&th_of(&tmp));
+    let mut rx = b.subscribe();
+    block_on(b.worktree_activity()).unwrap();
+    let state = Arc::downgrade(&b.state);
+    b.state.drain_activity_discovery();
+    let _ = received(&mut rx);
+    drop(tmp);
+    drop(b);
+    assert!(state.upgrade().is_none(), "the hook holds no strong state");
+    assert!(received(&mut rx).is_empty());
+}
+
 #[test]
 fn a_switch_with_a_transcript_is_invalid() {
     let (b, _, _tmp) = real_backend(&World::standard());

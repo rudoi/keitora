@@ -4,31 +4,18 @@ use futures::future::{self, FutureExt};
 use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::settings::{ProjectSettingsSave, SettingsSnapshot, UserSettingsSave};
 use keitora_surfaces::{
-    BackendError, BackendFuture, CliKind, DepsStatus, DepsTier, DoctorRow, HealthFinding, Settings,
+    BackendFuture, CliKind, DepsStatus, DepsTier, DoctorRow, HealthFinding, Settings,
 };
 
 use crate::mock::{Action, Demo, State};
 
 impl Settings for Demo {
     fn get_settings(&self) -> BackendFuture<SettingsSnapshot> {
-        let (hold, v) = {
-            let mut st = self.inner.lock();
-            let (fail, hold) = st.settings_reads.begin();
-            let v = if fail {
-                Err(BackendError::Failed("injected failure: GetSettings".into()))
-            } else {
-                st.settings_snapshot()
-            };
-            (hold, v)
-        };
-        match hold {
-            None => future::ready(v).boxed(),
-            Some(rx) => async move {
-                let _ = rx.await;
-                v
-            }
-            .boxed(),
-        }
+        self.gated_read(
+            |st| &mut st.settings_reads,
+            "GetSettings",
+            State::settings_snapshot,
+        )
     }
 
     fn save_project_settings(&self, save: ProjectSettingsSave) -> BackendFuture<()> {

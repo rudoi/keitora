@@ -858,7 +858,7 @@ impl State {
             .live_flows(app_env)
             .map(|l| l.with_login_path(login_path, home.host.login_shell_path));
         let guard = Arc::new(FlowGuard::new(system_env(&home.host.spawn)).with_live(live));
-        Arc::new_cyclic(|me| {
+        let state = Arc::new_cyclic(|me| {
             let panes: Arc<dyn PaneControl> = match (parts.panes, &sessions) {
                 (Some(p), _) => p,
                 (None, Some(se)) => Arc::new(SessionPanes {
@@ -904,7 +904,27 @@ impl State {
                 #[cfg(test)]
                 serve_hook: Mutex::default(),
             }
-        })
+        });
+        // The hook holds the state weakly: the engine lives inside the state, so a strong
+        // reference would be a cycle.
+        state.activity.set_on_change({
+            let weak = Arc::downgrade(&state);
+            move || {
+                if let Some(s) = weak.upgrade() {
+                    if s.is_live() {
+                        s.send(Event::ActivityChanged);
+                    }
+                }
+            }
+        });
+        state
+    }
+
+    /// Wait until every workflow discovery queued so far is installed and its change hook
+    /// has returned.
+    #[cfg(test)]
+    pub(crate) fn drain_activity_discovery(&self) {
+        self.activity.drain_discovery();
     }
 
     /// The home this backend runs on.

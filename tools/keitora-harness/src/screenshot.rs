@@ -339,7 +339,7 @@ impl Scenario for ScreenshotRun {
             backend: ctx.demo,
         };
         let (handle, rail) = (ctx.window, ctx.rail);
-        RailView::when_loaded(&rail.clone(), cx, move |cx| capture(handle, rail, shot, cx));
+        RailView::when_settled(&rail.clone(), cx, move |cx| capture(handle, rail, shot, cx));
     }
 
     fn exit_code(&self) -> i32 {
@@ -358,7 +358,8 @@ pub fn to_logical(img: RgbaImage, scale: f32, logical: (f32, f32)) -> RgbaImage 
 
 /// Draw the loaded window offscreen and write it to `shot.path`: the rail (mid-drag with
 /// `drag_demo`) or the focus view (in a pane demo's state with `pane_demo`). Called once
-/// the rail's initial load is applied (`RailView::when_loaded`).
+/// the rail's initial load and its first activity answer (or a failed follow-up read) are
+/// applied (`RailView::when_settled`).
 pub fn capture(handle: AnyWindowHandle, rail: Entity<RailView>, shot: Shot, cx: &mut App) {
     let Shot {
         path,

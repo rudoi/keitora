@@ -68,7 +68,7 @@ use keitora_surfaces::clock::Clock;
 use keitora_surfaces::transfer::{TransferMode, TransferPreview};
 use keitora_surfaces::CliKind;
 use keitora_surfaces::{DaemonInfo, DaemonRecovery, DaemonState};
-use keitora_surfaces::{Keitora, Projects, SettingsSection, Timer, ACTIVITY_POLL};
+use keitora_surfaces::{Event, Keitora, Projects, SettingsSection, Timer, ACTIVITY_POLL};
 
 use crate::a11y::A11yFlagsExt as _;
 use crate::assets::{icon, UI_FONT};
@@ -81,7 +81,7 @@ use crate::ids;
 use crate::state_file::StateFile;
 use crate::store::intents::LaunchEffect;
 use crate::store::{
-    initial_reads, route_event, AttentionNews, Changes, DaemonView, DockModel, FocusTarget,
+    first_batch_reads, route_event, AttentionNews, Changes, DaemonView, DockModel, FocusTarget,
     LaneRoute, RailStore, Read, ReadyAction, Update,
 };
 use crate::theme::{hsla, mix, RailTheme};
@@ -268,6 +268,14 @@ pub enum OpenedMenu {
     },
 }
 
+/// The rail's activity reads: at most one in flight, plus whether another was asked for
+/// while it ran.
+#[derive(Default)]
+struct ActivityRead {
+    running: bool,
+    again: bool,
+}
+
 /// A restart the settings drawer asked for, watched until recovery reports how it went
 /// (`restart_outcome`): the daemon's pid and the recovery `seq` when it was confirmed.
 struct RestartWatch {
@@ -329,6 +337,11 @@ pub struct RailView {
     last_menu: Option<OpenedMenu>,
     /// The initial load has been applied.
     loaded: bool,
+    /// An activity read has been applied (or the first one failed): lane rows that come
+    /// from activity (stage, branch, build) are in place.
+    activity_applied: bool,
+    /// The activity read in flight, if any, and whether another was asked for meanwhile.
+    activity_read: ActivityRead,
     /// The project list's scroll position (auto-scrolled while dragging).
     scroll: ScrollHandle,
     /// The auto-scroll loop, and whether it is still stepping.
@@ -434,7 +447,9 @@ impl RailView {
         let mut events = controller.subscribe();
         let c = controller.clone();
         tasks.push(cx.spawn(async move |this, cx| {
-            let ups = c.read(initial_reads()).await;
+            // Activity is read on its own after this batch: the rail shows without waiting
+            // for it.
+            let ups = c.read(first_batch_reads()).await;
             if this.update(cx, |v, cx| v.apply(ups, cx)).is_err() {
                 return;
             }
@@ -446,13 +461,23 @@ impl RailView {
                 let ups = c.read(vec![Read::Drives(project)]).await;
                 let _ = this.update(cx, |v, cx| v.apply(ups, cx));
             }
-            // Observers (`when_loaded`) see this notification.
+            // Observers (`when_loaded`) see this notification. The activity follow-up runs
+            // as its own task so the event loop below keeps going while it is answered.
             let _ = this.update(cx, |v, cx| {
                 v.loaded = true;
                 keitora_probe_counters::stamps::stamp("first_rail_apply");
                 cx.notify();
+                v.read_activity(cx);
             });
             while let Some(ev) = events.next().await {
+                // An activity re-read is a whole-home compute: it runs off this loop and is
+                // coalesced, so a burst of announcements never holds up the other events.
+                if matches!(ev, Event::ActivityChanged) {
+                    if this.update(cx, |v, cx| v.read_activity(cx)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let (mut ups, reads) = route_event(ev);
                 ups.extend(c.read(reads).await);
                 if this.update(cx, |v, cx| v.apply(ups, cx)).is_err() {
@@ -461,11 +486,9 @@ impl RailView {
             }
         }));
         if opts.poll {
-            let c = controller.clone();
             tasks.push(cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(ACTIVITY_POLL).await;
-                let ups = c.read(vec![Read::Activity]).await;
-                if this.update(cx, |v, cx| v.apply(ups, cx)).is_err() {
+                if this.update(cx, |v, cx| v.read_activity(cx)).is_err() {
                     break;
                 }
             }));
@@ -490,6 +513,8 @@ impl RailView {
             hint_timer: None,
             last_menu: None,
             loaded: false,
+            activity_applied: false,
+            activity_read: ActivityRead::default(),
             scroll: ScrollHandle::new(),
             autoscroll: AutoScroll::default(),
             reveal_key: None,
@@ -645,7 +670,25 @@ impl RailView {
     /// Run `f` once the rail's initial load has been applied (now, if it has).
     #[cfg(any(test, feature = "perf", feature = "screenshot"))]
     pub fn when_loaded(rail: &Entity<Self>, cx: &mut App, f: impl FnOnce(&mut App) + 'static) {
-        if rail.read(cx).loaded {
+        Self::once(rail, cx, |r| r.loaded, f);
+    }
+
+    /// Run `f` once the initial load and the first activity answer have both been applied
+    /// (now, if they have): the lanes' activity rows, and so their heights, are in place.
+    #[cfg(any(test, feature = "perf", feature = "screenshot"))]
+    pub fn when_settled(rail: &Entity<Self>, cx: &mut App, f: impl FnOnce(&mut App) + 'static) {
+        Self::once(rail, cx, |r| r.loaded && r.activity_applied, f);
+    }
+
+    /// Run `f` the first time `ready` holds for the rail (now, if it does).
+    #[cfg(any(test, feature = "perf", feature = "screenshot"))]
+    fn once(
+        rail: &Entity<Self>,
+        cx: &mut App,
+        ready: fn(&Self) -> bool,
+        f: impl FnOnce(&mut App) + 'static,
+    ) {
+        if ready(rail.read(cx)) {
             f(cx);
             return;
         }
@@ -655,7 +698,7 @@ impl RailView {
         let held = Slot::clone(&slot);
         let mut f = Some(f);
         let sub = cx.observe(rail, move |rail, cx| {
-            if !rail.read(cx).loaded {
+            if !ready(rail.read(cx)) {
                 return;
             }
             if let Some(f) = f.take() {
@@ -732,6 +775,18 @@ impl RailView {
         self.loaded
     }
 
+    /// The first activity answer has been applied (see `when_settled`).
+    #[cfg(any(test, feature = "perf", feature = "screenshot"))]
+    pub fn activity_settled(&self) -> bool {
+        self.activity_applied
+    }
+
+    /// Mark the first activity answer as applied (see `when_settled`) and notify observers.
+    fn settle_activity(&mut self, cx: &mut Context<Self>) {
+        self.activity_applied = true;
+        cx.notify();
+    }
+
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
@@ -788,6 +843,13 @@ impl RailView {
     pub fn apply(&mut self, updates: Vec<Update>, cx: &mut Context<Self>) {
         if updates.is_empty() {
             return;
+        }
+        // Whichever activity read lands first (the follow-up, the poll or an
+        // `ActivityChanged` re-read) settles the rail.
+        if !self.activity_applied && updates.iter().any(|u| matches!(u, Update::Activity(_))) {
+            // The rail now shows its activity: the end of the time to a filled rail.
+            keitora_probe_counters::stamps::stamp("first_activity_apply");
+            self.settle_activity(cx);
         }
         let changes = self.store.apply_all(updates);
         self.sync(changes, cx);
@@ -1585,10 +1647,32 @@ impl RailView {
     /// Read the activity rows now, as the poll would (the screenshot demos run no poll).
     #[cfg_attr(not(any(test, feature = "screenshot")), allow(dead_code))] // the demos
     pub(crate) fn poll_activity_now(&mut self, cx: &mut Context<Self>) {
+        self.read_activity(cx);
+    }
+
+    /// Read the activity rows in a task of their own: the startup follow-up, the poll and
+    /// `ActivityChanged` all come here. While a read is in flight a request only marks it
+    /// stale, so any number of requests meanwhile costs one more read once it lands.
+    fn read_activity(&mut self, cx: &mut Context<Self>) {
+        if self.activity_read.running {
+            self.activity_read.again = true;
+            return;
+        }
+        self.activity_read.running = true;
         let read = self.controller.read(vec![Read::Activity]);
         cx.spawn(async move |this, cx| {
             let ups = read.await;
-            let _ = this.update(cx, |v, cx| v.apply(ups, cx));
+            let _ = this.update(cx, |v, cx| {
+                v.apply(ups, cx);
+                // Settled even when the read failed, so `when_settled` never hangs.
+                if !v.activity_applied {
+                    v.settle_activity(cx);
+                }
+                v.activity_read.running = false;
+                if std::mem::take(&mut v.activity_read.again) {
+                    v.read_activity(cx);
+                }
+            });
         })
         .detach();
     }

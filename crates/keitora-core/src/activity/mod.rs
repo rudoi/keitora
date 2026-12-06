@@ -20,14 +20,15 @@ pub mod workflow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use crate::projects::stores::ReadStores;
 use progress::BuildProgress;
-use workflow::{WorkflowSlot, WorkflowState};
+use workflow::{DiscoveryJob, WorkflowSlot, WorkflowState};
 
 /// Activity mutexes recover from a panicked holder: everything behind them is a cache
 /// that later ticks revalidate, so a panic costs one tick instead of leaving the rail
@@ -231,16 +232,69 @@ struct Prepared {
     workflow: Option<WorkflowState>,
 }
 
+/// How long dropping the engine waits for the discovery thread to exit before detaching
+/// it. A walk checks the stop flag between directories, so this only covers one
+/// directory read and an install.
+const DISCOVERY_JOIN_BOUND: Duration = Duration::from_millis(500);
+/// How often dropping the engine checks whether the discovery thread has exited.
+const DISCOVERY_JOIN_POLL: Duration = Duration::from_millis(5);
+
+/// Called after a discovery batch changed at least one worktree's workflow selection.
+type ChangeHook = Box<dyn Fn() + Send + Sync>;
+
+/// Test-only interception of a walk, run on the discovery thread before it (a panic in
+/// it counts as a panicked walk).
+#[cfg(test)]
+type DiscoverHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// The running discovery thread and the ends the engine keeps.
+struct Discovery {
+    jobs: mpsc::Sender<DiscoveryJob>,
+    thread: JoinHandle<()>,
+}
+
+/// Discovery jobs sent and not yet finished (installed, abandoned or skipped).
+#[derive(Default)]
+struct InFlight {
+    count: Mutex<usize>,
+    idle: Condvar,
+}
+
 /// The activity engine: the workflow-slot + branch caches (one lock), the enumerated-worktree
 /// TTL cache (its own lock, so the config I/O never blocks the slot reads), the drive reads,
 /// and the single UBT engine (its own interior lock).
+///
+/// Workflow discovery (the directory walk) never runs inside [`ActivityEngine::compute`]:
+/// due walks go to a background thread, spawned on first use, which installs each result
+/// under `inner` and reports selection changes through the [`ActivityEngine::set_on_change`]
+/// hook. Lock order: `discovery` is never taken while `inner` is held.
 pub struct ActivityEngine {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     worktrees: Mutex<Option<(Vec<WtRef>, Instant)>>,
     drives: Mutex<DriveCache>,
     ubt: progress::UbtEngine,
     /// Set by the first [`ActivityEngine::compute`], the one whose two ends are stamped.
     computed: AtomicBool,
+    discovery: Mutex<Option<Discovery>>,
+    in_flight: Arc<InFlight>,
+    /// Set when the engine drops: the thread skips the jobs still queued and abandons
+    /// the walk in progress.
+    stop: Arc<AtomicBool>,
+    on_change: Arc<OnceLock<ChangeHook>>,
+    /// The last attempt to start the discovery thread failed (and was logged); later
+    /// failures stay quiet until a start succeeds.
+    spawn_failed: AtomicBool,
+    #[cfg(test)]
+    discover_hook: Mutex<Option<DiscoverHook>>,
+    /// Test-only: run under `inner` just before a walk's result is installed.
+    #[cfg(test)]
+    install_hook: Mutex<Option<DiscoverHook>>,
+    /// Test-only: make starting the discovery thread fail.
+    #[cfg(test)]
+    fail_spawn: AtomicBool,
+    /// Test-only: how many start failures were logged.
+    #[cfg(test)]
+    spawn_failures_logged: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -254,12 +308,139 @@ impl ActivityEngine {
     /// An engine over the UBT engine `ubt` and the read-only store handles `stores`.
     pub fn new(ubt: progress::UbtEngine, stores: std::sync::Arc<ReadStores>) -> ActivityEngine {
         ActivityEngine {
-            inner: Mutex::default(),
+            inner: Arc::default(),
             worktrees: Mutex::default(),
             drives: Mutex::new(DriveCache::over(stores)),
             ubt,
             computed: AtomicBool::new(false),
+            discovery: Mutex::default(),
+            in_flight: Arc::default(),
+            stop: Arc::default(),
+            on_change: Arc::default(),
+            spawn_failed: AtomicBool::new(false),
+            #[cfg(test)]
+            discover_hook: Mutex::default(),
+            #[cfg(test)]
+            install_hook: Mutex::default(),
+            #[cfg(test)]
+            fail_spawn: AtomicBool::new(false),
+            #[cfg(test)]
+            spawn_failures_logged: Default::default(),
         }
+    }
+
+    /// Call `f` (on the discovery thread, with no engine lock held) after a batch of
+    /// finished walks changed at least one worktree's workflow selection. The hook is set
+    /// once: a second call is ignored (and asserts in debug builds).
+    pub fn set_on_change(&self, f: impl Fn() + Send + Sync + 'static) {
+        let first = self.on_change.set(Box::new(f)).is_ok();
+        debug_assert!(first, "set_on_change called twice");
+    }
+
+    /// Block until every discovery job queued so far has been installed (and the change
+    /// hook, if one fired, has returned). Panics after 10 s without progress instead of
+    /// hanging a test.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drain_discovery(&self) {
+        const WAIT: Duration = Duration::from_secs(10);
+        let mut count = lock(&self.in_flight.count);
+        while *count > 0 {
+            let (guard, waited) = self
+                .in_flight
+                .idle
+                .wait_timeout(count, WAIT)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            count = guard;
+            if waited.timed_out() && *count > 0 {
+                panic!(
+                    "workflow discovery did not drain within {WAIT:?} ({} in flight)",
+                    *count
+                );
+            }
+        }
+    }
+
+    /// Hand `jobs` to the discovery thread, spawning it on first use. Must not be called
+    /// with `inner` held.
+    fn enqueue_discovery(&self, jobs: Vec<DiscoveryJob>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let mut discovery = lock(&self.discovery);
+        if discovery.is_none() {
+            match self.spawn_discovery() {
+                Ok(d) => {
+                    self.spawn_failed.store(false, Ordering::Relaxed);
+                    *discovery = Some(d);
+                }
+                Err(e) => {
+                    drop(discovery);
+                    // Every tick retries the start; only the first failure in a row is
+                    // logged, so a host that can't start threads isn't spammed.
+                    if !self.spawn_failed.swap(true, Ordering::Relaxed) {
+                        eprintln!("keitora: activity discovery thread failed to start: {e}");
+                        #[cfg(test)]
+                        self.spawn_failures_logged.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.abandon(&jobs);
+                    return;
+                }
+            }
+        }
+        let Some(d) = discovery.as_ref() else {
+            return;
+        };
+        *lock(&self.in_flight.count) += jobs.len();
+        let mut unsent = Vec::new();
+        for job in jobs {
+            if let Err(mpsc::SendError(job)) = d.jobs.send(job) {
+                unsent.push(job);
+            }
+        }
+        if !unsent.is_empty() {
+            // The thread is gone (it survives panics in walks, installs and the hook, so
+            // this is defensive): forget it so the next enqueue starts a fresh one, and
+            // release the slots and the in-flight count of the jobs it never got.
+            *discovery = None;
+        }
+        drop(discovery);
+        if !unsent.is_empty() {
+            self.abandon(&unsent);
+            finish_jobs(&self.in_flight, unsent.len());
+        }
+    }
+
+    /// Release the slots of jobs that will never run, so they are due again.
+    fn abandon(&self, jobs: &[DiscoveryJob]) {
+        let mut inner = lock(&self.inner);
+        for job in jobs {
+            if let Some(slot) = inner.workflow_slots.get_mut(&job.path) {
+                workflow::abandon_discovery(slot);
+            }
+        }
+    }
+
+    fn spawn_discovery(&self) -> std::io::Result<Discovery> {
+        #[cfg(test)]
+        if self.fail_spawn.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("thread start refused by the test"));
+        }
+        let (jobs, rx) = mpsc::channel();
+        let worker = DiscoveryWorker {
+            jobs: rx,
+            inner: Arc::downgrade(&self.inner),
+            in_flight: Arc::clone(&self.in_flight),
+            stop: Arc::clone(&self.stop),
+            on_change: Arc::clone(&self.on_change),
+            #[cfg(test)]
+            hook: lock(&self.discover_hook).clone(),
+            #[cfg(test)]
+            install_hook: lock(&self.install_hook).clone(),
+        };
+        let thread = std::thread::Builder::new()
+            .name("keitora-activity-discovery".into())
+            .spawn(move || worker.run())?;
+        Ok(Discovery { jobs, thread })
     }
 
     /// All projects' available worktrees from `enumerate`, re-run at most once per
@@ -287,6 +468,163 @@ impl ActivityEngine {
         let fresh = enumerate()?;
         *lock(&self.worktrees) = Some((fresh.clone(), Instant::now()));
         Ok(fresh)
+    }
+}
+
+impl Drop for ActivityEngine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let taken = self
+            .discovery
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(Discovery { jobs, thread }) = taken else {
+            return;
+        };
+        // Closing the channel ends the thread's loop once its current batch is done.
+        drop(jobs);
+        if std::thread::current().id() == thread.thread().id() {
+            // The engine is being dropped by its own discovery thread (the change hook
+            // held the last owner); joining itself would deadlock, and the thread exits
+            // on its own once this returns.
+            return;
+        }
+        let deadline = Instant::now() + DISCOVERY_JOIN_BOUND;
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(DISCOVERY_JOIN_POLL);
+        }
+        if thread.is_finished() {
+            let _ = thread.join();
+        } else {
+            eprintln!(
+                "keitora: activity discovery still walking after {DISCOVERY_JOIN_BOUND:?}; detaching it"
+            );
+        }
+    }
+}
+
+/// Subtract `n` finished jobs from the in-flight count and wake drainers; whether the
+/// count reached zero.
+fn finish_jobs(in_flight: &InFlight, n: usize) -> bool {
+    let idle = {
+        let mut count = lock(&in_flight.count);
+        *count = count.saturating_sub(n);
+        *count == 0
+    };
+    in_flight.idle.notify_all();
+    idle
+}
+
+/// The discovery thread's state: everything it shares with the engine, with `inner`
+/// held weakly so the thread never keeps the slots alive.
+struct DiscoveryWorker {
+    jobs: mpsc::Receiver<DiscoveryJob>,
+    inner: Weak<Mutex<Inner>>,
+    in_flight: Arc<InFlight>,
+    stop: Arc<AtomicBool>,
+    on_change: Arc<OnceLock<ChangeHook>>,
+    #[cfg(test)]
+    hook: Option<DiscoverHook>,
+    #[cfg(test)]
+    install_hook: Option<DiscoverHook>,
+}
+
+impl DiscoveryWorker {
+    /// Run batches until the engine closes the channel. A panic in a job (walk or install)
+    /// or in the change hook is contained, so the thread outlives it and every job sent
+    /// still finishes.
+    fn run(self) {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut first_pass_stamped = false;
+        while let Ok(first) = self.jobs.recv() {
+            let batch: Vec<DiscoveryJob> =
+                std::iter::once(first).chain(self.jobs.try_iter()).collect();
+            let mut changed = false;
+            for job in &batch {
+                if self.stop.load(Ordering::SeqCst) {
+                    continue;
+                }
+                match catch_unwind(AssertUnwindSafe(|| self.run_job(job))) {
+                    Ok(c) => changed |= c,
+                    Err(_) => self.abandon(job),
+                }
+            }
+            if changed && !self.stop.load(Ordering::SeqCst) {
+                if let Some(hook) = self.on_change.get() {
+                    if catch_unwind(AssertUnwindSafe(hook)).is_err() {
+                        eprintln!("keitora: the activity change hook panicked");
+                    }
+                }
+            }
+            if finish_jobs(&self.in_flight, batch.len()) && !first_pass_stamped {
+                first_pass_stamped = true;
+                let _ = catch_unwind(|| {
+                    keitora_probe_counters::stamps::stamp("discovery_first_pass_done")
+                });
+            }
+        }
+    }
+
+    /// Walk for one job with no lock held, then install the result under `inner`; whether
+    /// the slot's selection changed. `false` when the engine is gone, the slot was
+    /// removed, or the walk panicked or was stopped.
+    fn run_job(&self, job: &DiscoveryJob) -> bool {
+        let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if let Some(hook) = &self.hook {
+                hook(&job.path);
+            }
+            workflow::discover_until(&job.path, &job.branch, &self.stop)
+        }));
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        let mut inner = lock(&inner);
+        // Never recreate a slot that was removed while the walk ran.
+        let Some(slot) = inner.workflow_slots.get_mut(&job.path) else {
+            return false;
+        };
+        match walked {
+            Ok(Ok(found)) => {
+                #[cfg(test)]
+                if let Some(hook) = &self.install_hook {
+                    hook(&job.path);
+                }
+                workflow::install_discovery(slot, &job.branch, found)
+            }
+            // A stopped walk saw only part of the tree: its result is not installed.
+            Ok(Err(workflow::Aborted)) | Err(_) => {
+                workflow::abandon_discovery(slot);
+                false
+            }
+        }
+    }
+
+    /// Release the slot of a job that panicked outside its walk.
+    fn abandon(&self, job: &DiscoveryJob) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut inner = lock(&inner);
+        if let Some(slot) = inner.workflow_slots.get_mut(&job.path) {
+            workflow::abandon_discovery(slot);
+        }
+    }
+}
+
+impl Drop for DiscoveryWorker {
+    /// Should the thread unwind anyway, finish the jobs still queued so their slots are
+    /// due again and drainers wake (the engine starts a new thread on its next send).
+    fn drop(&mut self) {
+        let left: Vec<DiscoveryJob> = self.jobs.try_iter().collect();
+        if left.is_empty() {
+            return;
+        }
+        for job in &left {
+            self.abandon(job);
+        }
+        finish_jobs(&self.in_flight, left.len());
     }
 }
 
@@ -352,24 +690,26 @@ impl ActivityEngine {
     ) -> Vec<WorktreeActivity> {
         let now_ms = workflow::now_ms();
 
-        // Read each worktree's branch and workflow state under the slot/cache lock.
+        // Read each worktree's branch and workflow state under the slot/cache lock, and
+        // collect the walks that are due; they run on the discovery thread afterwards.
+        let mut jobs = Vec::new();
         let prepared: Vec<Prepared> = {
             let mut inner = lock(&self.inner);
-            worktrees
-                .into_iter()
-                .map(|w| {
-                    let branch = inner.branches.get(&w.path);
-                    let slot = inner.workflow_slots.entry(w.path.clone()).or_default();
-                    let workflow =
-                        workflow::read_workflow(slot, &w.path, branch.as_deref(), now_ms);
-                    Prepared {
-                        wt: w,
-                        branch,
-                        workflow,
-                    }
-                })
-                .collect()
+            let mut prepared = Vec::with_capacity(worktrees.len());
+            for w in worktrees {
+                let branch = inner.branches.get(&w.path);
+                let slot = inner.workflow_slots.entry(w.path.clone()).or_default();
+                jobs.extend(workflow::queue_discovery(slot, &w.path, branch.as_deref()));
+                let workflow = workflow::read_workflow(slot, &w.path, branch.as_deref(), now_ms);
+                prepared.push(Prepared {
+                    wt: w,
+                    branch,
+                    workflow,
+                });
+            }
+            prepared
         };
+        self.enqueue_discovery(jobs);
 
         // One UBT engine tick over the shared log, keyed by composite worktree id.
         let wt_paths: Vec<(String, String)> = prepared
@@ -713,5 +1053,323 @@ mod tests {
             engine().compute(vec![wt], &busy)[0].working,
             "a busy session works"
         );
+    }
+
+    /// A worktree under `parent/name` on branch `feat`, optionally with a nested workflow
+    /// file (which only a walk finds) at `stage`.
+    fn feat_worktree(parent: &Path, name: &str, nested_stage: Option<&str>) -> WtRef {
+        let path = parent.join(name);
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        std::fs::write(path.join(".git").join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+        if let Some(stage) = nested_stage {
+            let dir = path.join("plans").join("x");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("WORKFLOW_STATE.json"),
+                format!(r#"{{"stage":"{stage}","branch":"feat"}}"#),
+            )
+            .unwrap();
+        }
+        WtRef {
+            project: "proj".into(),
+            worktree: name.into(),
+            path,
+            cli: keitora_tasks::CliKind::Claude,
+            db_path: parent.join("tasks.db"),
+        }
+    }
+
+    fn stages(rows: &[WorktreeActivity]) -> Vec<Option<String>> {
+        rows.iter()
+            .map(|r| r.workflow.as_ref().map(|w| w.stage.clone()))
+            .collect()
+    }
+
+    /// A discover hook that parks the walk of `gated` until the returned release sender
+    /// fires (or drops), after signalling on the returned started receiver.
+    fn gate_on(gated: PathBuf) -> (DiscoverHook, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let started_tx = Mutex::new(started_tx);
+        let release_rx = Mutex::new(release_rx);
+        let hook: DiscoverHook = Arc::new(move |path: &Path| {
+            if path == gated {
+                let _ = lock(&started_tx).send(());
+                let _ = lock(&release_rx).recv();
+            }
+        });
+        (hook, started, release)
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn compute_never_walks_and_the_nested_stage_follows_the_drain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let e = engine();
+        // An inline walk would have found the nested file already.
+        let rows = e.compute(vec![wt.clone()], &HashSet::new());
+        assert_eq!(rows[0].branch.as_deref(), Some("feat"));
+        assert_eq!(stages(&rows), [None]);
+        e.drain_discovery();
+        let rows = e.compute(vec![wt], &HashSet::new());
+        assert_eq!(stages(&rows), [Some("plan".to_string())]);
+    }
+
+    #[test]
+    fn on_change_fires_once_per_changed_batch_outside_the_slot_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blocker = feat_worktree(tmp.path(), "main", None);
+        let a = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let b = feat_worktree(tmp.path(), "bravo", Some("testing"));
+        let e = Arc::new(engine());
+        let (hook, started, release) = gate_on(blocker.path.clone());
+        *lock(&e.discover_hook) = Some(hook);
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let weak = Arc::downgrade(&e);
+            let calls = Arc::clone(&calls);
+            let pair = vec![a.clone(), b.clone()];
+            e.set_on_change(move || {
+                // Computing from the hook would deadlock if it ran under `inner`.
+                let Some(e) = weak.upgrade() else { return };
+                let rows = e.compute(pair.clone(), &HashSet::new());
+                lock(&calls).push(stages(&rows));
+            });
+        }
+
+        // Park the thread on a walk that changes nothing, so both changed jobs land in
+        // the next batch together.
+        e.compute(vec![blocker], &HashSet::new());
+        started.recv_timeout(WAIT).expect("the blocker walk starts");
+        e.compute(vec![a.clone(), b.clone()], &HashSet::new());
+        release.send(()).unwrap();
+        e.drain_discovery();
+        let want = vec![Some("plan".to_string()), Some("testing".to_string())];
+        assert_eq!(lock(&calls).len(), 1, "one call for the changed batch");
+        assert_eq!(lock(&calls)[0], want);
+
+        // A walk that confirms the selection does not fire the hook.
+        workflow::abandon_discovery(lock(&e.inner).workflow_slots.get_mut(&a.path).unwrap());
+        assert_eq!(stages(&e.compute(vec![a], &HashSet::new()))[0], want[0]);
+        e.drain_discovery();
+        assert_eq!(lock(&calls).len(), 1, "an unchanged install stays quiet");
+    }
+
+    #[test]
+    fn a_panicking_walk_clears_pending_and_the_slot_requeues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let e = engine();
+        let walks = Arc::new(Mutex::new(0usize));
+        {
+            let walks = Arc::clone(&walks);
+            let target = wt.path.clone();
+            *lock(&e.discover_hook) = Some(Arc::new(move |path: &Path| {
+                let mut n = lock(&walks);
+                *n += 1;
+                if path == target && *n == 1 {
+                    drop(n);
+                    panic!("walk fails");
+                }
+            }));
+        }
+        assert_eq!(
+            stages(&e.compute(vec![wt.clone()], &HashSet::new())),
+            [None]
+        );
+        e.drain_discovery();
+        assert_eq!(*lock(&walks), 1);
+        // Due again on the very next compute, and the thread survived the panic.
+        assert_eq!(
+            stages(&e.compute(vec![wt.clone()], &HashSet::new())),
+            [None]
+        );
+        e.drain_discovery();
+        assert_eq!(*lock(&walks), 2, "the slot re-queued at once");
+        assert_eq!(
+            stages(&e.compute(vec![wt], &HashSet::new())),
+            [Some("plan".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_panicking_change_hook_does_not_stop_discovery() {
+        use std::sync::atomic::AtomicUsize;
+        let tmp = tempfile::tempdir().unwrap();
+        let a = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let b = feat_worktree(tmp.path(), "bravo", Some("testing"));
+        let e = engine();
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let calls = Arc::clone(&calls);
+            e.set_on_change(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("hook fails");
+                }
+            });
+        }
+        e.compute(vec![a.clone()], &HashSet::new());
+        e.drain_discovery();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The thread survived: a later job still installs and fires the hook.
+        e.compute(vec![b.clone()], &HashSet::new());
+        e.drain_discovery();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let want = [Some("plan".to_string()), Some("testing".to_string())];
+        assert_eq!(stages(&e.compute(vec![a, b], &HashSet::new())), want);
+    }
+
+    #[test]
+    fn a_panicking_install_releases_the_slot_and_discovery_carries_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let b = feat_worktree(tmp.path(), "bravo", Some("testing"));
+        let e = engine();
+        let installs = Arc::new(Mutex::new(0usize));
+        {
+            let installs = Arc::clone(&installs);
+            *lock(&e.install_hook) = Some(Arc::new(move |_: &Path| {
+                let mut n = lock(&installs);
+                *n += 1;
+                if *n == 1 {
+                    drop(n);
+                    panic!("install fails");
+                }
+            }));
+        }
+        assert_eq!(stages(&e.compute(vec![a.clone()], &HashSet::new())), [None]);
+        e.drain_discovery();
+        // The panicked slot is due again at once, and the thread takes the next jobs.
+        let rows = e.compute(vec![a.clone(), b.clone()], &HashSet::new());
+        assert_eq!(stages(&rows), [None, None]);
+        e.drain_discovery();
+        assert_eq!(*lock(&installs), 3);
+        let want = [Some("plan".to_string()), Some("testing".to_string())];
+        assert_eq!(stages(&e.compute(vec![a, b], &HashSet::new())), want);
+    }
+
+    #[test]
+    fn a_dead_discovery_thread_is_replaced_on_the_next_send() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let e = engine();
+        // A thread that has gone away: its receiver is dropped.
+        let (jobs, rx) = mpsc::channel();
+        drop(rx);
+        *lock(&e.discovery) = Some(Discovery {
+            jobs,
+            thread: std::thread::spawn(|| {}),
+        });
+        assert_eq!(
+            stages(&e.compute(vec![wt.clone()], &HashSet::new())),
+            [None]
+        );
+        // The unsent job left the in-flight count, and the dead thread was forgotten.
+        e.drain_discovery();
+        assert!(lock(&e.discovery).is_none());
+        // The slot is due again, and its job starts a fresh thread that installs it.
+        assert_eq!(
+            stages(&e.compute(vec![wt.clone()], &HashSet::new())),
+            [None]
+        );
+        e.drain_discovery();
+        assert!(lock(&e.discovery).is_some());
+        assert_eq!(
+            stages(&e.compute(vec![wt], &HashSet::new())),
+            [Some("plan".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_failed_thread_start_is_logged_once_and_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let e = engine();
+        e.fail_spawn.store(true, Ordering::Relaxed);
+        for _ in 0..3 {
+            assert_eq!(
+                stages(&e.compute(vec![wt.clone()], &HashSet::new())),
+                [None]
+            );
+        }
+        assert_eq!(e.spawn_failures_logged.load(Ordering::Relaxed), 1);
+        assert!(lock(&e.discovery).is_none());
+        // The slot stayed due, so the first tick once a start succeeds walks it.
+        e.fail_spawn.store(false, Ordering::Relaxed);
+        e.compute(vec![wt.clone()], &HashSet::new());
+        e.drain_discovery();
+        assert_eq!(
+            stages(&e.compute(vec![wt], &HashSet::new())),
+            [Some("plan".to_string())]
+        );
+        assert!(!e.spawn_failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_late_install_does_not_recreate_a_removed_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let e = engine();
+        let (hook, started, release) = gate_on(wt.path.clone());
+        *lock(&e.discover_hook) = Some(hook);
+        e.compute(vec![wt.clone()], &HashSet::new());
+        started.recv_timeout(WAIT).expect("the walk starts");
+        assert!(lock(&e.inner).workflow_slots.remove(&wt.path).is_some());
+        release.send(()).unwrap();
+        e.drain_discovery();
+        assert!(!lock(&e.inner).workflow_slots.contains_key(&wt.path));
+    }
+
+    #[test]
+    fn dropping_the_engine_joins_the_thread_and_frees_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let e = engine();
+        let hook: DiscoverHook = Arc::new(|_: &Path| {});
+        *lock(&e.discover_hook) = Some(Arc::clone(&hook));
+        e.compute(vec![wt], &HashSet::new());
+        drop(e);
+        // The worker (which holds a clone of the hook) is gone once the join returns.
+        assert_eq!(Arc::strong_count(&hook), 1, "the thread was joined");
+        tmp.close().expect("the tempdir deletes cleanly");
+    }
+
+    #[test]
+    fn the_engine_dropped_from_its_own_change_hook_does_not_self_join() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = feat_worktree(tmp.path(), "alpha", Some("plan"));
+        let holder: Arc<Mutex<Option<Arc<ActivityEngine>>>> =
+            Arc::new(Mutex::new(Some(Arc::new(engine()))));
+        let (tx, rx) = mpsc::channel::<()>();
+        let e = lock(&holder).clone().unwrap();
+        // Hold the walk until the test has let go of its own handle, so the hook's drop
+        // is the last one.
+        let (gate, _started, release) = gate_on(wt.path.clone());
+        *lock(&e.discover_hook) = Some(gate);
+        {
+            let holder = Arc::clone(&holder);
+            let tx = Mutex::new(tx);
+            e.set_on_change(move || {
+                // The last owner goes away on the discovery thread itself.
+                drop(lock(&holder).take());
+                let _ = lock(&tx).send(());
+            });
+        }
+        e.compute(vec![wt], &HashSet::new());
+        drop(e);
+        release.send(()).unwrap();
+        rx.recv_timeout(WAIT)
+            .expect("the hook returned after dropping the engine");
+        // The hook (and its sender) is freed when the detached thread exits.
+        assert_eq!(
+            rx.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the discovery thread exited"
+        );
+        assert!(lock(&holder).is_none());
+        tmp.close().expect("the tempdir deletes cleanly");
     }
 }

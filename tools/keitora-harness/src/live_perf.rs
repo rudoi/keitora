@@ -169,7 +169,8 @@ pub fn memory_json_of(m: Option<proc_stats::Memory>, probed: Option<(u64, Memory
 }
 
 /// A startup report object: the load and first-frame times, every phase stamped so far,
-/// and what opening the status file cost when both of its stamps are there.
+/// what opening the status file cost when both of its stamps are there, and the first frame
+/// relative to the live backend opening.
 pub fn startup_json(loaded: Option<Duration>, first: Option<Duration>) -> Value {
     let phases = startup_phases::json();
     let mut v = json!({
@@ -179,6 +180,13 @@ pub fn startup_json(loaded: Option<Duration>, first: Option<Duration>) -> Value 
     });
     if let Some(ms) = startup_phases::status_publisher_open_ms(&v["phases"]) {
         v["status_publisher_open_ms"] = json!(ms);
+    }
+    if let Some(first) = first {
+        if let Some(ms) =
+            startup_phases::first_frame_after_live_open_ms(ms_f64(first), &v["phases"])
+        {
+            v["first_frame_after_live_open_ms"] = json!(ms);
+        }
     }
     v
 }
@@ -472,6 +480,31 @@ pub fn start(
     });
 }
 
+/// How long a startup run waits after its first frame for the late phases.
+const LATE_PHASES_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often it checks for them.
+const LATE_PHASES_POLL: Duration = Duration::from_millis(20);
+
+/// Whether the late startup phases a run waits for are in: the rail has settled and, on a
+/// home (where discovery runs), discovery's first pass is stamped.
+fn late_phases_in(settled: bool, home: bool, phases: &Value) -> bool {
+    settled && (!home || phases.get("discovery_first_pass_done").is_some())
+}
+
+/// Wait, at most [`LATE_PHASES_TIMEOUT`], for [`late_phases_in`]. A run that never gets
+/// them still reports, with those phases missing.
+async fn wait_for_late_phases(rail: &Entity<RailView>, home: bool, cx: &mut AsyncApp) {
+    let ex = cx.background_executor().clone();
+    let deadline = Instant::now() + LATE_PHASES_TIMEOUT;
+    while Instant::now() < deadline {
+        let settled = cx.update(|cx| rail.read(cx).activity_settled());
+        if late_phases_in(settled, home, &startup_phases::json()) {
+            return;
+        }
+        ex.timer(LATE_PHASES_POLL).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn first_frame(
     handle: AnyWindowHandle,
@@ -530,9 +563,20 @@ fn first_frame(
         return;
     }
     if startup_only {
-        if let Some(r) = report.borrow_mut().take() {
-            r.finish(cx);
-        }
+        // Activity lands after the first frame: hold the report until the rail has settled
+        // (and, on a home, discovery's first pass is stamped), then re-read the phases so
+        // the late stamps are reported. `loaded` and `first_frame` keep their own times.
+        let home = report.borrow().as_ref().is_some_and(|r| r.run.home);
+        cx.spawn(async move |cx| {
+            wait_for_late_phases(&rail, home, cx).await;
+            cx.update(|cx| {
+                if let Some(mut r) = report.borrow_mut().take() {
+                    r.set("startup", startup_json(loaded, first));
+                    r.finish(cx);
+                }
+            });
+        })
+        .detach();
         return;
     }
     let (flood_panes, sample_secs) = report
@@ -723,6 +767,20 @@ fn tick_cost(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn late_phases_wait_for_settle_and_on_a_home_for_discovery() {
+        let none = json!({});
+        let discovered = json!({ "discovery_first_pass_done": 900.0 });
+        // Not settled: never in, whatever is stamped.
+        assert!(!late_phases_in(false, false, &discovered));
+        assert!(!late_phases_in(false, true, &discovered));
+        // Settled with no discovery thread (the Demo world): in.
+        assert!(late_phases_in(true, false, &none));
+        // Settled on a home: in only once discovery's first pass is stamped.
+        assert!(!late_phases_in(true, true, &none));
+        assert!(late_phases_in(true, true, &discovered));
+    }
 
     #[test]
     fn memory_json_has_memory_mib_and_source() {

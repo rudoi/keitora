@@ -412,6 +412,8 @@ impl Exec {
             }
         }
         let _ = futures::executor::block_on(self.job(|_| Ok(())));
+        // No compute is still enqueuing now; wait out the discovery walks they queued.
+        self.state.drain_activity_discovery();
         // A drive request serve a tick queued reads project configs too.
         self.state.wait_for_serves();
         let _ = futures::executor::block_on(self.wait_for_sessions());
