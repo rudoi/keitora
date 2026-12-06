@@ -265,8 +265,8 @@ keitora/
     keitora-surfaces/     the Surface traits, the Keitora handle, seam rules, contract suites
     keitora-live/         every Surface over a home: sessions, the herdr server, flows
     keitora-demo/         the Demo world (in memory, JSON scenarios)
-    keitora-terminal/     the terminal model, render state, pane attach, paste
-    keitora-stream/       the keitora-herdr byte-stream client
+    keitora-terminal/     the app's pane crate: pane source, status, themes
+    keitora-term/         the terminal model and the keitora-herdr byte-stream client
     keitora-core/         domain logic and Run settings
     keitora-tasks/        the task store, registry, rules (shared by the CLI and the app)
     keitora-cli/          the `keitora` CLI

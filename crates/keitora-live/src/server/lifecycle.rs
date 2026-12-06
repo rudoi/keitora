@@ -54,7 +54,7 @@ use std::time::Instant;
 use keitora_core::locks::lock;
 use std::time::Duration;
 
-use keitora_stream::{PipePort, StreamPort};
+use keitora_term::stream::{PipePort, StreamPort};
 use serde_json::Value;
 
 use crate::login_env::LoginPath;
@@ -711,7 +711,7 @@ pub enum ServerCall<'a> {
     /// `pane send-text <pane> <text>`
     SendText { pane: &'a str, text: &'a str },
     /// `pane send-text <pane> <chunk>`: one chunk of a bracketed paste
-    /// ([`keitora_terminal::paste::is_paste_chunk`]).
+    /// ([`keitora_term::stream::herdr_paste::is_paste_chunk`]).
     PasteChunk { pane: &'a str, chunk: &'a str },
     /// `agent prompt <pane> --stdin --require-idle --multiline-needs-bracketed-paste`: a prompt
     /// on stdin into the agent in a pane, all of it checked server-side before anything is
@@ -771,7 +771,7 @@ pub fn classify_call<'a>(args: &[&'a str]) -> Result<ServerCall<'a>, HerdrError>
         },
         ["pane", "send-text", pane, text] => match (value(pane), typed_text(text)) {
             (Some(pane), Some(text)) => Some(ServerCall::SendText { pane, text }),
-            (Some(pane), None) if keitora_terminal::paste::is_paste_chunk(text) => {
+            (Some(pane), None) if keitora_term::stream::herdr_paste::is_paste_chunk(text) => {
                 Some(ServerCall::PasteChunk { pane, chunk: text })
             }
             _ => None,
@@ -2359,7 +2359,7 @@ impl Server {
         Ok(())
     }
 
-    /// Type one chunk of a bracketed paste ([`keitora_terminal::paste::paste_chunks`]) into a pane this
+    /// Type one chunk of a bracketed paste ([`keitora_term::stream::herdr_paste::paste_chunks`]) into a pane this
     /// server made. The call's label names the pane and the chunk's size, never its text.
     pub fn paste_chunk(&self, pane_id: &str, chunk: &str) -> Result<(), ServerError> {
         self.owns(pane_id)?;
@@ -2377,7 +2377,7 @@ impl Server {
     }
 
     /// Prompt the agent in a pane this server made with `text` (no control character but
-    /// `\n`, at most [`keitora_terminal::paste::PASTE_TEXT_MAX`] bytes), through the server's own agent
+    /// `\n`, at most [`keitora_term::stream::herdr_paste::PASTE_TEXT_MAX`] bytes), through the server's own agent
     /// prompt: refused unless the agent is idle and the pane's foreground program, bracketed
     /// as the agent asked for, a multi-line prompt refused while bracketed paste is off,
     /// then Enter. The text goes on the call's stdin, never its command line, and its label
@@ -2385,7 +2385,7 @@ impl Server {
     pub fn agent_prompt(&self, pane_id: &str, text: &str) -> Result<(), ServerError> {
         self.owns(pane_id)?;
         if text.trim().is_empty()
-            || text.len() > keitora_terminal::paste::PASTE_TEXT_MAX
+            || text.len() > keitora_term::stream::herdr_paste::PASTE_TEXT_MAX
             || text.chars().any(|c| c != '\n' && c.is_control())
         {
             return Err(refused("the prompt can't be sent to an agent"));

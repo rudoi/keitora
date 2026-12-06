@@ -5,36 +5,11 @@
 //! the one case a link's fallback readings may try past (the path does not exist
 //! or cannot be resolved); every other error is a deliberate refusal.
 
-use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Why a link did not open.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OpenError {
-    /// The file does not exist or cannot be resolved; the detail is the OS error.
-    Unavailable(String),
-    /// Refused on purpose, or the opener failed; the message says why.
-    Refused(String),
-}
-
-impl OpenError {
-    pub fn is_unavailable(&self) -> bool {
-        matches!(self, OpenError::Unavailable(_))
-    }
-}
-
-impl fmt::Display for OpenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            OpenError::Unavailable(detail) => write!(f, "File is unavailable: {detail}"),
-            OpenError::Refused(message) => f.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for OpenError {}
+use keitora_term::links::OpenError;
 
 fn refused(message: impl Into<String>) -> OpenError {
     OpenError::Refused(message.into())

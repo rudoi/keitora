@@ -25,9 +25,9 @@ use gpui_kit::{
     MouseMoveEvent, MouseUpEvent, Pixels, ShapedLine, StrikethroughStyle, Style, TextAlign,
     TextRun, UnderlineStyle, Window,
 };
-use keitora_terminal::model::{CellStyle, GridSnapshot, Rgb};
-use keitora_terminal::render::{bg_spans, mix_keys, row_text_runs, Fnv64};
-use keitora_terminal::terminal_links::LinkRange;
+use keitora_term::links::LinkRange;
+use keitora_term::model::{CellStyle, GridSnapshot, Rgb};
+use keitora_term::render::{bg_spans, mix_keys, row_text_runs, Fnv64};
 use keitora_terminal::themes::Rgba;
 
 use super::metrics::{Metrics, MetricsSource};
@@ -561,7 +561,7 @@ impl TerminalElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keitora_terminal::terminal_links::CellPos;
+    use keitora_term::links::CellPos;
 
     #[test]
     fn a_link_range_underlines_each_row_it_spans() {
@@ -642,7 +642,7 @@ mod tests {
         const PANE: &str = include_str!("pane.rs");
         const ELEMENT: &str = include_str!("element.rs");
         const PRESENT: &str = include_str!("../present.rs");
-        const STREAM: &str = include_str!("../../../keitora-stream/src/stream.rs");
+        const STREAM: &str = include_str!("../../../keitora-term/src/stream/byte_stream.rs");
         let zones: [(&str, &str); 8] = [
             ("keitora.key_down", PANE),
             ("keitora.send_input", PANE),

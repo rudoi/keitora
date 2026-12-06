@@ -30,7 +30,7 @@ use keitora_surfaces::Settings;
 use keitora_surfaces::{
     DepsProgressEvent, DepsRunState, DepsStatus, DepsTier, DoctorRow, FloorState,
 };
-use keitora_terminal::opener::Opener;
+use keitora_term::links::Opener;
 
 use crate::dialog::confirm::{self, Choice, ConfirmOptions};
 use crate::dialog::deps_upgrade::{self, DepsUpgrade};

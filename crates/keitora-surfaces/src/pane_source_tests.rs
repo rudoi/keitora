@@ -1,7 +1,7 @@
 use super::*;
 use crate::timer::ManualTimer;
 use futures::executor::block_on;
-use keitora_stream::{Link, LinkError, Size};
+use keitora_term::stream::{Link, LinkError, Size};
 
 /// A port that records the panes asked for and opens nothing.
 #[derive(Default)]

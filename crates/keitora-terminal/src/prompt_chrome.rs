@@ -188,6 +188,28 @@ pub fn chrome_start<S: AsRef<str>>(rows: &[S]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keitora_term::model::TermModel;
+    use keitora_term::selection::{Pointer, SelectionMode, SelectionModel};
+    use keitora_term::stream::Screen;
+
+    const COLS: usize = 20;
+    const ROWS: usize = 5;
+
+    /// `rows` painted onto a fresh screen by cursor moves (no clear: a clear
+    /// would push the blank screen into the model's history).
+    fn repaint(rows: &[&str]) -> Vec<u8> {
+        let mut out = String::from("\x1b[0m\x1b[H");
+        for (i, row) in rows.iter().enumerate() {
+            out.push_str(&format!("\x1b[{};1H{row}", i + 1));
+        }
+        out.into_bytes()
+    }
+
+    fn screen(cols: usize, rows: &[&str], height: usize) -> TermModel {
+        let mut m = TermModel::new(cols as u16, height as u16);
+        m.feed(&repaint(rows));
+        m
+    }
 
     fn rule() -> String {
         "─".repeat(40)
@@ -371,5 +393,36 @@ mod tests {
         assert_eq!(strip("  a  \n\n b"), "  a  \n\n b");
         assert_eq!(strip(""), "");
         assert_eq!(chrome_start::<&str>(&[]), 0);
+    }
+
+    #[test]
+    fn copy_strips_the_prompt_chrome_a_selection_takes_along() {
+        let rule = "─".repeat(COLS);
+        let buf = screen(COLS, &["answer", &rule, "❯ typed", &rule], ROWS);
+        let mut m = SelectionModel::new(COLS, ROWS);
+        m.press(&buf, Pointer::at(0, 0, COLS), SelectionMode::Char);
+        m.drag(&buf, Pointer::at(COLS, 3, COLS));
+        m.release();
+        assert_eq!(
+            m.copy_text_with(&buf, false, |t, eol| strip_prompt_chrome(&t, eol))
+                .unwrap_or_default(),
+            "answer"
+        );
+    }
+
+    #[test]
+    fn a_rectangle_copy_keeps_the_prompt_chrome() {
+        let rule = "─".repeat(COLS);
+        let buf = screen(COLS, &["answer", &rule, "❯ typed", &rule], ROWS);
+        let mut m = SelectionModel::new(COLS, ROWS);
+        m.press(&buf, Pointer::at(0, 0, COLS), SelectionMode::Rect);
+        m.drag(&buf, Pointer::at(COLS, 3, COLS));
+        m.release();
+        // The rectangle path skips the filter, so the rules and the prompt stay.
+        let copied = m
+            .copy_text_with(&buf, false, |t, eol| strip_prompt_chrome(&t, eol))
+            .unwrap_or_default();
+        assert!(copied.contains(&rule), "{copied:?}");
+        assert!(copied.contains("❯ typed"), "{copied:?}");
     }
 }

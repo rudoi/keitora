@@ -397,9 +397,9 @@ unchanged.
 |---|---|---|
 | `keitora.key_down` | `on_key_down`, focus pane | the key event handler |
 | `keitora.send_input` | `send_input`, focus pane | routing the bytes into the stream's input queue |
-| `keitora.stream_write` | `write_input`, `keitora-stream` | the writer thread putting input on the link |
+| `keitora.stream_write` | `write_input`, `keitora-term` | the writer thread putting input on the link |
 | `keitora.service` | `service`, focus pane | one pane wake: source events, then one pump |
-| `keitora.stream_pump` | `Stream::pump`, `keitora-stream` | applying queued bytes to the terminal model |
+| `keitora.stream_pump` | `Stream::pump`, `keitora-term` | applying queued bytes to the terminal model |
 | `keitora.prepaint` | `prepaint`, terminal element | shaping the visible rows |
 | `keitora.paint` | `paint`, terminal element | drawing quads and glyphs into the scene |
 | `keitora.present` | the eager present's kick, `present.rs` | the present request that follows output |

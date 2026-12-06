@@ -1,50 +1,32 @@
-//! UI-free terminal core for the app.
+//! The app's pane crate, on top of [`keitora_term`].
 //!
 //! It starts no process and talks to no server: a pane's output and input travel on its
-//! byte stream ([`keitora_stream`]), and the pane sources ([`source`]) are the seam the
+//! byte stream ([`keitora_term::stream`]), and the pane sources ([`source`]) are the seam the
 //! server side (`keitora-live`'s server module) implements. [`herdr::HerdrError`] is what a
 //! herdr call reported, for the sources and the attach errors.
 //!
-//! The rest is pure pane logic, ported from the earlier TypeScript app with its tests: sizing
-//! and wheel maths, wheel routing by terminal mode, the pane's status, paste,
-//! clipboard chords, file drops, the Windows cursor hold, themes and the font
-//! size, plus a [`rows::RowReader`] that
-//! reads a terminal's rows the way the TS code reads xterm's buffer. Over it
-//! sit selection text and the selection model, prompt chrome, terminal links
-//! (with the file checks and the [`opener::Opener`] that only records unless a
-//! plain interactive run allows a real one) and history search.
+//! The rest is the app's pane policy, with its tests: the pane's status and keys, the Claude
+//! Code and Codex prompt chrome, themes and the font size, clipboard chords, file drops and
+//! the file checks a link passes, and which opener a run gets ([`opener::OpenerKind`]).
 
-pub mod archive;
+pub mod archive_setting;
 pub mod attach_errors;
-pub mod buffer_text;
 pub mod clip_image;
 pub mod clipboard_keys;
-pub mod cursor_hold;
 pub mod file_drop;
 pub mod file_validation;
 pub mod font_size;
 pub mod herdr;
-pub mod history_search;
-pub mod keys;
-pub mod model;
 pub mod opener;
 pub mod pane_keys;
 pub mod pane_status;
-pub mod paste;
 pub mod prompt_chrome;
 pub mod ready_gate;
-pub mod render;
-pub mod rows;
-pub mod selection;
-pub mod selection_text;
 pub mod source;
 pub mod temp;
-pub mod term_fit;
-pub mod terminal_links;
 pub mod terminal_paste;
 pub mod text;
 pub mod themes;
-pub mod wheel;
 
 #[cfg(test)]
 mod no_processes {
@@ -69,7 +51,7 @@ mod no_processes {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         sources(&root, &mut files);
-        assert!(files.len() > 20, "found the sources");
+        assert!(files.len() > 15, "found the sources");
         let pattern = ["Command", "::new("].concat();
         let found: Vec<_> = files
             .iter()

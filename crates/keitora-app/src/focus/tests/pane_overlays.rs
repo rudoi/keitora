@@ -16,7 +16,7 @@ const ALPHA: &str = "my-game/alpha";
 struct Applied(Cell<u32>);
 
 impl PaneObserver for Applied {
-    fn model_applied(&self, _: &keitora_terminal::model::TermModel, _: Instant, _: u64) {
+    fn model_applied(&self, _: &keitora_term::model::TermModel, _: Instant, _: u64) {
         self.0.set(self.0.get() + 1);
     }
 }

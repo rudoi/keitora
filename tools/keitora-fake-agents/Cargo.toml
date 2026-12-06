@@ -39,7 +39,7 @@ keitora-terminal = { path = "../../crates/keitora-terminal" }
 # The server env and real server tests build the home's server (a test-only dependency).
 keitora-live = { path = "../../crates/keitora-live", features = ["test-support"] }
 # The real server test types through the app's own byte stream.
-keitora-stream = { path = "../../crates/keitora-stream" }
+keitora-term = { path = "../../crates/keitora-term", features = ["herdr"] }
 # The system variables a bare pane keeps, the update model and the data layout the tests read,
 # and a pane source's open the reconnect test waits on.
 keitora-core = { path = "../../crates/keitora-core" }

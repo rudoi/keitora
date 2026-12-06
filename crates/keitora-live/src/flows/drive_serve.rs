@@ -199,7 +199,7 @@ fn deliverable(text: &str) -> Result<Typed, String> {
             Ok(Typed::Line(line))
         }
         Prompt::Line(text) | Prompt::Block(text) => {
-            keitora_terminal::paste::paste_chunks(&text).map_err(|e| e.to_string())?;
+            keitora_term::stream::herdr_paste::paste_chunks(&text).map_err(|e| e.to_string())?;
             Ok(Typed::Paste(text))
         }
     }
@@ -628,7 +628,7 @@ mod tests {
     #[test]
     fn a_paste_takes_anything_the_drive_cli_sends() {
         assert_eq!(
-            keitora_terminal::paste::PASTE_TEXT_MAX,
+            keitora_term::stream::herdr_paste::PASTE_TEXT_MAX,
             keitora_tasks::DRIVE_SEND_TEXT_MAX
         );
     }

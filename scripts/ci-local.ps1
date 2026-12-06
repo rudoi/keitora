@@ -54,6 +54,10 @@ $steps = @(
     @{ File = $ci; Job = 'rust-os'; Kind = 'cmd'; Cmd = 'cargo clippy --workspace --bins --locked -- -D warnings' }
     @{ File = $ci; Job = 'rust-os'; Kind = 'cmd'; Cmd = 'cargo clippy --workspace --all-targets --features keitora-harness/perf,keitora-harness/screenshot --locked -- -D warnings' }
     @{ File = $ci; Job = 'rust-os'; Kind = 'cmd'; Cmd = 'cargo test --workspace --lib --bins --features keitora-harness/perf,keitora-harness/screenshot --locked' }
+    @{ File = $ci; Job = 'rust-term'; Kind = 'cmd'; Cmd = 'cargo clippy -p keitora-term --no-default-features --all-targets --locked -- -D warnings' }
+    @{ File = $ci; Job = 'rust-term'; Kind = 'cmd'; Cmd = 'cargo test -p keitora-term --no-default-features --locked' }
+    @{ File = $ci; Job = 'rust-term'; Kind = 'cmd'; Cmd = 'cargo check -p keitora-term --lib --target x86_64-pc-windows-msvc --locked' }
+    @{ File = $ci; Job = 'rust-term'; Kind = 'cmd'; Cmd = 'cargo check -p keitora-term --lib --target x86_64-pc-windows-msvc --no-default-features --locked' }
     @{ File = $ci; Job = 'scripts'; Kind = 'cmd'; Cmd = 'yarn install --frozen-lockfile' }
     @{ File = $ci; Job = 'scripts'; Kind = 'cmd'; Cmd = 'yarn biome ci scripts vitest.config.ts' }
     @{ File = $ci; Job = 'scripts'; Kind = 'cmd'; Cmd = 'yarn tsc --noEmit' }

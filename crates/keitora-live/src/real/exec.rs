@@ -225,7 +225,7 @@ impl Exec {
     /// server's), its waits on `timer`; `None` without a host.
     pub fn pane_source(
         &self,
-        port: Arc<dyn keitora_stream::StreamPort>,
+        port: Arc<dyn keitora_term::stream::StreamPort>,
         timer: Arc<dyn keitora_surfaces::Timer>,
     ) -> Option<Arc<keitora_surfaces::PaneSource>> {
         let map = self.session_map()?;

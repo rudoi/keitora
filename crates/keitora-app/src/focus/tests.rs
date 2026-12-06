@@ -1452,7 +1452,7 @@ impl Rig {
 }
 
 fn block(text: &str) -> String {
-    keitora_terminal::paste::paste_block(text).unwrap()
+    keitora_term::paste::paste_block(text).unwrap()
 }
 
 #[gpui::test]
@@ -1633,7 +1633,7 @@ fn a_paste_is_bracketed_only_while_the_terminal_asks_for_it(cx: &mut TestAppCont
         vec![MockCall::Bytes(b"echo cd\r".to_vec())]
     );
     // Over the cap once stripped and bracketed: refused, never sent.
-    let big = format!("\x1b[A{}", "x".repeat(keitora_terminal::paste::PASTE_LIMIT));
+    let big = format!("\x1b[A{}", "x".repeat(keitora_term::paste::PASTE_LIMIT));
     let from = r.n_calls(MAIN);
     cx.update(|cx| pane.update(cx, |p, cx| p.paste_text(&big, cx)));
     r.catch_up(cx);
@@ -1717,7 +1717,7 @@ fn a_ready_gate_without_its_marker_fails_the_pane(cx: &mut TestAppContext) {
 fn a_paste_over_the_cap_is_refused_with_a_toast(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.activate(cx);
-    let big = "x".repeat(keitora_terminal::paste::PASTE_LIMIT);
+    let big = "x".repeat(keitora_term::paste::PASTE_LIMIT);
     cx.write_to_clipboard(ClipboardItem::new_string(big));
     let from = r.n_calls(MAIN);
     r.paste(cx);
@@ -2047,7 +2047,7 @@ impl Rig {
     fn wait_model(
         &self,
         cx: &mut TestAppContext,
-        done: impl Fn(&keitora_terminal::model::TermModel) -> bool,
+        done: impl Fn(&keitora_term::model::TermModel) -> bool,
     ) {
         let start = Instant::now();
         loop {
@@ -2182,7 +2182,7 @@ fn the_live_pill_shows_while_the_view_is_scrolled_back(cx: &mut TestAppContext) 
 #[cfg(windows)]
 #[gpui::test]
 fn a_held_cursor_is_painted_at_its_deadline_without_more_output(cx: &mut TestAppContext) {
-    use keitora_terminal::cursor_hold::MAX_HOLD;
+    use keitora_term::cursor_hold::MAX_HOLD;
     let r = open(cx, "normal");
     let before = r.read_pane(cx, |p| p.model().cursor());
     assert!(before.0 > 0, "the prompt is below the top row");
@@ -2230,7 +2230,7 @@ struct Batches(std::cell::Cell<u32>);
 
 #[cfg(windows)]
 impl PaneObserver for Batches {
-    fn model_applied(&self, _: &keitora_terminal::model::TermModel, _: Instant, _: u64) {
+    fn model_applied(&self, _: &keitora_term::model::TermModel, _: Instant, _: u64) {
         self.0.set(self.0.get() + 1);
     }
 }
@@ -2678,7 +2678,7 @@ impl Rig {
         self.read_pane(cx, |p| {
             let m = p.model();
             let cols = usize::from(m.size().0);
-            keitora_terminal::buffer_text::buffer_row_text(&m.viewport(), row, cols, false)
+            keitora_term::buffer_text::buffer_row_text(&m.viewport(), row, cols, false)
                 .trim_end()
                 .to_string()
         })
@@ -2762,7 +2762,7 @@ fn an_alt_drag_copies_a_raw_rectangle(cx: &mut TestAppContext) {
     r.up(cx, to);
     assert_eq!(
         r.read_pane(cx, |p| p.selection_model().mode()),
-        Some(keitora_terminal::selection::SelectionMode::Rect)
+        Some(keitora_term::selection::SelectionMode::Rect)
     );
     assert_eq!(r.selected(cx), Some(format!("On bra{EOL}Change")));
     assert_eq!(
@@ -2931,7 +2931,7 @@ fn the_context_menu_copies_a_selection_and_pastes(cx: &mut TestAppContext) {
 const DOCS: &str = "https://example.com/docs/guide";
 
 impl Rig {
-    fn recorded(&self, cx: &mut TestAppContext) -> Vec<keitora_terminal::opener::Opened> {
+    fn recorded(&self, cx: &mut TestAppContext) -> Vec<keitora_term::links::Opened> {
         cx.read(|cx| self.shell.read(cx).link_openers().recording.calls())
     }
 
@@ -3006,7 +3006,7 @@ fn a_click_on_a_web_link_records_its_normalised_url(cx: &mut TestAppContext) {
     r.up(cx, at);
     assert_eq!(
         r.recorded(cx),
-        vec![keitora_terminal::opener::Opened::Url(DOCS.into())]
+        vec![keitora_term::links::Opened::Url(DOCS.into())]
     );
 }
 
@@ -3100,7 +3100,7 @@ fn an_osc8_hyperlink_hovers_and_opens_its_uri(cx: &mut TestAppContext) {
     r.up(cx, at);
     assert_eq!(
         r.recorded(cx),
-        vec![keitora_terminal::opener::Opened::Url(
+        vec![keitora_term::links::Opened::Url(
             "https://example.com/guide".into()
         )]
     );

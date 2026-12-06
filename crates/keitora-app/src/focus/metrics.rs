@@ -7,7 +7,7 @@
 //! back to the ratio.
 
 use gpui_kit::{Pixels, Point};
-use keitora_terminal::render::grid_size;
+use keitora_term::render::grid_size;
 
 /// Line height as a multiple of the font size (13 px gives xterm's 17 px rows).
 pub const LINE_HEIGHT: f32 = 1.3;

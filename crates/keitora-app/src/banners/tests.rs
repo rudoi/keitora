@@ -22,8 +22,8 @@ use keitora_surfaces::{
     CliKind, DaemonRecovery, RecoveryItemState, RecoveryPhase, RecoveryQueueItem,
 };
 use keitora_surfaces::{Keitora, ManualTimer, Timer, UpdatesOff};
-use keitora_terminal::file_validation::OpenError;
-use keitora_terminal::opener::Opened;
+use keitora_term::links::OpenError;
+use keitora_term::links::Opened;
 
 use super::{BannerStack, BannerStackEvent};
 use crate::focus::links::LinkOpeners;

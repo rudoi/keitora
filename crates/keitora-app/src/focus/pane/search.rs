@@ -31,11 +31,11 @@ use gpui_kit::{
     div, px, AnyElement, AsyncApp, Context, Entity, KeyBinding, Role, SharedString, Subscription,
     Task, TestSupportExt, WeakEntity, Window,
 };
-use keitora_terminal::history_search::{
+use keitora_term::history_search::{
     find_in_lines, reanchor_index, step_index, target_offset, Match, SearchError, SearchFlags,
     SearchLines,
 };
-use keitora_terminal::selection::SelPoint;
+use keitora_term::selection::SelPoint;
 
 use super::TerminalPane;
 use crate::ids;

@@ -1,0 +1,53 @@
+[package]
+name = "keitora-term"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MIT"
+publish = false
+readme = "README.md"
+description = "A UI-free terminal core: a terminal model fed by keitora-herdr's byte stream, plus keys, paste, wheel and sizing maths, selection, links and history search. Starts no process."
+
+[features]
+default = ["herdr"]
+# keitora-herdr's wire codec, the pipe client and the paste chunking for its transport.
+herdr = ["dep:bincode", "dep:tokio", "dep:windows-sys"]
+# Zones on the writer and the pump; live only when built with ZTRACING=1.
+tracy = ["keitora-probe-counters/tracy"]
+
+[dependencies]
+# The terminal model; serde off, nothing serializes alacritty types. Exact pin: the model relies
+# on this version's grid behaviour.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+# History search and link patterns.
+regex = "1"
+# Normalising web links the way a browser's URL parser does.
+url = "2"
+# Derives for the wire payload types.
+serde = { version = "1", features = ["derive"] }
+# Tracy zone macros and the lock-wait probes (std-only; no features of its own).
+keitora-probe-counters = { path = "../keitora-probe-counters" }
+# The wire mirror of keitora-herdr's client protocol: same major version and
+# `config::standard()` as the server. The derive feature is not needed.
+bincode = { version = "2", default-features = false, features = ["std", "serde"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# The named pipe port's transport: the client socket opened overlapped, its reads driven by one
+# current-thread runtime on a dedicated thread.
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros"], optional = true }
+# The pipe's writes: the crate's own overlapped `WriteFile` per frame. The only hand-written
+# unsafe, contained in `stream/pipe/windows/write.rs`.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+], optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The loopback pipe server in the port's tests.
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+
+[lints]
+workspace = true

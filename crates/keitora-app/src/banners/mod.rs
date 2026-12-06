@@ -51,7 +51,7 @@ use keitora_surfaces::agent_updates::{AgentRunEvent, AgentUpdatesSnapshot, RunOu
 use keitora_surfaces::providers::cli_title;
 use keitora_surfaces::Keitora;
 use keitora_surfaces::{CliKind, RecoveryPhase, CLI_KINDS};
-use keitora_terminal::opener::Opener;
+use keitora_term::links::Opener;
 
 use crate::a11y::{self, A11yFlagsExt, Stops};
 use crate::assets::{icon, MONO_FONT};

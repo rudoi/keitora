@@ -5,7 +5,7 @@
 //!
 //! Colours stay CSS strings, as in TS, and resolve through [`parse_css_color`].
 
-use crate::model::Rgb;
+use keitora_term::model::Rgb;
 
 /// A named palette of the app's theme, in React's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -299,8 +299,8 @@ pub struct ResolvedTheme {
 
 impl ResolvedTheme {
     /// The colours a terminal snapshot resolves through.
-    pub fn palette(&self) -> crate::model::Palette {
-        crate::model::Palette {
+    pub fn palette(&self) -> keitora_term::model::Palette {
+        keitora_term::model::Palette {
             ansi: self.ansi,
             foreground: self.foreground,
             background: self.background,
