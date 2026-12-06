@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{AsyncApp, Context, Entity, Subscription};
 use keitora_probe::inject::{self, Injected};
 use keitora_probe::typing::{GridPos, TypingRun};
-use keitora_terminal::model::TermModel;
+use keitora_term::model::TermModel;
 use keitora_terminal::pane_status::Status;
 
 use super::frame_trace::{DrawStamps, FrameTrace};

@@ -14,8 +14,8 @@
 
 use std::time::{Duration, Instant};
 
-use crate::model::TermModel;
 use crate::source::{gate_cmd, gate_marker, CLEAR_AFTER_GATE, CMD_SWITCH};
+use keitora_term::model::TermModel;
 
 /// When the ready gate types its marker command, and when it gives up, all
 /// counted from the moment the pane's stream was connected.
@@ -115,7 +115,7 @@ impl ReadyGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keitora_stream::Screen;
+    use keitora_term::stream::Screen;
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)

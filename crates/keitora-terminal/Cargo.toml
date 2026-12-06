@@ -3,23 +3,18 @@ name = "keitora-terminal"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "UI-free terminal core for the app: the pane source seam, the terminal model fed by its byte stream, keys, paste and the pane logic, with its tests."
+description = "The app's pane crate on top of keitora-term: the pane source seam, pane status, prompt chrome, themes and file drops, with their tests."
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The pane event stream and the replies the app awaits.
 async-channel = "2"
-# The terminal model; serde off, nothing serializes alacritty types.
-alacritty_terminal = { version = "=0.26.0", default-features = false }
 # The mock shell measures its rows as the terminal does (wide glyphs take two cells).
 unicode-width = "0.2"
-# History search, prompt-chrome and link patterns.
+# Prompt-chrome patterns.
 regex = "1"
-# Normalising web links the way a browser's URL parser does.
-url = "2"
-# The byte stream that feeds a pane's terminal model.
-keitora-stream = { path = "../keitora-stream" }
+# The general terminal: the model, its byte stream, keys, paste, selection and links.
+keitora-term = { path = "../keitora-term" }
 # A session-backed source's change stream.
 futures = "0.3"
 

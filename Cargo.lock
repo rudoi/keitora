@@ -4440,9 +4440,9 @@ dependencies = [
  "keitora-live",
  "keitora-probe",
  "keitora-probe-counters",
- "keitora-stream",
  "keitora-surfaces",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "keitora-test-home",
  "keitora-updater",
@@ -4543,9 +4543,9 @@ dependencies = [
  "futures",
  "keitora-core",
  "keitora-live",
- "keitora-stream",
  "keitora-surfaces",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "keitora-test-home",
  "libc",
@@ -4569,9 +4569,9 @@ dependencies = [
  "keitora-live",
  "keitora-probe",
  "keitora-probe-counters",
- "keitora-stream",
  "keitora-surfaces",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "keitora-test-home",
  "serde",
@@ -4593,9 +4593,9 @@ dependencies = [
  "keitora-demo",
  "keitora-live",
  "keitora-probe-counters",
- "keitora-stream",
  "keitora-surfaces",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "keitora-test-home",
  "libc",
@@ -4640,7 +4640,7 @@ version = "0.1.0"
 dependencies = [
  "keitora-core",
  "keitora-live",
- "keitora-stream",
+ "keitora-term",
  "keitora-terminal",
  "serde",
  "serde_json",
@@ -4656,24 +4656,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "keitora-stream"
-version = "0.1.0"
-dependencies = [
- "bincode",
- "keitora-probe-counters",
- "serde",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "keitora-surfaces"
 version = "0.1.0"
 dependencies = [
  "async-channel",
  "futures",
- "keitora-stream",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "serde",
  "serde_json",
@@ -4703,19 +4692,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "keitora-terminal"
+name = "keitora-term"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
- "async-channel",
- "futures",
- "keitora-stream",
+ "bincode",
+ "keitora-probe-counters",
  "regex",
  "serde",
+ "tokio",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "keitora-terminal"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "futures",
+ "keitora-term",
+ "regex",
  "serde_json",
  "tempfile",
  "unicode-width",
- "url",
 ]
 
 [[package]]

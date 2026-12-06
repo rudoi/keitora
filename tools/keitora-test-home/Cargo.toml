@@ -6,7 +6,7 @@ license = "MIT"
 publish = false
 description = "Test support, never bundled: a throwaway Keitora home (a Test home) seeded from a World, the rails that keep it clear of the user's real homes, and the Run settings and environment a run on it gets."
 
-# Never the live backend crate, keitora-terminal, keitora-app or keitora-stream: their tests use this
+# Never the live backend crate, keitora-terminal or keitora-app: their tests use this
 # crate, so depending on them would give those tests two copies of their own types.
 [dependencies]
 dirs = "6"

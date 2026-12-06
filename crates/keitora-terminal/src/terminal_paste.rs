@@ -2,10 +2,10 @@
 //! newline normalisation, the 1 MiB cap checked locally before sending, the
 //! size refusal read back from an error. The banner wording is the app's.
 //!
-//! The bracketing itself lives in [`crate::paste`]: it strips embedded markers
+//! The bracketing itself lives in [`keitora_term::paste`]: it strips embedded markers
 //! and wraps the text in one block, so nothing here adds them.
 
-use crate::paste::{PasteTooLarge, BRACKET_END, BRACKET_START, PASTE_LIMIT};
+use keitora_term::paste::{PasteTooLarge, MARKERS_LEN, PASTE_LIMIT};
 
 /// Newline normalisation for a paste, as xterm prepares one: `\r\n` and `\n`
 /// become `\r` (what Enter sends). A lone `\r` is left alone.
@@ -46,10 +46,8 @@ pub fn parse_paste_refusal(err: &str) -> Option<PasteRefusal> {
 /// The largest bracketed block (payload plus both markers, UTF-8 bytes) sent as
 /// one paste.
 pub const PASTE_BLOCK_LIMIT: usize = PASTE_LIMIT;
-/// The bytes the two bracketed-paste markers add to a block.
-pub const PASTE_MARKERS_LEN: usize = BRACKET_START.len() + BRACKET_END.len();
 /// The largest payload that fits in one block.
-pub const PASTE_PAYLOAD_LIMIT: usize = PASTE_BLOCK_LIMIT - PASTE_MARKERS_LEN;
+pub const PASTE_PAYLOAD_LIMIT: usize = PASTE_BLOCK_LIMIT - MARKERS_LEN;
 
 /// The UTF-8 length of `text`. Rust strings are UTF-8 already, so this is
 /// `len()`; kept for parity with the TS helper (which counted UTF-16 units).
@@ -68,7 +66,7 @@ pub fn local_paste_refusal(text: &str) -> Option<PasteRefusal> {
     if text.contains('\x1b') || text.contains('\0') {
         return None;
     }
-    let bytes = utf8_length(text) + PASTE_MARKERS_LEN;
+    let bytes = utf8_length(text) + MARKERS_LEN;
     (bytes > PASTE_BLOCK_LIMIT).then_some(PasteRefusal {
         bytes: bytes as u64,
         limit: PASTE_BLOCK_LIMIT as u64,
@@ -222,8 +220,8 @@ mod tests {
             })
         );
         // The same verdict the sender reaches.
-        assert!(crate::paste::paste_block(&"a".repeat(PASTE_PAYLOAD_LIMIT + 1)).is_err());
-        assert!(crate::paste::paste_block(&"a".repeat(PASTE_PAYLOAD_LIMIT)).is_ok());
+        assert!(keitora_term::paste::paste_block(&"a".repeat(PASTE_PAYLOAD_LIMIT + 1)).is_err());
+        assert!(keitora_term::paste::paste_block(&"a".repeat(PASTE_PAYLOAD_LIMIT)).is_ok());
     }
 
     #[test]

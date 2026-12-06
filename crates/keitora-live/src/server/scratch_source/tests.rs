@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::executor::block_on;
-use keitora_stream::MemServer;
+use keitora_term::stream::MemServer;
 
 use super::*;
 use crate::server::herdr::{HerdrError, RawOutput, Runner};

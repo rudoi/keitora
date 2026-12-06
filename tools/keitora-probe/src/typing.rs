@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{duration_ms, round_ms};
-use keitora_terminal::model::TermModel;
+use keitora_term::model::TermModel;
 
 /// The bare prompt a Scratch pane's cmd shows (`CMD_SWITCH` sets `prompt ^>`).
 pub const PROMPT: &str = ">";
@@ -657,7 +657,7 @@ pub fn pooled(workload: &str, repeats: &[(bool, BTreeMap<String, Vec<f64>>)]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keitora_stream::Screen;
+    use keitora_term::stream::Screen;
 
     fn at(base: Instant, ms: u64) -> Instant {
         base + Duration::from_millis(ms)

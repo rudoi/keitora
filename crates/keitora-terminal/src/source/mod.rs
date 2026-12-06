@@ -8,7 +8,7 @@
 //! Nothing here depends on GPUI.
 //!
 //! Output, input and resizes never pass through the source: the pane connects
-//! a [`keitora_stream::ByteStream`] to the handle's target, feeds its model
+//! a [`keitora_term::stream::ByteStream`] to the handle's target, feeds its model
 //! from it, and sends keys, pastes and sizes down it.
 //!
 //! Two sources implement it here and beside it:
@@ -25,7 +25,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use keitora_stream::{PaneId, StreamPort};
+use keitora_term::stream::{PaneId, StreamPort};
 
 use crate::herdr::HerdrError;
 pub use crate::ready_gate::GateTiming;
@@ -40,7 +40,7 @@ pub fn ready<T: Send + 'static>(value: T) -> Pending<T> {
 
 /// The pane's grid size in cells: the stream's own size, so the pane asks
 /// for exactly what it measured (never zero: both clamp to 1).
-pub use keitora_stream::Size as PaneSize;
+pub use keitora_term::stream::Size as PaneSize;
 
 /// What a source reports about a pane, beside its byte stream. How the pane
 /// ends (exited, taken over, gone) comes through the stream.

@@ -52,8 +52,8 @@ use keitora_probe::typing::{
     latency_result, pooled, typing_keys, Results, RunResult, TypingRun, DROP_TIMEOUT,
 };
 use keitora_probe::PERF_DIR;
+use keitora_term::wheel::ScrollDirection;
 use keitora_terminal::source::{gate_cmd, gate_marker};
-use keitora_terminal::wheel::ScrollDirection;
 use serde_json::{json, Value};
 
 use crate::cli::{value_name, InjectorChoice, PaneAgent, ScreenChoice, TerminalsChoice};

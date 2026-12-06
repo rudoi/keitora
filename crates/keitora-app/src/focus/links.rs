@@ -18,8 +18,9 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use keitora_terminal::file_validation::{validate_target, OpenError};
-use keitora_terminal::opener::{Opener, OpenerKind, RecordingOpener};
+use keitora_term::links::{OpenError, Opener, RecordingOpener};
+use keitora_terminal::file_validation::validate_target;
+use keitora_terminal::opener::OpenerKind;
 
 /// The run's link opener, shared by every pane.
 #[derive(Clone, Debug)]
@@ -113,8 +114,8 @@ impl Opener for PaneLinkOpener<'_> {
 mod tests {
     use super::*;
     use crate::state_file::tests::TempDir;
-    use keitora_terminal::opener::Opened;
-    use keitora_terminal::terminal_links::{activate_terminal_link, LinkReading};
+    use keitora_term::links::Opened;
+    use keitora_term::links::{activate_terminal_link, LinkReading};
 
     #[test]
     fn a_recording_run_records_the_normalised_url_and_collects_nothing() {

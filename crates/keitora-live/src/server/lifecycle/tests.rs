@@ -860,8 +860,8 @@ fn the_allowlist_reads_the_pane_io_shapes() {
         Some(SendText { .. })
     ));
     // Past plain text's rules, a paste chunk: markers at its ends, `\n` between, 12 KiB.
-    let start = keitora_terminal::paste::BRACKET_START;
-    let end = keitora_terminal::paste::BRACKET_END;
+    let start = keitora_term::paste::BRACKET_START;
+    let end = keitora_term::paste::BRACKET_END;
     let over_plain = "x".repeat(SEND_TEXT_MAX + 1);
     let whole = format!("{start}a\nb{end}");
     let opening = format!("{start}-a\n");
@@ -905,7 +905,7 @@ fn the_allowlist_reads_the_pane_io_shapes() {
     ] {
         assert!(classify_call(bad).is_err(), "{bad:?}");
     }
-    let over_chunk = "x".repeat(keitora_terminal::paste::PASTE_CHUNK_MAX + 1);
+    let over_chunk = "x".repeat(keitora_term::stream::herdr_paste::PASTE_CHUNK_MAX + 1);
     let inner_marker = format!("a{start}b");
     let leading_end = format!("{end}a");
     for bad in [
@@ -1377,7 +1377,7 @@ fn an_agent_prompt_goes_on_stdin_to_this_servers_pane_only() {
     assert!(is_refused(server.agent_prompt("p99", "x")));
     assert!(is_refused(server.agent_prompt(&pane, "a\x1b[201~")));
     assert!(is_refused(server.agent_prompt(&pane, "  ")));
-    let over = "x".repeat(keitora_terminal::paste::PASTE_TEXT_MAX + 1);
+    let over = "x".repeat(keitora_term::stream::herdr_paste::PASTE_TEXT_MAX + 1);
     assert!(is_refused(server.agent_prompt(&pane, &over)));
     assert!(fake.calls().is_empty());
 }
@@ -1387,8 +1387,8 @@ fn a_paste_chunk_goes_to_this_servers_pane_only() {
     let (_sb, fake, server, pane) = started_with_pane();
     let chunk = format!(
         "{}a\nb{}",
-        keitora_terminal::paste::BRACKET_START,
-        keitora_terminal::paste::BRACKET_END
+        keitora_term::paste::BRACKET_START,
+        keitora_term::paste::BRACKET_END
     );
     server.paste_chunk(&pane, &chunk).unwrap();
     assert_eq!(
@@ -1590,7 +1590,7 @@ fn stop_of_a_server_that_already_exited_just_ends_the_job() {
 
 #[test]
 fn the_stream_port_opens_only_this_servers_terminals() {
-    use keitora_stream::{LinkError, PaneId, Size};
+    use keitora_term::stream::{LinkError, PaneId, Size};
     let (_sb, _fake, server, _pane) = started_with_pane();
     let port = server.stream_port();
     let foreign = port.open(&PaneId("t9".into()), Size::new(80, 24), 0);

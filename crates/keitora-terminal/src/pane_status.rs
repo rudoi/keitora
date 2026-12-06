@@ -160,8 +160,8 @@ pub struct StreamEnd {
 /// gone from herdr and a detach end the session ([`Status::Ended`], Kill &
 /// Restart); a server that cannot stream the pane, or cannot be reached, is a
 /// failed start ([`Status::SpawnFailed`]) whose buttons retry.
-pub fn stream_end(reason: &keitora_stream::EndReason) -> StreamEnd {
-    use keitora_stream::EndReason as R;
+pub fn stream_end(reason: &keitora_term::stream::EndReason) -> StreamEnd {
+    use keitora_term::stream::EndReason as R;
     let (status, text) = match reason {
         R::TakenOver => (
             Status::Ended,
@@ -190,7 +190,7 @@ mod tests {
     // offer it, and a server's refusal text is carried.
     #[test]
     fn each_stream_end_has_its_own_status_and_text() {
-        use keitora_stream::EndReason as R;
+        use keitora_term::stream::EndReason as R;
         let ends = [
             R::TakenOver,
             R::PaneExited,

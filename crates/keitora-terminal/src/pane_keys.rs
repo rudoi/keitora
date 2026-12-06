@@ -1,11 +1,11 @@
 //! The pane's own keys and wheel steps, ported from the earlier TypeScript pane:
 //! Shift+PageUp / Shift+PageDown page through the pane's history, a bare End
 //! jumps back to the live tail while the "↓ live" pill shows, and a wheel event
-//! is summed into whole lines (where they go is [`crate::wheel`]'s call).
+//! is summed into whole lines (where they go is [`keitora_term::wheel`]'s call).
 
 use crate::clipboard_keys::ChordInput;
-use crate::term_fit::{accumulate_wheel_lines, WheelDeltaMode};
-use crate::wheel::ScrollDirection;
+use keitora_term::term_fit::{accumulate_wheel_lines, WheelDeltaMode};
+use keitora_term::wheel::ScrollDirection;
 
 /// Whether only Shift is held (Ctrl, Alt and Meta are not).
 fn shift_only(e: &ChordInput) -> bool {

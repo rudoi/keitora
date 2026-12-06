@@ -11,7 +11,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The pane source the Sessions surface hands the terminal view.
 keitora-terminal = { path = "../keitora-terminal" }
-keitora-stream = { path = "../keitora-stream" }
+keitora-term = { path = "../keitora-term" }
 async-channel = "2"
 # The task store's refusal words, which the contract suite pins at the seam.
 keitora-tasks = { path = "../keitora-tasks", optional = true }

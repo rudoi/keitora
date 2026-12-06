@@ -39,7 +39,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use keitora_stream::{Link, LinkError, PaneId, Size, StreamPort};
+use keitora_term::stream::{Link, LinkError, PaneId, Size, StreamPort};
 
 use crate::server::herdr::{HerdrClient, Runner, ServerStatus};
 use crate::server::owned::OwnedPanes;

@@ -27,7 +27,7 @@ keitora-live = { path = "../../crates/keitora-live" }
 # The fork's bundled ConPTY files.
 keitora-core = { path = "../../crates/keitora-core" }
 # The isolated session's byte stream port.
-keitora-stream = { path = "../../crates/keitora-stream" }
+keitora-term = { path = "../../crates/keitora-term", features = ["herdr"] }
 # The measurement core (the typing run, the injector, the scrubbed writer).
 keitora-probe = { path = "../keitora-probe" }
 serde = { version = "1", features = ["derive"] }

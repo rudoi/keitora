@@ -5,7 +5,7 @@
 //! deletes and Ctrl+C abandons the line. The fake terminal writes to an
 //! in-memory stream server ([`MemServer`]), so a pane reaches it exactly as it
 //! reaches a real one: through the handle's [`StreamTarget`], with a
-//! [`keitora_stream::ByteStream`]. It writes the way a shell does: typing
+//! [`keitora_term::stream::ByteStream`]. It writes the way a shell does: typing
 //! echoes, and any other change erases the input line and writes the new lines
 //! (each ended by a newline, so a long line wraps and lines scroll off the top
 //! into the reader's own history) and the input line again; `cls` clears the
@@ -25,14 +25,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use unicode_width::UnicodeWidthChar;
 
-use keitora_stream::{ClientMsg, Link, LinkError, LinkMsg, MemServer, PaneId, Size, StreamPort};
+use keitora_term::stream::{
+    ClientMsg, Link, LinkError, LinkMsg, MemServer, PaneId, Size, StreamPort,
+};
 
 use super::lru::{end_stream, LruLanes};
 use super::{
     ready, GateTiming, PaneEvent, PaneHandle, PaneSize, Pending, Readiness, SourceError,
     StreamTarget, TerminalSource,
 };
-use crate::paste::{BRACKET_END, BRACKET_START};
+use keitora_term::paste::{BRACKET_END, BRACKET_START};
 
 /// A lane's starting content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -620,7 +622,7 @@ impl MockSource {
     pub fn serve_history(&self, lane: &str, rows: u64, budget_rows: u16) {
         self.with_lane(lane, |l| {
             l.server
-                .history(rows, keitora_stream::HISTORY_ROWS_MAX, budget_rows);
+                .history(rows, keitora_term::stream::HISTORY_ROWS_MAX, budget_rows);
             l.server.overflow();
         });
     }
@@ -673,7 +675,7 @@ impl MockSource {
         });
     }
 
-    /// The pane's process exits: its stream ends ([`keitora_stream::EndReason::PaneExited`])
+    /// The pane's process exits: its stream ends ([`keitora_term::stream::EndReason::PaneExited`])
     /// and its events with it. The next open starts fresh.
     pub fn exit(&self, lane: &str) {
         self.with_lane(lane, Lane::exit);
@@ -695,7 +697,7 @@ impl MockSource {
     }
 
     /// The Stream offset `lane`'s server is at: a model fed everything so far
-    /// has this [`crate::model::TermModel::stream_offset`].
+    /// has this [`keitora_term::model::TermModel::stream_offset`].
     pub fn stream_offset(&self, lane: &str) -> Option<u64> {
         self.with(|i| i.lanes.get(lane).map(|l| l.pushed))
     }
@@ -879,9 +881,9 @@ impl Link for MockLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::TermModel;
     use futures::executor::block_on;
-    use keitora_stream::{ByteStream, EndReason, Out, Pump};
+    use keitora_term::model::TermModel;
+    use keitora_term::stream::{ByteStream, EndReason, Out, Pump};
     use std::time::{Duration, Instant};
 
     const LANE: &str = "proj/main";
@@ -1098,7 +1100,7 @@ mod tests {
             l.server.last_snapshot().unwrap().state().clone()
         });
         assert_eq!((state.cursor_x, state.cursor_y), (1, 3));
-        use crate::rows::RowReader;
+        use keitora_term::rows::RowReader;
         assert!(c.model.wrapped(1) && c.model.wrapped(2), "one logical line");
         // The cursor sits after the prompt.
         assert_eq!(c.model.cursor(), (3, 1));
@@ -1466,7 +1468,9 @@ mod tests {
     // and a jump to the target offset shows the hit on the row it maps to.
     #[test]
     fn a_wrapped_line_in_history_is_searchable_and_reached_by_the_target_offset() {
-        use crate::history_search::{find_in_lines, target_offset, SearchFlags, SearchLines};
+        use keitora_term::history_search::{
+            find_in_lines, target_offset, SearchFlags, SearchLines,
+        };
         let src = MockSource::new();
         let mut lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
         // Three rows at 12 columns; the hit is on the middle one.

@@ -21,12 +21,13 @@ use gpui_kit::{
     ClipboardItem, Context, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, Window,
 };
-use keitora_terminal::selection::{pointer_at, Pointer, SelectionMode};
-use keitora_terminal::selection_text::ScreenRect;
-use keitora_terminal::terminal_links::{
+use keitora_term::links::{
     activate_terminal_link, link_at_cell, links_at_row, should_activate, CellPos, DragTracker,
     LinkRange, LinkReading, RowLink,
 };
+use keitora_term::selection::{pointer_at, Pointer, SelectionMode};
+use keitora_term::selection_text::ScreenRect;
+use keitora_terminal::prompt_chrome::strip_prompt_chrome;
 
 use super::super::links::{PaneLinkOpener, Request};
 use super::super::metrics::cell_at;
@@ -171,11 +172,20 @@ impl TerminalPane {
     /// The text a copy would take now (CRLF on Windows).
     #[cfg(any(test, feature = "perf"))]
     pub fn selection_text(&self) -> Option<String> {
-        self.selection.copy_text(&self.model, cfg!(windows))
+        self.copy_text()
+    }
+
+    /// The selection's text as a copy takes it: CRLF on Windows, prompt
+    /// chrome stripped.
+    fn copy_text(&self) -> Option<String> {
+        self.selection
+            .copy_text_with(&self.model, cfg!(windows), |text, eol| {
+                strip_prompt_chrome(&text, eol)
+            })
     }
 
     #[cfg(test)]
-    pub fn selection_model(&self) -> &keitora_terminal::selection::SelectionModel {
+    pub fn selection_model(&self) -> &keitora_term::selection::SelectionModel {
         &self.selection
     }
 
@@ -345,7 +355,7 @@ impl TerminalPane {
     /// Copy the selection (rejoined, CRLF on Windows, prompt chrome stripped; a
     /// rectangle raw) to the clipboard and clear it; whether anything was copied.
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.selection.copy_text(&self.model, cfg!(windows)) else {
+        let Some(text) = self.copy_text() else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));

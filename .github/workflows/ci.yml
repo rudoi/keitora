@@ -115,20 +115,39 @@ jobs:
       - name: "Tracy feature: type-check"
         run: cargo check -p keitora-harness --features tracy --locked
 
+  # keitora-term is a public crate: it must build and test on its own without its default features. The
+  # workspace jobs build it with `herdr` on, because keitora-live, keitora-harness and
+  # keitora-fake-agents ask for it. The herdr pipe client has Windows-only code, so a Windows target check
+  # type-checks it from Linux.
+  rust-term:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: rustup target add x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy -p keitora-term --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test -p keitora-term --no-default-features --locked
+      - run: cargo check -p keitora-term --lib --target x86_64-pc-windows-msvc --locked
+      - run: cargo check -p keitora-term --lib --target x86_64-pc-windows-msvc --no-default-features --locked
+
   # The required check. Its name stays `rust` however the jobs change.
   rust:
-    needs: [fmt, rust-linux, scripts]
+    needs: [fmt, rust-linux, rust-term, scripts]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require fmt, the scripts and the Linux suite
+      - name: Require fmt, the scripts, the Linux suite and the term crate
         env:
           FMT_RESULT: ${{ needs.fmt.result }}
           RUST_LINUX_RESULT: ${{ needs.rust-linux.result }}
+          RUST_TERM_RESULT: ${{ needs.rust-term.result }}
           SCRIPTS_RESULT: ${{ needs.scripts.result }}
         run: |
-          echo "fmt: $FMT_RESULT, rust-linux: $RUST_LINUX_RESULT, scripts: $SCRIPTS_RESULT"
-          [ "$FMT_RESULT" = success ] && [ "$RUST_LINUX_RESULT" = success ] && [ "$SCRIPTS_RESULT" = success ]
+          echo "fmt: $FMT_RESULT, rust-linux: $RUST_LINUX_RESULT, rust-term: $RUST_TERM_RESULT, scripts: $SCRIPTS_RESULT"
+          [ "$FMT_RESULT" = success ] && [ "$RUST_LINUX_RESULT" = success ] && [ "$RUST_TERM_RESULT" = success ] && [ "$SCRIPTS_RESULT" = success ]
 
   # The release and CI scripts (scripts/*.ts) and their tests. Nothing here is platform-specific, so
   # it runs on the cheaper, faster Linux runner.

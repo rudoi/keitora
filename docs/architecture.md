@@ -23,9 +23,10 @@ crates/
   keitora-live/         every Surface over a home: sessions, the herdr server module, flows,
                         poll, status, the first-run migration
   keitora-demo/         the Demo world (`Demo`): in memory, loaded from JSON scenarios
-  keitora-terminal/     the terminal model, render state, pane-attach protocol, keys, paste
+  keitora-terminal/     the pane source seam, pane status, prompt chrome, themes, file drops
                         (no process spawning)
-  keitora-stream/       the keitora-herdr byte-stream client
+  keitora-term/         the terminal model, the keitora-herdr byte-stream client, keys, paste,
+                        selection, links (tagged term-vX.Y.Z)
   keitora-probe-counters/
                         the perf counters, histograms, stamps and Tracy zones (a std-only leaf)
   keitora-core/         domain logic with no UI: registry, worktrees, sessions, status,
@@ -54,11 +55,12 @@ Dependency direction (only `[dependencies]`; dev-dependencies may reach further)
 - `keitora-app` → `keitora-surfaces` for everything its views call. It also links
   `keitora-demo` and `keitora-live`, but only `boot` names them: it builds one world, takes its
   `Keitora` handle and hands that to the views.
-- `keitora-live` → `keitora-core`, `keitora-tasks`, `keitora-terminal`, `keitora-stream`,
+- `keitora-live` → `keitora-core`, `keitora-tasks`, `keitora-terminal`, `keitora-term`,
   `keitora-surfaces`.
 - `keitora-demo` → `keitora-surfaces`, `keitora-tasks`, `keitora-core`.
-- `keitora-surfaces` → `keitora-terminal`, `keitora-stream`, `keitora-tasks`. The terminal crate
+- `keitora-surfaces` → `keitora-terminal`, `keitora-term`, `keitora-tasks`. The terminal crate
   never depends on the surfaces.
+- `keitora-terminal` → `keitora-term`. `keitora-term` → `keitora-probe-counters` only.
 - `keitora-core` → `keitora-tasks`. Neither knows anything of the UI.
 - `keitora-cli` → `keitora-tasks` only, so the CLI and the app agree on task rules.
 - The tools sit on top: the harness on the app lib, the test home on core, tasks and surfaces
@@ -175,8 +177,9 @@ of the app, the panes are still there: the server kept them, and the next run ta
 When the server itself goes away, the recovery machine (`sessions/recovery.rs`) brings it back
 and resumes the lanes, one at a time.
 
-The terminal is drawn by the app: `keitora-stream` reads the Pane's Byte stream and Snapshot,
-and `keitora-terminal` keeps the terminal model the views render (ADR 0001).
+The terminal is drawn by the app: `keitora-term` reads the Pane's Byte stream and Snapshot
+and keeps the terminal model the views render; `keitora-terminal` is the pane crate on top of it
+(ADR 0001).
 
 ## 7. The harness
 

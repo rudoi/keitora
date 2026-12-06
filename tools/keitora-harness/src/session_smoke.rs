@@ -614,7 +614,7 @@ impl FirstFrames {
 }
 
 impl PaneObserver for FirstFrames {
-    fn model_applied(&self, model: &keitora_terminal::model::TermModel, _: Instant, version: u64) {
+    fn model_applied(&self, model: &keitora_term::model::TermModel, _: Instant, version: u64) {
         // As the attach step judges it: the fake agent's banner, at a prompt.
         if self.armed.get()
             && self.snapshot.get().is_none()

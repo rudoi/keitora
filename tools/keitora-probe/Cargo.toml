@@ -6,8 +6,10 @@ license = "MIT"
 description = "Keitora's perf measurement core: the typing latency run's state machine and key injector, the scrubbed results writer, and the perf runs' temp folder name."
 
 [dependencies]
-# The terminal model the typing run reads its echoes from, and path spellings.
+# Path spellings.
 keitora-terminal = { path = "../../crates/keitora-terminal" }
+# The terminal model the typing run reads its echoes from.
+keitora-term = { path = "../../crates/keitora-term" }
 # The Scratch root's canonical spelling, which the scrubber hides.
 keitora-live = { path = "../../crates/keitora-live" }
 # The pinned fork build (its build id and executable name), for the default private server.
@@ -25,7 +27,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-keitora-stream = { path = "../../crates/keitora-stream" }
 tempfile = "3"
 
 [lints]

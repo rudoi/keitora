@@ -353,9 +353,9 @@ impl PatchedSession {
                 .ok()
                 .and_then(|s| s.version);
         // The panes' streams go to the client socket the guards checked.
-        let port: Arc<dyn keitora_stream::StreamPort> = Arc::new(keitora_stream::PipePort::new(
-            guards.iso_sockets().client.clone(),
-        ));
+        let port: Arc<dyn keitora_term::stream::StreamPort> = Arc::new(
+            keitora_term::stream::PipePort::new(guards.iso_sockets().client.clone()),
+        );
         let source = ScratchSource::on(
             Arc::new(session.server.runner()),
             session.root.clone(),

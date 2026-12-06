@@ -20,7 +20,7 @@ use keitora_harness::isolated::{live_herdr_env, new_run_id, Guards, IsolatedServ
 use keitora_harness::perf::typing::Stats;
 use keitora_live::server::herdr::HerdrClient;
 use keitora_live::server::owned::OwnedPanes;
-use keitora_stream::{
+use keitora_term::stream::{
     derive_client_socket, ByteStream, EndReason, HistoryChunk, LinkError, MemServer, Out, PaneId,
     PipePort, Pump, Screen, Size, Snapshot, StreamEvent, StreamPort,
 };

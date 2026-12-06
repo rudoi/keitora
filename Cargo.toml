@@ -7,7 +7,7 @@ members = [
     "crates/keitora-cli",
     "crates/keitora-core",
     "crates/keitora-terminal",
-    "crates/keitora-stream",
+    "crates/keitora-term",
     "crates/keitora-probe-counters",
     "crates/keitora-surfaces",
     "crates/keitora-demo",

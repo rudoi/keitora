@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use crate::rail::expand::is_stored_expanded;
 use crate::shell::window_state::rules::SavedWindow;
 use crate::theme::mode::ThemeMode;
-use keitora_terminal::archive::{snapshot_history_rows_from_stored, SNAPSHOT_HISTORY_ROWS_KEY};
+use keitora_terminal::archive_setting::{
+    snapshot_history_rows_from_stored, SNAPSHOT_HISTORY_ROWS_KEY,
+};
 use keitora_terminal::font_size::font_size_from_stored;
 
 pub const FILE_NAME: &str = "state.json";

@@ -1478,8 +1478,8 @@ mod tests {
     #[test]
     fn the_paste_markers_are_the_terminal_s() {
         let marker = |m: &[u8]| format!("\x1b{}", String::from_utf8_lossy(m));
-        assert_eq!(marker(PASTE_START), keitora_terminal::paste::BRACKET_START);
-        assert_eq!(marker(PASTE_END), keitora_terminal::paste::BRACKET_END);
+        assert_eq!(marker(PASTE_START), keitora_term::paste::BRACKET_START);
+        assert_eq!(marker(PASTE_END), keitora_term::paste::BRACKET_END);
     }
 
     #[test]
