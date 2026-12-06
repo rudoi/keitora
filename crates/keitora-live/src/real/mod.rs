@@ -37,7 +37,6 @@ use keitora_core::perf::{NoSource, PerfShared, WorktreesFn, SNAPSHOT_EVENT};
 use keitora_core::projects::sessions::{reconciled_sessions_in, HookRows};
 use keitora_core::projects::stores::ReadStores;
 use keitora_core::projects::{self, registry, SessionSource};
-use keitora_core::recovery::driver::ResumeDispatch;
 use keitora_core::recovery::machine::{Phase, RecoveryParams};
 use keitora_core::run::DataLayout;
 use keitora_core::session::SessionKey;
@@ -1650,12 +1649,18 @@ fn on_thread<T: Send + 'static>(
     rx.map(|r| r.unwrap_or_else(|_| Err(stopped()))).boxed()
 }
 
-/// Whether recovery has settled what it started: it published at least once, and reads
-/// healthy, waiting for memory, or paused.
-fn recovery_settled(se: &Sessions) -> bool {
+/// Whether recovery has settled what it started: it published at least once, reads
+/// healthy, waiting for memory, or paused, and no resume thread still runs (a resume the
+/// machine no longer waits for may still be finishing its steps). A recovery closed with
+/// the backend has settled once its resume threads ended.
+pub(crate) fn recovery_settled(se: &Sessions) -> bool {
     let Some(r) = se.recovery() else {
         return true;
     };
+    let idle = r.handle.resume_threads().count() == 0;
+    if r.closed() {
+        return idle;
+    }
     // Held sessions start nothing, nor do those whose server was stopped while held.
     if se.hold_quiet() {
         return true;
@@ -1665,13 +1670,15 @@ fn recovery_settled(se: &Sessions) -> bool {
             r.phase(),
             Phase::Healthy | Phase::AwaitHeadroom | Phase::Paused
         )
+        && idle
 }
 
 /// Wire the sessions to a recovery driver of their own: its handle and published view go
-/// to the sessions (and the transfer holds), and the driver runs, resuming one session at
-/// a time, over an executor that does its work on `session_worker`. Its parameters come
-/// from `tuning` or, by default, the home's registry (read once; the defaults when it
-/// can't be read).
+/// to the sessions (and the transfer holds), and the driver runs over an executor that
+/// starts and reconciles the server on `session_worker`. Its resumes run as `tuning`
+/// dispatches them: on their own threads, up to the machine's cap at once, by default.
+/// Its parameters come from `tuning` or, by default, the home's registry (read once; the
+/// defaults when it can't be read).
 fn start_recovery(
     se: &Arc<Sessions>,
     state: &Arc<State>,
@@ -1698,10 +1705,7 @@ fn start_recovery(
         },
         tuning.headroom,
     );
-    if let Err(e) = parked
-        .with_dispatch(ResumeDispatch::Inline)
-        .spawn(Box::new(exec))
-    {
+    if let Err(e) = parked.with_dispatch(tuning.dispatch).spawn(Box::new(exec)) {
         eprintln!("keitora-app: no recovery for the home's herdr server: {e}");
     }
 }

@@ -1516,6 +1516,27 @@ fn process_info_without_its_object_is_an_error_and_an_empty_list_is_empty() {
 }
 
 #[test]
+fn each_labeled_call_is_counted_as_one_herdr_spawn() {
+    use keitora_probe_counters::{Counter, Registry};
+    let (_sb, _fake, server, _pane) = started_with_pane();
+    let reg = Registry::new();
+    let q = Duration::from_secs(5);
+    for _ in 0..3 {
+        server
+            .call_labeled_probed(&reg, &["pane", "list"], "pane list", q)
+            .unwrap();
+    }
+    assert_eq!(reg.counter(Counter::HerdrSpawn), 3);
+    // A call refused by the ownership check never runs, so it is not counted.
+    server.stop().unwrap();
+    let before = reg.counter(Counter::HerdrSpawn);
+    assert!(server
+        .call_labeled_probed(&reg, &["pane", "list"], "pane list", q)
+        .is_err());
+    assert_eq!(reg.counter(Counter::HerdrSpawn), before);
+}
+
+#[test]
 fn close_and_list_reach_only_this_servers_panes() {
     let (sb, fake, server, pane) = started_with_pane();
     // A pane some other client made on the server is never listed or closed.

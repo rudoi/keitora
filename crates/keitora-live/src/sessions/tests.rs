@@ -123,7 +123,7 @@ pub(super) fn waiting_tuning() -> SessionTuning {
 }
 
 /// Recovery's phase, as `daemon_recovery` reads it.
-fn phase(b: &Live) -> RecoveryPhase {
+pub(super) fn phase(b: &Live) -> RecoveryPhase {
     block_on(b.daemon_recovery()).unwrap().phase
 }
 
@@ -198,7 +198,7 @@ fn every_action(b: &Live) -> Vec<(&'static str, bool)> {
     ]
 }
 
-fn flags(sb: &TestHome) -> SessionFlags {
+pub(super) fn flags(sb: &TestHome) -> SessionFlags {
     FlagStore::open(&sb.herdr_home()).0.load().unwrap()
 }
 
@@ -322,13 +322,11 @@ fn a_launch_runs_the_cli_in_the_worktree_with_the_home_s_pane_env() {
         cwd.display()
     );
     assert_eq!(
-        host.calls(),
+        calls_but_lists(&host),
         vec![
             "start".to_string(),
             format!("create {}", cwd.display()),
             format!("run p1 {}", claude(&sb).display()),
-            // The launch's look for the pane in the server's list.
-            "list".to_string(),
         ]
     );
     let get = |k: &str| {
@@ -525,11 +523,11 @@ fn daemon_shutdown_stops_the_server_and_keeps_the_flags_for_its_next_start() {
     block_on(b.daemon_restart()).unwrap();
     block_on(b.wait_for_sessions()).unwrap();
     // The new server starts empty; the live session is launched on it again.
-    let calls = host.calls();
+    let calls = calls_but_lists(&host);
     assert_eq!(calls[0], "start");
     assert!(calls[1].starts_with("create "), "{calls:?}");
-    assert_eq!(calls[3], "list", "{calls:?}");
-    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(calls[2].starts_with("run p"), "{calls:?}");
+    assert_eq!(calls.len(), 3, "{calls:?}");
     assert_eq!(
         block_on(b.daemon_status()).unwrap().state,
         DaemonState::Connected
@@ -551,7 +549,7 @@ pub(super) fn seed_flags(sb: &TestHome, entries: &[(&str, &str, Flag)]) {
         .unwrap();
 }
 
-const LIVE: Flag = Flag {
+pub(super) const LIVE: Flag = Flag {
     live: true,
     terminated: false,
 };
@@ -584,13 +582,12 @@ fn a_start_relaunches_the_live_sessions_and_never_the_terminated() {
     );
     let host = Arc::new(FakeHost::default());
     let b = backend(&sb, &host);
-    let calls = host.calls();
+    let calls = calls_but_lists(&host);
     assert_eq!(calls[0], "start");
     assert!(calls[1].starts_with("create "), "{calls:?}");
     // The resume runs the CLI's fake (the registry persisted no conversation to resume).
     assert_eq!(calls[2], format!("run p1 {}", claude(&sb).display()));
-    assert_eq!(calls[3], "list", "{calls:?}");
-    assert_eq!(calls.len(), 4, "only the live, unterminated one: {calls:?}");
+    assert_eq!(calls.len(), 3, "only the live, unterminated one: {calls:?}");
     let map = b.session_map().unwrap();
     assert_eq!(map.get("proj", W).unwrap().gen, 1);
     assert!(map.get("proj", "proj").is_none());
@@ -916,6 +913,23 @@ pub(super) fn on_transcripts(sb: &TestHome) -> (Live, Arc<FakeHost>) {
     (b, host)
 }
 
+/// `wts` of `P` launched once each on [`on_transcripts`] (each conversation's transcript
+/// written), then their panes gone and forgotten: live in the flags with no pane anywhere,
+/// ready to resume.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn resumable(sb: &TestHome, wts: &[&str]) -> (Live, Arc<FakeHost>) {
+    let (b, host) = on_transcripts(sb);
+    let map = b.session_map().unwrap();
+    for wt in wts {
+        block_on(b.session_launch(P, wt, false)).unwrap();
+        let bound = map.get("proj", wt).unwrap();
+        host.remove_pane(&bound.pane());
+        map.unbind("proj", wt);
+    }
+    host.clear();
+    (b, host)
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn claude_projects(sb: &TestHome) -> std::path::PathBuf {
     sb.user().join(".claude").join("projects")
@@ -934,6 +948,26 @@ fn resume_key() -> SessionKey {
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn worktree_dir(b: &Live) -> std::path::PathBuf {
     b.session_map().unwrap().get("proj", W).unwrap().cwd
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+/// The folder of the home's lane `key`/`wt` (where its launches create their panes).
+pub(super) fn lane_folder(b: &Live, key: &str, wt: &str) -> std::path::PathBuf {
+    let se = b.sessions_for_test().unwrap();
+    let lanes = &se.paths().lanes;
+    lanes
+        .iter()
+        .find(|l| l.key == key && l.worktree == wt)
+        .unwrap_or_else(|| panic!("no lane {key}/{wt}: {lanes:?}"))
+        .dir
+        .clone()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+/// The calls that ran on `host`, less its pane list reads: the shared poller reads the
+/// list on its own schedule, so the count is no launch's own.
+pub(super) fn calls_but_lists(host: &FakeHost) -> Vec<String> {
+    host.calls().into_iter().filter(|c| c != "list").collect()
 }
 
 /// The `n`th transcript a fresh Claude start writes on the fake host.
@@ -1209,12 +1243,23 @@ fn a_live_lane_launch_touches_no_resume_row() {
 #[cfg(any(windows, target_os = "macos"))]
 use keitora_surfaces::contract::{drain, drain_told};
 
+/// What `rx` was told, without recovery's own read-outs: a user launch tells recovery it
+/// took the lane, and the driver emits its payload whenever that settles a new lane, on its
+/// own thread, so a test subscribed after a launch may or may not hear it.
+#[cfg(any(windows, target_os = "macos"))]
+fn told_but_recovery(rx: &mut keitora_surfaces::EventReceiver) -> Vec<keitora_surfaces::Event> {
+    drain_told(rx)
+        .into_iter()
+        .filter(|e| !matches!(e, keitora_surfaces::Event::DaemonRecovery(_)))
+        .collect()
+}
+
 /// How long a test here waits for what a thread of its own hears (an exit), and how often
 /// it looks.
 #[cfg(any(windows, target_os = "macos"))]
-const WAIT: Duration = Duration::from_secs(5);
+pub(super) const WAIT: Duration = Duration::from_secs(5);
 #[cfg(any(windows, target_os = "macos"))]
-const POLL: Duration = Duration::from_millis(10);
+pub(super) const POLL: Duration = Duration::from_millis(10);
 
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
@@ -1326,16 +1371,12 @@ fn the_daemon_reads_answer_while_a_session_action_runs() {
     let (_tmp, sb) = test_home();
     let host = Arc::new(FakeHost::default());
     let b = backend(&sb, &host);
-    let (release, held) = std::sync::mpsc::channel();
-    *host.hold_create.lock().unwrap() = Some(held);
+    let dir = lane_folder(&b, "proj", W);
+    let release = host.hold_create_in(&dir);
     // The launch holds the session worker inside its create.
     let launch = b.session_launch(P, W, false);
     let launching = std::thread::spawn(move || block_on(launch));
-    assert!(eventually(WAIT, POLL, || host
-        .hold_create
-        .lock()
-        .unwrap()
-        .is_none()));
+    assert!(eventually(WAIT, POLL, || !host.create_hold_waits_in(&dir)));
     assert_eq!(
         block_on(b.daemon_status()).unwrap().state,
         DaemonState::Connected
@@ -1392,8 +1433,8 @@ fn a_broken_flag_file_never_fails_an_action() {
 // ---- an agent that exits at once, and one the user quit -----------------------------
 
 /// A host with one pane running a fake agent at `exe` (in `dir`).
-fn host_with_agent(dir: &std::path::Path) -> (FakeHost, HostPane, std::path::PathBuf) {
-    let host = FakeHost::default();
+fn host_with_agent(dir: &std::path::Path) -> (Arc<FakeHost>, HostPane, std::path::PathBuf) {
+    let host = Arc::new(FakeHost::default());
     host.start().unwrap();
     let pane = host.create(dir, &[], None).unwrap();
     let exe = dir.join(keitora_test_home::exe_name("claude"));
@@ -1401,46 +1442,93 @@ fn host_with_agent(dir: &std::path::Path) -> (FakeHost, HostPane, std::path::Pat
     (host, pane, exe)
 }
 
+/// A pane poller over `host`, under a generation that never moves.
+fn poller_of(host: &Arc<FakeHost>) -> Arc<pane_io::PanePoller> {
+    pane_io::PanePoller::new(host.clone(), Arc::default())
+}
+
 #[test]
 fn a_pane_gone_from_the_list_is_seen_gone_without_waiting_the_cap() {
     use std::time::{Duration, Instant};
     let tmp = tempfile::TempDir::new().unwrap();
     let (host, pane, exe) = host_with_agent(tmp.path());
+    let poller = poller_of(&host);
     host.remove_pane(&pane);
     let started = Instant::now();
-    let seen = pane_io::wait_seen(&host, Some(&host), &pane, &exe, SEEN_CAP);
+    let mut waiter = poller.watch(&pane.pane_id);
+    let seen = pane_io::wait_seen(&*host, Some(&mut waiter), &pane, &exe, SEEN_CAP, &|| true);
     assert_eq!(seen, Seen::Gone);
     assert!(started.elapsed() < SEEN_CAP / 5, "{:?}", started.elapsed());
-    // Without a host (an update line's wait) the pane just doesn't run it.
+    // Without a waiter (an update line's wait) the pane just doesn't run it.
     let short = Duration::from_millis(200);
-    assert!(!pane_io::wait_runs(&host, &pane, &exe, short));
+    assert!(!pane_io::wait_runs(&*host, &pane, &exe, short));
     // A list that can't be read is unknown, never gone: the process list answers.
     host.fail_list
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let seen = pane_io::wait_seen(&host, Some(&host), &pane, &exe, short);
+    let seen = pane_io::wait_seen(&*host, Some(&mut waiter), &pane, &exe, short, &|| true);
     assert_eq!(seen, Seen::NoPids);
+}
+
+/// A launch told to stop ends its seen wait and its watch at the next look, without
+/// reading the lists again.
+#[test]
+fn a_stop_ends_a_seen_wait_and_a_watch_at_the_next_look() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (host, pane, _exe) = host_with_agent(tmp.path());
+    let poller = poller_of(&host);
+    let other = tmp.path().join(keitora_test_home::exe_name("codex"));
+    // Two looks go on as usual; the third is told to stop.
+    let looks = AtomicU32::new(0);
+    let still = || looks.fetch_add(1, Ordering::SeqCst) < 2;
+    host.clear();
+    let started = Instant::now();
+    let mut waiter = poller.watch(&pane.pane_id);
+    let seen = pane_io::wait_seen(&*host, Some(&mut waiter), &pane, &other, SEEN_CAP, &still);
+    drop(waiter);
+    assert_eq!(seen, Seen::Stopped);
+    assert!(started.elapsed() < SEEN_CAP / 5, "{:?}", started.elapsed());
+    let lists = |host: &FakeHost| host.calls().iter().filter(|c| *c == "list").count();
+    assert_eq!(lists(&host), 2, "{:?}", host.calls());
+    looks.store(0, Ordering::SeqCst);
+    host.clear();
+    let window = Duration::from_secs(5);
+    let started = Instant::now();
+    let mut waiter = poller.watch(&pane.pane_id);
+    assert_eq!(
+        pane_io::watch_window(&mut waiter, window, &still),
+        pane_io::Watch::Stopped
+    );
+    assert!(started.elapsed() < window / 5, "{:?}", started.elapsed());
+    assert_eq!(lists(&host), 2, "{:?}", host.calls());
 }
 
 #[test]
 fn the_window_sees_a_pane_leave_and_never_takes_a_failed_list_for_one() {
     use std::time::Instant;
     let tmp = tempfile::TempDir::new().unwrap();
-    let host = FakeHost::default();
+    let host = Arc::new(FakeHost::default());
     host.start().unwrap();
+    let poller = poller_of(&host);
     let exe = tmp.path().join(keitora_test_home::exe_name("claude"));
-    *keitora_core::locks::lock(&host.exit_after_lists) = Some(1);
+    host.exit_after_lists_in(tmp.path(), [1]);
     let leaving = host.create(tmp.path(), &[], None).unwrap();
     host.run_agent(&leaving, &exe, AgentArgs::none()).unwrap();
-    assert!(pane_io::watch_window(&host, &leaving, EARLY_EXIT_WINDOW));
+    let watch = |pane: &HostPane| {
+        let mut waiter = poller.watch(&pane.pane_id);
+        pane_io::watch_window(&mut waiter, EARLY_EXIT_WINDOW, &|| true)
+    };
+    assert_eq!(watch(&leaving), pane_io::Watch::Gone);
     let staying = host.create(tmp.path(), &[], None).unwrap();
     host.run_agent(&staying, &exe, AgentArgs::none()).unwrap();
     let started = Instant::now();
-    assert!(!pane_io::watch_window(&host, &staying, EARLY_EXIT_WINDOW));
+    assert_eq!(watch(&staying), pane_io::Watch::Stayed);
     assert!(started.elapsed() >= EARLY_EXIT_WINDOW);
     host.remove_pane(&staying);
     host.fail_list
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(!pane_io::watch_window(&host, &staying, EARLY_EXIT_WINDOW));
+    assert_eq!(watch(&staying), pane_io::Watch::Stayed);
 }
 
 /// A `.cmd` shim never runs as itself: it is seen once a process other than the pane's
@@ -1457,8 +1545,9 @@ fn a_cmd_shim_is_seen_by_a_process_besides_the_shell_only() {
     let pane = host.create(tmp.path(), &[], None).unwrap();
     let cmd = tmp.path().join("claude.cmd");
     let exe = tmp.path().join(keitora_test_home::exe_name("claude"));
-    let look =
-        |exe: &std::path::Path| pane_io::wait_seen(&host, Some(&host), &pane, exe, Duration::ZERO);
+    let look = |exe: &std::path::Path| {
+        pane_io::wait_seen(&host, None, &pane, exe, Duration::ZERO, &|| true)
+    };
     let fixed = |shell_pid, pids| {
         *keitora_core::locks::lock(&host.procs) =
             fake::Procs::Fixed(Ok(PaneProcesses { shell_pid, pids }));
@@ -1541,7 +1630,7 @@ fn a_chain_of_exits_within_the_window_falls_back_to_fresh() {
     let (b, host) = on_transcripts(&sb);
     block_on(b.session_launch(P, W, false)).unwrap();
     // The resume and the continue are seen at their first read, then gone at their next.
-    keitora_core::locks::lock(&host.exit_after_lists_queue).extend([1, 1]);
+    host.exit_after_lists_in(&worktree_dir(&b), [1, 1]);
     host.clear();
     let mut rx = b.subscribe();
     let first = fake_conversation(1);
@@ -1580,7 +1669,7 @@ fn an_agent_that_exits_at_every_step_did_not_start_naming_each_step() {
     }));
     // The resume and the continue exit before they run; the fresh one runs, then goes at
     // its first list read.
-    *keitora_core::locks::lock(&host.exit_after_lists) = Some(0);
+    host.exit_after_lists_in(&worktree_dir(&b), [0]);
     host.clear();
     let first = fake_conversation(1);
     let err = block_on(b.session_restart(P, W, false)).unwrap_err();
@@ -1675,7 +1764,7 @@ fn a_resumed_agent_is_bound_before_the_window_ends() {
     block_on(b.session_launch(P, W, false)).unwrap();
     let live = flags(&sb).get("proj", W).live;
     // On the second read (the watch's first), a quit check runs.
-    let (se, st) = quit_parts(&b);
+    let (se, st) = parts(&b);
     let map = b.session_map().unwrap();
     let checked = Arc::new(Mutex::new(None::<(Option<u64>, bool)>));
     let (c, m, home) = (checked.clone(), map.clone(), sb.herdr_home());
@@ -1712,7 +1801,7 @@ fn a_resumed_agent_that_exits_within_the_window_falls_back_one_step() {
     let (b, host) = on_transcripts(&sb);
     block_on(b.session_launch(P, W, false)).unwrap();
     // Seen running at the first list read, gone at the next.
-    *keitora_core::locks::lock(&host.exit_after_lists) = Some(1);
+    host.exit_after_lists_in(&worktree_dir(&b), [1]);
     host.clear();
     let mut rx = b.subscribe();
     let first = fake_conversation(1);
@@ -1743,19 +1832,20 @@ fn a_resumed_agent_that_exits_within_the_window_falls_back_one_step() {
     assert_eq!(flags(&sb).pane("proj", W).map(|p| p.generation), Some(3));
 }
 
-/// A plain fresh launch is never watched: one list read (the seen check), no window. A
-/// watched window reads the list before it waits, so a single read proves none was watched
-/// (a wall-clock bound would only measure the machine's load).
+/// A plain fresh launch is never watched: one wait on the pane poller (the seen check), no
+/// window. A watched window registers its own wait after the bind, so a single one proves
+/// none was watched (a wall-clock bound would only measure the machine's load).
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn an_ordinary_fresh_launch_waits_no_window() {
     let (_tmp, sb) = test_home();
     let (b, host) = on_transcripts(&sb);
+    let poller = Arc::clone(b.sessions_for_test().unwrap().poller());
+    let before = poller.watched();
     host.clear();
     block_on(b.session_launch(P, W, false)).unwrap();
     assert_eq!(last_run(&host), claude_line(&sb, ""));
-    let lists = host.calls().iter().filter(|c| *c == "list").count();
-    assert_eq!(lists, 1, "{:?}", host.calls());
+    assert_eq!(poller.watched() - before, 1, "{:?}", host.calls());
 }
 
 /// A fresh launch whose pane is already gone fails at once (no wait for the cap), never
@@ -1766,14 +1856,15 @@ fn a_fresh_launch_whose_pane_is_gone_fails_at_once() {
     use std::time::Instant;
     let (_tmp, sb) = test_home();
     let (b, host) = on_transcripts(&sb);
-    *keitora_core::locks::lock(&host.exit_after_lists) = Some(0);
+    host.exit_after_lists_in(&lane_folder(&b, "proj", W), [0]);
+    let poller = Arc::clone(b.sessions_for_test().unwrap().poller());
+    let before = poller.watched();
     host.clear();
     let started = Instant::now();
     let err = block_on(b.session_launch(P, W, false)).unwrap_err();
-    // No wait for the pane to be seen: one look at the list, and well inside the cap (a
-    // wait would poll the list until the cap).
-    let lists = host.calls().iter().filter(|c| *c == "list").count();
-    assert_eq!(lists, 1, "{:?}", host.calls());
+    // No wait for the pane to be seen: one wait on the poller that ends at its first fresh
+    // list, well inside the cap (a wait would look until the cap), and no window after it.
+    assert_eq!(poller.watched() - before, 1, "{:?}", host.calls());
     assert!(started.elapsed() < SEEN_CAP, "{:?}", started.elapsed());
     assert_eq!(
         err,
@@ -1786,9 +1877,9 @@ fn a_fresh_launch_whose_pane_is_gone_fails_at_once() {
     assert!(b.session_map().unwrap().get("proj", W).is_none());
 }
 
-/// The sessions and the state, for a quit check run on the test's thread.
+/// The sessions and the state, for a session call run on the test's thread.
 #[cfg(any(windows, target_os = "macos"))]
-fn quit_parts(b: &Live) -> (Arc<Sessions>, Arc<crate::real::State>) {
+pub(super) fn parts(b: &Live) -> (Arc<Sessions>, Arc<crate::real::State>) {
     (
         Arc::clone(b.sessions_for_test().unwrap()),
         Arc::clone(b.state()),
@@ -1804,11 +1895,11 @@ fn an_agent_the_user_quit_is_forgotten_and_not_resumed() {
     let (_tmp, sb) = test_home();
     let (b, host) = on_transcripts(&sb);
     block_on(b.session_launch(P, W, false)).unwrap();
-    let (se, st) = quit_parts(&b);
+    let (se, st) = parts(&b);
     let mut rx = b.subscribe();
     // Nothing gone: nothing changes.
     se.check_quit(&st);
-    assert!(drain_told(&mut rx).is_empty());
+    assert!(told_but_recovery(&mut rx).is_empty());
     let bound = b.session_map().unwrap().get("proj", W).unwrap();
     host.remove_pane(&bound.pane());
     se.check_quit(&st);
@@ -1821,7 +1912,7 @@ fn an_agent_the_user_quit_is_forgotten_and_not_resumed() {
         }
     );
     assert!(flags(&sb).to_resume().is_empty());
-    assert_eq!(drain_told(&mut rx), [Event::SessionsChanged]);
+    assert_eq!(told_but_recovery(&mut rx), [Event::SessionsChanged]);
     host.clear();
     block_on(b.session_restart(P, W, false)).unwrap();
     assert_eq!(
@@ -1837,7 +1928,7 @@ fn a_failed_list_read_is_never_a_quit() {
     let (_tmp, sb) = test_home();
     let (b, host) = on_transcripts(&sb);
     block_on(b.session_launch(P, W, false)).unwrap();
-    let (se, st) = quit_parts(&b);
+    let (se, st) = parts(&b);
     let bound = b.session_map().unwrap().get("proj", W).unwrap();
     host.remove_pane(&bound.pane());
     host.fail_list
@@ -1846,7 +1937,7 @@ fn a_failed_list_read_is_never_a_quit() {
     se.check_quit(&st);
     assert_eq!(b.session_map().unwrap().get("proj", W), Some(bound));
     assert!(flags(&sb).get("proj", W).live);
-    assert!(drain_told(&mut rx).is_empty());
+    assert!(told_but_recovery(&mut rx).is_empty());
 }
 
 /// A pane rebound, or a server changed, while the check read the list is not a quit.
@@ -1856,7 +1947,7 @@ fn a_rebound_pane_or_a_new_server_is_not_a_quit() {
     let (_tmp, sb) = test_home();
     let (b, host) = on_transcripts(&sb);
     block_on(b.session_launch(P, W, false)).unwrap();
-    let (se, st) = quit_parts(&b);
+    let (se, st) = parts(&b);
     let old = b.session_map().unwrap().get("proj", W).unwrap();
     host.remove_pane(&old.pane());
     let map = b.session_map().unwrap();
@@ -1889,7 +1980,7 @@ fn a_pending_binding_is_not_a_quit() {
     let (_tmp, sb) = test_home();
     let (b, host) = on_transcripts(&sb);
     block_on(b.session_launch(P, W, false)).unwrap();
-    let (se, st) = quit_parts(&b);
+    let (se, st) = parts(&b);
     let bound = b.session_map().unwrap().get("proj", W).unwrap();
     host.remove_pane(&bound.pane());
     let map = b.session_map().unwrap();
@@ -1957,7 +2048,7 @@ fn a_release_or_a_stop_leaves_a_lane_mid_launch_to_its_launch() {
     let (_tmp, sb) = test_home();
     let (b, host) = on_transcripts(&sb);
     block_on(b.session_launch(P, W, false)).unwrap();
-    let (se, st) = quit_parts(&b);
+    let (se, st) = parts(&b);
     let map = b.session_map().unwrap();
     let bound = map.get("proj", W).unwrap();
     map.set_pending("proj", W, true);
@@ -2200,7 +2291,7 @@ fn recorded(b: &Live, host: &Arc<FakeHost>) -> (Arc<Sessions>, Told) {
 
 /// Set flags through `b`'s own store (the one its sessions read), as a launch or a stop
 /// would have left them.
-fn set_flags(b: &Live, entries: &[(&str, &str, Flag)]) {
+pub(super) fn set_flags(b: &Live, entries: &[(&str, &str, Flag)]) {
     b.sessions_for_test()
         .unwrap()
         .write_flags(|f| {
@@ -2216,8 +2307,13 @@ fn told(rx: &Told) -> Vec<keitora_core::recovery::machine::Event> {
 }
 
 pub(super) fn key(w: &str) -> SessionKey {
+    key_in(P, w)
+}
+
+/// The session key of worktree `w` of the project resolving to `project`.
+pub(super) fn key_in(project: &str, w: &str) -> SessionKey {
     SessionKey {
-        project: P.into(),
+        project: project.into(),
         worktree: w.into(),
     }
 }
@@ -2388,6 +2484,23 @@ fn a_shutdown_stands_recovery_down_under_a_new_generation() {
     assert_eq!(host.calls(), ["start", "stop"]);
 }
 
+/// A user launch tells recovery it took the lane even while recovery reads healthy: a
+/// healthy recovery may still hold a budget-suspended entry for the lane, which its healthy
+/// reset would otherwise queue again over the user's pane.
+#[test]
+fn a_user_launch_tells_recovery_it_took_the_lane_while_healthy() {
+    use keitora_core::recovery::machine::Event as Rec;
+    let (_tmp, sb) = test_home();
+    let b = backend(&sb, &Arc::new(FakeHost::default()));
+    let host = Arc::new(FakeHost::default());
+    let (se, rx) = recorded(&b, &host);
+    se.boot(b.state()).unwrap();
+    told(&rx);
+    assert_eq!(se.recovery().unwrap().phase(), Phase::Healthy);
+    se.launch(b.state(), P, W, false, false).unwrap();
+    assert_eq!(told(&rx), [Rec::UserTook(key(W))]);
+}
+
 /// A user restart asks recovery under a new generation, but resumes keep running under the
 /// one they had until recovery reconciles under the new one (it may drop the request).
 #[test]
@@ -2495,8 +2608,16 @@ pub(super) fn resume_as_runner(b: &Live, w: &str, mode: ResumeMode) -> Option<Re
     se.resume_one(b.state(), &key(w), se.generation(), mode)
 }
 
+/// A resume of `w` in the current generation, on its own thread (as recovery's runner).
 #[cfg(any(windows, target_os = "macos"))]
-fn outcome(r: Option<ResumeReport>) -> (ResumeOutcomeKind, bool) {
+pub(super) fn resume_on_thread(b: &Live, w: &str) -> std::thread::JoinHandle<Option<ResumeReport>> {
+    let (se, st) = parts(b);
+    let (key, generation) = (key(w), se.generation());
+    std::thread::spawn(move || se.resume_one(&st, &key, generation, ResumeMode::Stored))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn outcome(r: Option<ResumeReport>) -> (ResumeOutcomeKind, bool) {
     let r = r.expect("not skipped");
     (r.outcome, r.load_related)
 }
@@ -2557,25 +2678,78 @@ fn a_terminated_or_quit_session_is_not_resumed() {
     assert!(host.attempts().is_empty(), "{:?}", host.attempts());
 }
 
-/// A session the user already started again (bound, or mid-launch) is left as it is.
+/// A bound lane that is terminated or no longer live (its terminate or quit still closing
+/// the pane) is `Cancelled`, as an unbound one is, its pane left alone (a live bound lane
+/// stays `AlreadyRunning`: [`a_running_or_launching_session_is_already_running_and_left_alone`]).
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_bound_lane_terminated_or_not_live_is_cancelled_not_already_running() {
+    let (_tmp, sb) = test_home();
+    let host = Arc::new(FakeHost::default());
+    let b = backend(&sb, &host);
+    let terminated = Flag {
+        live: true,
+        terminated: true,
+    };
+    let quit = Flag {
+        live: false,
+        terminated: false,
+    };
+    let lanes = [
+        (W, terminated, ResumeOutcomeKind::Cancelled),
+        ("proj", quit, ResumeOutcomeKind::Cancelled),
+    ];
+    let map = b.session_map().unwrap();
+    for (n, (w, flag, _)) in lanes.iter().enumerate() {
+        set_flags(&b, &[("proj", w, *flag)]);
+        let pane = HostPane {
+            pane_id: format!("p9{n}"),
+            terminal_id: format!("t9{n}"),
+        };
+        map.bind("proj", w, pane, sb.root().to_path_buf(), P);
+    }
+    host.clear();
+    for (w, _, want) in lanes {
+        assert_eq!(
+            outcome(resume_as_runner(&b, w, ResumeMode::Stored)),
+            (want, false),
+            "{w}"
+        );
+        assert!(map.get_raw("proj", w).is_some(), "{w}: its pane left bound");
+    }
+    assert!(host.attempts().is_empty(), "{:?}", host.attempts());
+}
+
+/// A session the user already started again is left as it is: a bound one is
+/// `AlreadyRunning` at once; one mid-launch is waited for, and still pending at the wait's
+/// bound fails (not counted settled), its launch untouched.
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_running_or_launching_session_is_already_running_and_left_alone() {
     let (_tmp, sb) = test_home();
     let host = Arc::new(FakeHost::default());
-    let b = backend(&sb, &host);
+    let tuning = SessionTuning {
+        lost_claim_wait: std::time::Duration::from_millis(50),
+        ..fake::quick_tuning(Arc::default())
+    };
+    let b = backend_tuned(&sb, &host, tuning);
     block_on(b.session_launch(P, W, false)).unwrap();
     set_flags(&b, &[("proj", "proj", LIVE)]);
     let map = b.session_map().unwrap();
     map.set_pending("proj", "proj", true);
     host.clear();
-    for w in [W, "proj"] {
-        assert_eq!(
-            outcome(resume_as_runner(&b, w, ResumeMode::Stored)),
-            (ResumeOutcomeKind::AlreadyRunning, false),
-            "{w}"
-        );
-    }
+    assert_eq!(
+        outcome(resume_as_runner(&b, W, ResumeMode::Stored)),
+        (ResumeOutcomeKind::AlreadyRunning, false)
+    );
+    assert_eq!(
+        outcome(resume_as_runner(&b, "proj", ResumeMode::Stored)),
+        (
+            ResumeOutcomeKind::Failed("proj is still starting".into()),
+            false
+        )
+    );
+    assert!(map.pending("proj", "proj"), "the launch still holds it");
     map.set_pending("proj", "proj", false);
     assert!(host.calls().is_empty(), "{:?}", host.calls());
     assert_eq!(
@@ -2638,12 +2812,13 @@ fn a_resume_comes_back_in_its_conversation_and_a_fresh_one_clears_it() {
     assert_eq!(stored(&b), (None, Some(fake_conversation(1))));
 }
 
-/// The resume stamps bracket every resume that passed the generation check, whichever way
-/// it returns; a skipped one stamps nothing.
+/// The resume stamps bracket only a resume that won its lane's claim and launches, keyed by
+/// the lane's `project/worktree`; a skipped one and every early return (a lane already
+/// running, one no longer live, a worktree gone) stamp nothing.
 #[cfg(windows)]
 #[test]
-fn resume_one_stamps_start_and_done_on_every_return() {
-    use keitora_probe_counters::stamps::observe;
+fn resume_one_stamps_start_and_done_only_around_a_won_claim() {
+    use keitora_probe_counters::stamps::{observe, with_shared_recorder};
     use std::{cell::RefCell, rc::Rc};
     // Only the resume's own stamps: the launch path it runs stamps others too.
     let seen_log = Rc::new(RefCell::new(Vec::new()));
@@ -2665,13 +2840,12 @@ fn resume_one_stamps_start_and_done_on_every_return() {
     };
     // An older generation: skipped before anything, so nothing is stamped.
     assert_eq!(resume(&key(W), Generation(se.generation().0 - 1)), None);
-    assert!(seen().is_empty(), "{:?}", seen());
-    // Already running: an early return.
+    // Already running: the claim lost to the lane's pane.
     assert_eq!(
         outcome(resume(&key(W), se.generation())),
         (ResumeOutcomeKind::AlreadyRunning, false)
     );
-    // A worktree that no longer resolves: the first early return.
+    // A worktree that no longer resolves.
     let gone = SessionKey {
         project: "gone-proj".into(),
         worktree: W.into(),
@@ -2680,20 +2854,50 @@ fn resume_one_stamps_start_and_done_on_every_return() {
         outcome(resume(&gone, se.generation())).0,
         ResumeOutcomeKind::Failed(_)
     ));
-    // A full resume through the launch path.
+    // The claim won, the lane no longer live: cancelled before any launch.
     b.session_map().unwrap().unbind("proj", W);
+    let not_live = Flag {
+        live: false,
+        terminated: false,
+    };
+    set_flags(&b, &[("proj", W, not_live)]);
+    assert_eq!(
+        outcome(resume(&key(W), se.generation())),
+        (ResumeOutcomeKind::Cancelled, false)
+    );
+    assert!(seen().is_empty(), "{:?}", seen());
+    // A full resume through the launch path: one pair.
+    set_flags(&b, &[("proj", W, LIVE)]);
     assert_eq!(
         outcome(resume(&key(W), se.generation())),
         (ResumeOutcomeKind::Resumed, false)
     );
-    let pair = ["resume_one_start", "resume_one_done"];
-    assert_eq!(seen(), pair.repeat(3));
+    assert_eq!(seen(), ["resume_one_start", "resume_one_done"]);
+    // Keyed by the lane: seen by a shared recorder (no observer on this thread). Other
+    // tests' stamps may land in it too, so only this lane's are looked at.
+    b.session_map().unwrap().unbind("proj", W);
+    let lane = format!("{P}/{W}");
+    let (resumed, stamps) = with_shared_recorder(|| {
+        se.resume_one(b.state(), &key(W), se.generation(), ResumeMode::Stored)
+    });
+    assert_eq!(outcome(resumed).0, ResumeOutcomeKind::Resumed);
+    let mine: Vec<&str> = stamps
+        .iter()
+        .filter(|(n, k)| n.starts_with("resume_one") && k.as_deref() == Some(lane.as_str()))
+        .map(|(n, _)| *n)
+        .collect();
+    assert!(
+        mine.windows(2)
+            .any(|w| w == ["resume_one_start", "resume_one_done"]),
+        "{stamps:?}"
+    );
 }
 
-/// A resume whose agent fell back to a weaker decision reads as load-related.
+/// A resume whose agent fell back to a weaker decision came up: it is not load-related, so
+/// recovery's cap stays where it was.
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
-fn a_resume_that_fell_back_is_load_related() {
+fn a_resume_that_fell_back_is_not_load_related() {
     let (_tmp, sb) = test_home();
     let (b, host) = on_transcripts(&sb);
     block_on(b.session_launch(P, W, false)).unwrap();
@@ -2705,12 +2909,12 @@ fn a_resume_that_fell_back_is_load_related() {
     }));
     assert_eq!(
         outcome(resume_as_runner(&b, W, ResumeMode::Stored)),
-        (ResumeOutcomeKind::StartedFresh, true)
+        (ResumeOutcomeKind::StartedFresh, false)
     );
 }
 
 /// A pane that never showed its agent fails the resume as load-related (the nearest thing
-/// to a timeout).
+/// to a timeout), so recovery still caps to one at a time.
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_resume_whose_pane_never_ran_its_agent_is_load_related() {
@@ -2870,42 +3074,71 @@ fn a_daemon_restart_goes_through_recovery_and_resumes_the_session() {
     );
 }
 
-/// While recovery resumes, a daemon restart is refused at once, and so are user launches
-/// and restarts.
+/// While recovery resumes, a daemon restart is refused at once; a user launch of a lane
+/// recovery doesn't hold is admitted and completes while the resume is held, and a restart
+/// of the lane being resumed is refused by the resume's claim.
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
-fn while_recovery_resumes_restarts_and_launches_are_refused() {
+fn while_recovery_resumes_restarts_are_refused_and_other_launches_admitted() {
     let (_tmp, sb) = test_home();
     let host = Arc::new(FakeHost::default());
     let b = backend(&sb, &host);
     block_on(b.session_launch(P, W, false)).unwrap();
-    let (release, held) = std::sync::mpsc::channel();
-    // The resume holds the session worker inside its create.
-    *host.hold_create.lock().unwrap() = Some(held);
+    let dir = lane_folder(&b, "proj", W);
+    // The resume holds its own thread inside its create.
+    let release = host.hold_create_in(&dir);
     host.crash("test crash");
     assert!(eventually(RECOVERY_WAIT, POLL, || phase(&b) == RecoveryPhase::Resuming));
-    assert!(eventually(WAIT, POLL, || host
-        .hold_create
-        .lock()
-        .unwrap()
-        .is_none()));
+    assert!(eventually(WAIT, POLL, || !host.create_hold_waits_in(&dir)));
     let started = std::time::Instant::now();
-    let refusals = [
-        block_on(b.daemon_restart()).map(|()| 0u64),
-        block_on(b.session_launch(P, "proj", false)),
-        block_on(b.session_restart(P, W, false)),
-    ];
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
-    for r in refusals {
-        let Err(BackendError::Unavailable(m)) = r else {
-            panic!("not refused: {r:?}");
-        };
-        assert_eq!(m, recovery::RECOVERING);
-    }
+    let restart = block_on(b.daemon_restart());
+    let Err(BackendError::Unavailable(m)) = restart else {
+        panic!("not refused: {restart:?}");
+    };
+    assert_eq!(m, recovery::RECOVERING);
+    let again = block_on(b.session_restart(P, W, false));
+    assert_eq!(
+        again,
+        Err(BackendError::Unavailable(format!(
+            "{}: @{W} is being resumed",
+            recovery::RECOVERING
+        )))
+    );
+    // Another lane launches while the resume is still held.
+    let gen = block_on(b.session_launch(P, "proj", false)).expect("admitted while resuming");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        phase(&b),
+        RecoveryPhase::Resuming,
+        "the resume is still held"
+    );
+    assert_eq!(
+        b.session_map().unwrap().get("proj", "proj").unwrap().gen,
+        gen
+    );
     release.send(()).unwrap();
     block_on(b.wait_for_sessions()).unwrap();
     assert_eq!(phase(&b), RecoveryPhase::Healthy);
     assert_eq!(b.session_map().unwrap().get("proj", W).unwrap().gen, 2);
+}
+
+/// A user launch is refused while the server is down (recovery waiting out its backoff),
+/// as in every phase but healthy and resuming.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn while_the_server_is_down_a_user_launch_is_refused() {
+    let (_tmp, sb) = test_home();
+    let host = Arc::new(FakeHost::default());
+    let b = backend_tuned(&sb, &host, waiting_tuning());
+    host.crash("test crash");
+    assert!(eventually(RECOVERY_WAIT, POLL, || phase(&b) == RecoveryPhase::Down));
+    assert_eq!(
+        block_on(b.session_launch(P, W, false)),
+        Err(BackendError::Unavailable(recovery::RECOVERING.into()))
+    );
+    // Recovery settles before the backend closes.
+    block_on(b.daemon_restart()).unwrap();
+    block_on(b.wait_for_sessions()).unwrap();
 }
 
 /// A user restart that reaches recovery only after a crash already set it restarting is
@@ -2920,17 +3153,13 @@ fn a_user_restart_racing_a_crash_never_strands_recovery_resuming() {
     block_on(b.session_launch(P, W, false)).unwrap();
     // A launch of another worktree holds the session worker inside its create, so the
     // crash's recovery start waits behind it with recovery already restarting.
-    let (release, held) = std::sync::mpsc::channel();
-    *host.hold_create.lock().unwrap() = Some(held);
+    let dir = lane_folder(&b, "proj", "proj");
+    let release = host.hold_create_in(&dir);
     let launch = {
         let b = Arc::clone(&b);
         std::thread::spawn(move || block_on(b.session_launch(P, "proj", false)))
     };
-    assert!(eventually(WAIT, POLL, || host
-        .hold_create
-        .lock()
-        .unwrap()
-        .is_none()));
+    assert!(eventually(WAIT, POLL, || !host.create_hold_waits_in(&dir)));
     host.crash("test crash");
     assert!(
         eventually(RECOVERY_WAIT, POLL, || phase(&b)
@@ -3451,12 +3680,11 @@ mod live_agents {
         assert_eq!(fills.load(SeqCst), 1);
         // The resume is seen running at the first list read, gone at the next: one step
         // weaker.
-        *keitora_core::locks::lock(&host.exit_after_lists) = Some(1);
+        host.exit_after_lists_in(&lane_folder(&b, "proj", W), [1]);
         host.clear();
         block_on(b.session_restart(P, W, false)).unwrap();
         assert_eq!(host.runs().len(), 2, "fell back: {:?}", host.calls());
         assert_eq!(fills.load(SeqCst), 2, "one fill for the launch");
-        *keitora_core::locks::lock(&host.exit_after_lists) = None;
         crash_and_recover(&b, &host);
         assert_eq!(fills.load(SeqCst), 3, "recovery's resume");
     }
@@ -3859,7 +4087,7 @@ mod live_agents {
         );
         // No update screen (its pane gone at once): it did not start.
         *keitora_core::locks::lock(&host.procs) = fake::Procs::Auto;
-        *keitora_core::locks::lock(&host.exit_after_lists) = Some(0);
+        host.exit_after_lists_in(&lane_folder(&b, "proj", W), [0]);
         let exe = pane_io::cli_exe(&tmp.path().join("live-bin"), CliKind::Codex);
         let err = block_on(b.session_restart(P, W, true)).unwrap_err();
         assert_eq!(
@@ -4122,13 +4350,12 @@ mod live_agents {
         *keitora_core::locks::lock(&host.read_answer) = None;
         // A fresh agent gone at once.
         *keitora_core::locks::lock(&host.procs) = fake::Procs::Auto;
-        *keitora_core::locks::lock(&host.exit_after_lists) = Some(0);
+        host.exit_after_lists_in(&lane_folder(&b, "proj", W), [0]);
         block_on(b.session_restart(P, W, true)).unwrap_err();
         assert_eq!(
             code(&b).as_deref(),
             Some(launch_error::START_EXITED_AT_ONCE)
         );
-        *keitora_core::locks::lock(&host.exit_after_lists) = None;
         // The server refuses the run line.
         *keitora_core::locks::lock(&host.refuse_run) =
             Some(HostError::Refused("not a line this lane runs".into()));
@@ -4181,9 +4408,8 @@ mod live_agents {
         let b = live_backend_health(&sb, &tmp, &host, Some(launcher(&tmp)));
         block_on(b.session_launch(P, W, false)).unwrap();
         set_provider(&sb, CliKind::Codex, false);
-        *keitora_core::locks::lock(&host.exit_after_lists) = Some(0);
+        host.exit_after_lists_in(&lane_folder(&b, "proj", W), [0]);
         block_on(b.session_restart(P, W, true)).unwrap_err();
-        *keitora_core::locks::lock(&host.exit_after_lists) = None;
         b.evaluate_health_now();
         let all = block_on(b.health_list()).unwrap();
         let f = all

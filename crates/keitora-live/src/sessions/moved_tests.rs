@@ -142,7 +142,7 @@ fn a_saved_agent_that_exits_after_its_bind_gives_up_and_keeps_it() {
     let dir = se.target_key(b.state(), "proj", W).unwrap().dir;
     write_transcript(&sb, &dir, id, 0);
     // Seen running at the first list read, gone at the next.
-    *lock(&host.exit_after_lists) = Some(1);
+    host.exit_after_lists_in(&dir, [1]);
     let seen = probe_lists(&b, &host);
     host.clear();
     let why = failed(resume(&b));
@@ -248,6 +248,27 @@ fn a_session_without_a_saved_launch_still_falls_back() {
     save(&b, None);
     assert_eq!(resume(&b), ResumeOutcomeKind::StartedFresh);
     assert!(lines(&host).len() > 1);
+}
+
+/// A brought-over session's resume whose run went under it mid-create (the generation
+/// moved and the server, gone, refused the create) is cancelled, as any stopped resume is:
+/// not a failure, and nothing is recorded for the person to choose from.
+#[test]
+fn a_brought_over_resume_stopped_mid_create_on_a_dead_server_is_cancelled() {
+    let (_tmp, sb) = test_home();
+    let host = Arc::new(FakeHost::default());
+    let b = backend(&sb, &host);
+    save(&b, Some(SavedLaunch::Shell));
+    let se = Arc::clone(b.sessions_for_test().unwrap());
+    let (went, refusing) = (Arc::clone(&se), Arc::clone(&host));
+    *lock(&host.on_create) = Some(Box::new(move || {
+        went.bump_generation();
+        *lock(&refusing.refuse_create) = Some(HostError::Down("the server went".into()));
+    }));
+    assert_eq!(resume(&b), ResumeOutcomeKind::Cancelled);
+    assert!(host.panes().is_empty());
+    assert_eq!(se.moved_result("proj", W), None, "nothing recorded");
+    assert_eq!(saved(&b), Some(SavedLaunch::Shell), "kept for the next run");
 }
 
 #[test]

@@ -9,11 +9,12 @@
 //!   stays on disk (`sessions/fake.rs` pins that over the fake host).
 //! - `--phase boot`: the app starts again on the same home, and its recovery resumes those
 //!   sessions on a new server. The run times that recovery through the stamp sink (every
-//!   occurrence of `recovery_boot`, `recovery_resuming`, `resume_one_start`/`_done` and
-//!   `recovery_healthy`), and from the first non-healthy recovery snapshot tries a user
-//!   launch of a spare lane every [`PROBE_EVERY`]: a refusal must be the recovering one, and
-//!   the first admitted launch ends the probe (its session is terminated). Then every session
-//!   stops and the server stops, as `session-start` ends.
+//!   occurrence of `recovery_boot`, `recovery_resuming` and `recovery_healthy`, and the
+//!   keyed `resume_one_start`/`_done` of each lane), and from the first non-healthy recovery
+//!   snapshot tries a user launch of a spare lane every [`PROBE_EVERY`]: a refusal must be
+//!   the recovering one, and the first admitted launch ends the probe (its pane is shown and
+//!   awaited, then its session is terminated). Then every session stops and the server stops,
+//!   as `session-start` ends.
 //!
 //! [`resume_numbers`] derives the report's numbers from the stamps, without the app.
 
@@ -36,11 +37,11 @@ use crate::cli::ResumePhase;
 use crate::session_smoke::{
     self, backend_error, AppDriver, Driver, Lane, Op, SessionSmokeRun, SmokePlace,
 };
-use crate::session_start::{install_sink, recorded};
-use crate::stats::{ms_f64, p50, p95};
+use crate::session_start::{herdr_spawns, install_sink, recorded, recorded_keyed};
+use crate::stats::{ms_f64, p50, p95, round3};
 
 /// How often the user-launch probe tries a launch while recovery runs.
-pub const PROBE_EVERY: Duration = Duration::from_millis(250);
+pub const PROBE_EVERY: Duration = Duration::from_millis(50);
 /// How often the recovery snapshot is read while waiting on its phase.
 const PHASE_POLL: Duration = Duration::from_millis(50);
 /// How long the recovery may take to start once the app is up.
@@ -125,18 +126,27 @@ pub struct ResumeNumbers {
     pub all_resumed_ms: Option<f64>,
     /// `recovery_resuming` minus `recovery_boot`: the memory-headroom wait and the reconcile.
     pub headroom_wait_ms: Option<f64>,
-    /// Each lane's resume, `resume_one_done` minus its `resume_one_start` (when they
-    /// alternate).
+    /// Each resume's length, `resume_one_done` minus the `resume_one_start` of the same lane
+    /// (one entry per pair, in the order the starts came).
     pub per_lane_ms: Vec<f64>,
-    /// The resume stamps came start, done, start, done (resumes ran one at a time).
-    pub alternates: bool,
-    /// The admitted user launch minus `recovery_boot`.
+    /// Every start has a later done of the same lane, and nothing is left over (a done with
+    /// no start, or a start never finished). A boot that resumed nothing is not paired: the
+    /// suite's check must fail it.
+    pub paired: bool,
+    /// The most resumes running at once.
+    pub max_overlap: usize,
+    /// The admitted user launch call's start minus `recovery_boot`.
     pub user_launch_blocked_ms: Option<f64>,
 }
 
-/// The boot's numbers from its stamps (`(name, offset)`, every occurrence, in order) and the
-/// moment the probe's launch was admitted (on the same clock).
-pub fn resume_numbers(stamps: &[(&str, Duration)], admitted: Option<Duration>) -> ResumeNumbers {
+/// The boot's numbers from its stamps (`(name, offset)`, every occurrence, in order), its
+/// keyed stamps (`(name, key, offset)`, in order) and the moment the probe's launch call that
+/// was admitted began (on the same clock).
+pub fn resume_numbers(
+    stamps: &[(&str, Duration)],
+    keyed: &[(&str, &str, Duration)],
+    admitted: Option<Duration>,
+) -> ResumeNumbers {
     let first = |name: &str, after: Duration| {
         stamps
             .iter()
@@ -152,33 +162,89 @@ pub fn resume_numbers(stamps: &[(&str, Duration)], admitted: Option<Duration>) -
             .find(|(n, at)| *n == "recovery_healthy" && *at >= r)
             .map(|(_, at)| *at)
     });
-    let resumes: Vec<&(&str, Duration)> = stamps
-        .iter()
-        .filter(|(n, _)| *n == "resume_one_start" || *n == "resume_one_done")
-        .collect();
-    // Nothing resumed is not an alternating run: the suite's check must fail it.
-    let alternates = !resumes.is_empty()
-        && resumes.len().is_multiple_of(2)
-        && resumes.chunks(2).all(|p| {
-            p[0].0 == "resume_one_start" && p[1].0 == "resume_one_done" && p[1].1 >= p[0].1
-        });
-    let per_lane_ms = if alternates {
-        resumes.chunks(2).map(|p| ms_f64(p[1].1 - p[0].1)).collect()
-    } else {
-        Vec::new()
-    };
+    let (per_lane_ms, paired, max_overlap) = pair_resumes(keyed);
     let since = |end: Option<Duration>| Some(ms_f64(end?.checked_sub(boot?)?));
     ResumeNumbers {
         all_resumed_ms: since(healthy),
         headroom_wait_ms: since(resuming),
         per_lane_ms,
-        alternates,
+        paired,
+        max_overlap,
         user_launch_blocked_ms: since(admitted),
     }
 }
 
+/// Pair the keyed `resume_one_start` and `resume_one_done` stamps per key, first in first out
+/// (a key can run twice in one boot after a pause): each pair's length in ms, whether all of
+/// them paired, and the most resumes running at once (a resume that ends at the moment
+/// another begins does not overlap it; a start never finished runs to the end).
+fn pair_resumes(keyed: &[(&str, &str, Duration)]) -> (Vec<f64>, bool, usize) {
+    use std::collections::{HashMap, VecDeque};
+    let mut events: Vec<&(&str, &str, Duration)> = keyed
+        .iter()
+        .filter(|(n, _, _)| *n == "resume_one_start" || *n == "resume_one_done")
+        .collect();
+    // Stable: stamps that share a moment keep the order they came in.
+    events.sort_by_key(|(_, _, at)| *at);
+    let mut open: HashMap<&str, VecDeque<Duration>> = HashMap::new();
+    let mut lengths: Vec<(Duration, f64)> = Vec::new();
+    let mut paired = !events.is_empty();
+    let mut edges: Vec<(Duration, bool)> = Vec::new();
+    for (name, key, at) in events {
+        if *name == "resume_one_start" {
+            open.entry(key).or_default().push_back(*at);
+            edges.push((*at, true));
+        } else if let Some(start) = open.get_mut(key).and_then(VecDeque::pop_front) {
+            lengths.push((start, ms_f64(*at - start)));
+            edges.push((*at, false));
+        } else {
+            paired = false;
+        }
+    }
+    if open.values().any(|q| !q.is_empty()) {
+        paired = false;
+    }
+    lengths.sort_by_key(|(start, _)| *start);
+    // Ends sort before starts at one moment (`false < true`).
+    edges.sort_by_key(|&(at, is_start)| (at, is_start));
+    let (mut running, mut most) = (0usize, 0usize);
+    for (_, is_start) in edges {
+        if is_start {
+            running += 1;
+            most = most.max(running);
+        } else {
+            running = running.saturating_sub(1);
+        }
+    }
+    (
+        lengths.into_iter().map(|(_, ms)| ms).collect(),
+        paired,
+        most,
+    )
+}
+
+/// Herdr CLI spawns per second over a recovery: the counter's `end` minus its `start`, over
+/// `elapsed` (none when no time passed).
+pub fn spawns_per_s(start: u64, end: u64, elapsed: Duration) -> Option<f64> {
+    let secs = elapsed.as_secs_f64();
+    (secs > 0.0).then(|| round3(end.saturating_sub(start) as f64 / secs))
+}
+
+/// The probe's lane must hold no stored conversation, so its launch is fresh (and unwatched):
+/// it must not be one of the seeded lanes.
+pub fn ensure_fresh_spare(spare: &Lane, seeded: &[Lane]) -> Result<(), String> {
+    if seeded.contains(spare) {
+        Err(format!(
+            "the probe lane {} holds a seeded conversation, so its launch would resume",
+            lane_name(spare)
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// What the boot found besides its stamps.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BootFacts {
     pub sessions: usize,
     /// Seeded lanes bound to a session once recovery was over.
@@ -188,6 +254,16 @@ pub struct BootFacts {
     /// From the final recovery snapshot.
     pub failed: u32,
     pub suspended: usize,
+    /// The admitted launch call's own length.
+    pub user_launch_ms: Option<f64>,
+    /// From that call's start until the shown pane read Running.
+    pub user_pane_running_ms: Option<f64>,
+    /// Whether the phase was still `Resuming` when it did.
+    pub user_pane_running_while_resuming: Option<bool>,
+    /// Herdr CLI spawns per second between the phase leaving and returning to `Healthy`.
+    pub herdr_spawns_per_s: Option<f64>,
+    /// The largest concurrency cap a recovery finished at (one episode per boot).
+    pub final_cap: Option<u64>,
 }
 
 /// The report's `resume` object.
@@ -195,7 +271,8 @@ pub fn resume_json(n: &ResumeNumbers, f: &BootFacts) -> Value {
     json!({
         "sessions": f.sessions,
         "lanes_started": f.lanes_started,
-        "alternates": n.alternates,
+        "paired": n.paired,
+        "max_overlap": n.max_overlap,
         "all_resumed_ms": n.all_resumed_ms,
         "headroom_wait_ms": n.headroom_wait_ms,
         "per_lane_ms": {
@@ -205,6 +282,11 @@ pub fn resume_json(n: &ResumeNumbers, f: &BootFacts) -> Value {
             "max": n.per_lane_ms.iter().copied().reduce(f64::max),
         },
         "user_launch_blocked_ms": n.user_launch_blocked_ms,
+        "user_launch_ms": f.user_launch_ms,
+        "user_pane_running_ms": f.user_pane_running_ms,
+        "user_pane_running_while_resuming": f.user_pane_running_while_resuming,
+        "herdr_spawns_per_s": f.herdr_spawns_per_s,
+        "final_cap": f.final_cap,
         "probe_attempts": f.probe_attempts,
         "failed": f.failed,
         "suspended": f.suspended,
@@ -403,11 +485,15 @@ async fn boot(
     };
     let mut admitted = None;
     let measured: Result<(), String> = async {
+        ensure_fresh_spare(spare, seeded)?;
         // The first probe goes once recovery is under way, so it cannot race the change.
         until_phase(d, run, START_TIMEOUT, |p| p != RecoveryPhase::Healthy)
             .await
             .map_err(|e| format!("recovery never started: {e}"))?;
+        let spawns_at_start = herdr_spawns();
+        let recovery_began = Instant::now();
         loop {
+            let call_began = Instant::now();
             let tried = run
                 .keitora
                 .sessions
@@ -415,8 +501,21 @@ async fn boot(
                 .await
                 .map_err(backend_error);
             match probe_outcome(tried) {
-                Probe::Admitted(_) => {
-                    admitted = Some(Instant::now().saturating_duration_since(origin()));
+                Probe::Admitted(gen) => {
+                    admitted = Some(call_began.saturating_duration_since(origin()));
+                    facts.user_launch_ms = Some(ms_f64(call_began.elapsed()));
+                    // The person's pane: shown, and awaited until it reads Running. Information
+                    // only, so a pane that never gets there is reported as none, not a failure.
+                    let running = async {
+                        d.show().await?;
+                        d.attached(gen).await
+                    }
+                    .await;
+                    if running.is_ok() {
+                        facts.user_pane_running_ms = Some(ms_f64(call_began.elapsed()));
+                        facts.user_pane_running_while_resuming =
+                            Some(recovery(run).await?.phase == RecoveryPhase::Resuming);
+                    }
                     run.keitora
                         .sessions
                         .session_terminate(&spare.resolved, &spare.worktree)
@@ -435,6 +534,8 @@ async fn boot(
         let last = until_phase(d, run, RECOVERY_TIMEOUT, |p| p == RecoveryPhase::Healthy)
             .await
             .map_err(|e| format!("recovery never finished: {e}"))?;
+        facts.herdr_spawns_per_s =
+            spawns_per_s(spawns_at_start, herdr_spawns(), recovery_began.elapsed());
         facts.failed = last.failed;
         facts.suspended = last
             .queue
@@ -457,7 +558,16 @@ async fn boot(
         .into_iter()
         .map(|(n, at)| (n, at.saturating_duration_since(o)))
         .collect();
-    let numbers = resume_numbers(&stamps, admitted);
+    let keyed: Vec<(&str, String, Duration)> = recorded_keyed()
+        .into_iter()
+        .map(|(n, k, at)| (n, k, at.saturating_duration_since(o)))
+        .collect();
+    let keyed: Vec<(&str, &str, Duration)> = keyed
+        .iter()
+        .map(|(n, k, at)| (*n, k.as_str(), *at))
+        .collect();
+    let numbers = resume_numbers(&stamps, &keyed, admitted);
+    facts.final_cap = keitora_app::harness::counters::snapshot().gauge("recovery_final_cap");
     // The servers and the stop, as the session runs report them.
     let mut report = session_smoke::run(d, &lane_name(spare), "", &BOOT_PLAN).await;
     let ok = report["ok"] == json!(true) && measured.is_ok();
@@ -483,52 +593,39 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    fn k<'a>(name: &'a str, key: &'a str, at: u64) -> (&'a str, &'a str, Duration) {
+        (name, key, ms(at))
+    }
+
+    const START: &str = "resume_one_start";
+    const DONE: &str = "resume_one_done";
+
     #[test]
     fn resume_derived_numbers_from_a_known_stamp_sequence() {
         let stamps = [
             ("first_poll_tick", ms(50)),
             ("recovery_boot", ms(100)),
             ("recovery_resuming", ms(300)),
-            ("resume_one_start", ms(310)),
-            ("resume_one_done", ms(410)),
-            ("resume_one_start", ms(420)),
-            ("resume_one_done", ms(620)),
-            ("resume_one_start", ms(630)),
-            ("resume_one_done", ms(660)),
             ("recovery_healthy", ms(650)),
             ("recovery_healthy", ms(700)),
         ];
-        let n = resume_numbers(&stamps, Some(ms(950)));
-        assert!(n.alternates);
+        let keyed = [
+            k(START, "a/wt", 310),
+            k(DONE, "a/wt", 410),
+            k(START, "b/wt", 420),
+            k(DONE, "b/wt", 620),
+            k(START, "c/wt", 630),
+            k(DONE, "c/wt", 660),
+        ];
+        let n = resume_numbers(&stamps, &keyed, Some(ms(950)));
+        assert!(n.paired);
+        assert_eq!(n.max_overlap, 1);
         assert_eq!(n.all_resumed_ms, Some(600.0), "the last healthy");
         assert_eq!(n.headroom_wait_ms, Some(200.0));
         assert_eq!(n.per_lane_ms, vec![100.0, 200.0, 30.0]);
         assert_eq!(n.user_launch_blocked_ms, Some(850.0));
-        let v = resume_json(
-            &n,
-            &BootFacts {
-                sessions: 3,
-                lanes_started: 3,
-                probe_attempts: 4,
-                failed: 0,
-                suspended: 0,
-            },
-        );
-        assert_eq!(
-            v["per_lane_ms"],
-            json!({ "n": 3, "p50": 100.0, "p95": 200.0, "max": 200.0 })
-        );
-        assert_eq!(v["all_resumed_ms"], json!(600.0));
-        assert_eq!(v["headroom_wait_ms"], json!(200.0));
-        assert_eq!(v["user_launch_blocked_ms"], json!(850.0));
-        assert_eq!(v["alternates"], json!(true));
-        assert_eq!(v["probe_attempts"], json!(4));
-        assert_eq!(
-            (v["sessions"].clone(), v["lanes_started"].clone()),
-            (json!(3), json!(3))
-        );
         // No boot stamp: nothing is measured from it.
-        let n = resume_numbers(&stamps[2..], None);
+        let n = resume_numbers(&stamps[2..], &keyed, None);
         assert_eq!(
             (
                 n.all_resumed_ms,
@@ -540,35 +637,179 @@ mod tests {
     }
 
     #[test]
-    fn alternates_false_for_out_of_order_stamps() {
-        for seq in [
-            &[
-                "resume_one_start",
-                "resume_one_start",
-                "resume_one_done",
-                "resume_one_done",
-            ][..],
-            &["resume_one_done", "resume_one_start"],
-            &["resume_one_start"],
-            &["resume_one_start", "resume_one_done", "resume_one_start"],
+    fn interleaved_keys_pair_by_key_and_overlap_is_counted() {
+        let keyed = [
+            k(START, "a", 10),
+            k(START, "b", 20),
+            k(START, "c", 30),
+            k(DONE, "b", 50),
+            k(DONE, "a", 70),
+            k(DONE, "c", 130),
+        ];
+        let n = resume_numbers(&[], &keyed, None);
+        assert!(n.paired);
+        // Listed by start: a (10..70), b (20..50), c (30..130).
+        assert_eq!(n.per_lane_ms, vec![60.0, 30.0, 100.0]);
+        assert_eq!(n.max_overlap, 3);
+    }
+
+    #[test]
+    fn a_key_that_runs_twice_pairs_first_in_first_out_and_overlaps_itself() {
+        // Sequential runs of one key: two pairs, never overlapping.
+        let seq = [
+            k(START, "a", 0),
+            k(DONE, "a", 40),
+            k(START, "a", 100),
+            k(DONE, "a", 130),
+        ];
+        let n = resume_numbers(&[], &seq, None);
+        assert!(n.paired);
+        assert_eq!(n.per_lane_ms, vec![40.0, 30.0]);
+        assert_eq!(n.max_overlap, 1);
+        // Two runs of one key at once: first start pairs with the first done.
+        let both = [
+            k(START, "a", 0),
+            k(START, "a", 10),
+            k(DONE, "a", 50),
+            k(DONE, "a", 90),
+        ];
+        let n = resume_numbers(&[], &both, None);
+        assert!(n.paired);
+        assert_eq!(n.per_lane_ms, vec![50.0, 80.0]);
+        assert_eq!(n.max_overlap, 2);
+    }
+
+    #[test]
+    fn a_resume_ending_as_another_begins_does_not_overlap_it() {
+        let keyed = [
+            k(START, "a", 0),
+            k(START, "b", 50),
+            k(DONE, "a", 50),
+            k(DONE, "b", 90),
+        ];
+        assert_eq!(resume_numbers(&[], &keyed, None).max_overlap, 1);
+    }
+
+    #[test]
+    fn paired_is_false_on_a_leftover_start_or_a_done_with_no_start() {
+        for keyed in [
+            vec![k(START, "a", 10)],
+            vec![k(START, "a", 10), k(DONE, "a", 20), k(START, "b", 30)],
+            vec![k(DONE, "a", 10)],
+            vec![k(START, "a", 10), k(DONE, "b", 20)],
+            // A done before its start does not pair with it.
+            vec![k(DONE, "a", 10), k(START, "a", 20)],
         ] {
-            let stamps: Vec<(&str, Duration)> = std::iter::once(("recovery_boot", ms(0)))
-                .chain(
-                    seq.iter()
-                        .enumerate()
-                        .map(|(i, n)| (*n, ms(10 * (i as u64 + 1)))),
-                )
-                .collect();
-            let n = resume_numbers(&stamps, None);
-            assert!(!n.alternates, "{seq:?}");
-            assert!(n.per_lane_ms.is_empty(), "{seq:?}");
-            assert_eq!(
-                resume_json(&n, &BootFacts::default())["per_lane_ms"]["n"],
-                json!(0)
-            );
+            let n = resume_numbers(&[("recovery_boot", ms(0))], &keyed, None);
+            assert!(!n.paired, "{keyed:?}");
         }
-        // None at all is not an alternating run (nothing resumed).
-        assert!(!resume_numbers(&[("recovery_boot", ms(0))], None).alternates);
+        // The leftover start still counts as running.
+        let n = resume_numbers(&[], &[k(START, "a", 10), k(START, "b", 20)], None);
+        assert_eq!(n.max_overlap, 2);
+    }
+
+    #[test]
+    fn nothing_stamped_makes_no_pairs_and_is_not_paired() {
+        // Early returns (cancelled, already running) are never stamped.
+        let n = resume_numbers(&[("recovery_boot", ms(0))], &[], None);
+        assert!(!n.paired);
+        assert!(n.per_lane_ms.is_empty());
+        assert_eq!(n.max_overlap, 0);
+        // Other keyed names are not resumes.
+        let n = resume_numbers(&[], &[k("something_else", "a", 5)], None);
+        assert!(!n.paired);
+        assert!(n.per_lane_ms.is_empty());
+    }
+
+    #[test]
+    fn resume_json_has_the_new_fields_and_no_alternates() {
+        let keyed = [
+            k(START, "a", 310),
+            k(START, "b", 320),
+            k(DONE, "a", 410),
+            k(DONE, "b", 520),
+        ];
+        let stamps = [
+            ("recovery_boot", ms(100)),
+            ("recovery_resuming", ms(300)),
+            ("recovery_healthy", ms(700)),
+        ];
+        let n = resume_numbers(&stamps, &keyed, Some(ms(950)));
+        let v = resume_json(
+            &n,
+            &BootFacts {
+                sessions: 2,
+                lanes_started: 2,
+                probe_attempts: 4,
+                failed: 0,
+                suspended: 0,
+                user_launch_ms: Some(12.5),
+                user_pane_running_ms: Some(80.0),
+                user_pane_running_while_resuming: Some(true),
+                herdr_spawns_per_s: Some(7.5),
+                final_cap: Some(6),
+            },
+        );
+        assert_eq!(n.per_lane_ms, vec![100.0, 200.0]);
+        assert_eq!(v["per_lane_ms"]["n"], json!(2));
+        assert_eq!(v["per_lane_ms"]["max"], json!(200.0));
+        assert_eq!(v["per_lane_ms"]["p50"], json!(p50(&n.per_lane_ms)));
+        assert_eq!(v["all_resumed_ms"], json!(600.0));
+        assert_eq!(v["headroom_wait_ms"], json!(200.0));
+        assert_eq!(v["user_launch_blocked_ms"], json!(850.0));
+        assert_eq!(v["paired"], json!(true));
+        assert_eq!(v["max_overlap"], json!(2));
+        assert_eq!(v["user_launch_ms"], json!(12.5));
+        assert_eq!(v["user_pane_running_ms"], json!(80.0));
+        assert_eq!(v["user_pane_running_while_resuming"], json!(true));
+        assert_eq!(v["herdr_spawns_per_s"], json!(7.5));
+        assert_eq!(v["final_cap"], json!(6));
+        assert_eq!(v["probe_attempts"], json!(4));
+        assert_eq!(
+            (v["sessions"].clone(), v["lanes_started"].clone()),
+            (json!(2), json!(2))
+        );
+        assert!(v.get("alternates").is_none(), "{v}");
+        // An empty report keeps every key (null), so the suite can read them.
+        let empty = resume_json(&resume_numbers(&[], &[], None), &BootFacts::default());
+        for key in [
+            "paired",
+            "max_overlap",
+            "user_launch_blocked_ms",
+            "user_launch_ms",
+            "herdr_spawns_per_s",
+            "final_cap",
+        ] {
+            assert!(empty.get(key).is_some(), "{key}");
+        }
+        assert_eq!(empty["paired"], json!(false));
+    }
+
+    #[test]
+    fn spawn_rate_is_the_counter_delta_over_the_elapsed_seconds() {
+        assert_eq!(spawns_per_s(10, 40, Duration::from_secs(10)), Some(3.0));
+        assert_eq!(spawns_per_s(0, 5, Duration::from_millis(500)), Some(10.0));
+        assert_eq!(spawns_per_s(7, 7, Duration::from_secs(4)), Some(0.0));
+        // A counter that went backwards (a reset) is no negative rate.
+        assert_eq!(spawns_per_s(9, 3, Duration::from_secs(2)), Some(0.0));
+        assert_eq!(spawns_per_s(0, 9, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn the_probe_lane_must_not_be_a_seeded_one() {
+        let lane = |w: &str| Lane {
+            key: "proj".into(),
+            resolved: "proj".into(),
+            worktree: w.into(),
+        };
+        assert!(ensure_fresh_spare(&lane("spare"), &[lane("a"), lane("b")]).is_ok());
+        let err = ensure_fresh_spare(&lane("a"), &[lane("a")]).unwrap_err();
+        assert!(err.contains("proj/a"), "{err}");
+    }
+
+    #[test]
+    fn the_probe_polls_every_fifty_milliseconds() {
+        assert_eq!(PROBE_EVERY, Duration::from_millis(50));
     }
 
     #[test]

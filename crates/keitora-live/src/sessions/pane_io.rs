@@ -16,11 +16,14 @@
 //!   a live Codex -> Claude transfer's own summary, into the Claude it relaunched.
 //! - [`SessionReader`] serves a drive `read` from a session's pane.
 
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use keitora_core::agent_updates::model::ShellFamily;
+use keitora_core::locks::lock;
 use keitora_core::session::SessionKey;
 use keitora_core::transfer::{PaneControl, PaneError, ResumeRecord};
 use keitora_tasks::CliKind;
@@ -39,7 +42,7 @@ pub use crate::server::lifecycle::{READ_LINES_MAX as READ_MAX, SEND_TEXT_MAX as 
 /// How long a typed line or a launch holds its program's vetted handle waiting to see the
 /// pane run it, and how often it looks.
 pub(crate) const SEEN_CAP: Duration = Duration::from_secs(5);
-const SEEN_POLL: Duration = Duration::from_millis(100);
+pub(crate) const SEEN_POLL: Duration = Duration::from_millis(100);
 
 /// How long a resumed or continued agent is watched after its pane is seen running it: a
 /// pane gone from the server's list within it means the agent exited at once (it found
@@ -49,6 +52,12 @@ pub(crate) const EARLY_EXIT_WINDOW: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(2)
 };
+
+/// How long a resume that lost its lane's claim to another launch waits for that launch to
+/// settle before it tries the claim once more: three whole launch steps (each a seen wait
+/// and an early-exit watch).
+pub(crate) const LOST_CLAIM_WAIT: Duration =
+    SEEN_CAP.saturating_add(EARLY_EXIT_WINDOW).saturating_mul(3);
 
 /// A key [`PaneIo::send_keys`] presses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +247,19 @@ pub(crate) enum Seen {
     Others,
     /// The server's pane list was read and no longer has the pane.
     Gone,
+    /// The launch was told to stop before it looked again.
+    Stopped,
+}
+
+/// What an early-exit watch saw ([`watch_window`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Watch {
+    /// The pane stayed for the whole window.
+    Stayed,
+    /// The pane left the server's list within it.
+    Gone,
+    /// The launch was told to stop before it looked again.
+    Stopped,
 }
 
 /// Whether the server's pane list was read and lacks `pane`; a list that can't be read is
@@ -293,49 +315,390 @@ fn seen(io: &dyn PaneIo, pane: &HostPane, exe: &Path) -> Seen {
     }
 }
 
+/// What one fresh pane list said of a waiter's pane ([`Waiter::next`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listed {
+    /// The list was read and has the pane.
+    Present,
+    /// The list was read and lacks the pane.
+    Gone,
+    /// The list couldn't be read: unknown, never taken for an exit.
+    Unknown,
+    /// No fresh list came in time.
+    Timeout,
+}
+
+/// The poller's shared state, under its one lock.
+#[derive(Default)]
+struct PollState {
+    /// The number the next tick takes.
+    next_tick: u64,
+    /// Waiters registered and not yet dropped.
+    waiters: usize,
+    /// The waiters blocked in [`Waiter::next`], by id: the tick each needs, its generation,
+    /// and whether it has taken no snapshot yet. A tick runs only while one of them has no
+    /// snapshot it accepts.
+    wants: BTreeMap<u64, (u64, u64, bool)>,
+    /// The id the next waiter takes.
+    next_id: u64,
+    /// Whether the poller's thread runs.
+    running: bool,
+    /// When the last tick began: the next one begins [`SEEN_POLL`] after it at the earliest,
+    /// unless a waiter that took no snapshot yet has seen no tick begin since it registered
+    /// (its first look is read at once, as a launch's own first look was).
+    last_start: Option<Instant>,
+    /// The last tick's snapshot: its number, the server generation read with it (both taken
+    /// before its list was read), and the pane ids it listed (`Err`: unreadable).
+    last: Option<(u64, u64, Result<Vec<String>, ()>)>,
+    /// The tick whose list is being read: its number and generation.
+    in_flight: Option<(u64, u64)>,
+}
+
+impl PollState {
+    /// Whether the last snapshot is one a waiter needing tick `need` under `generation`
+    /// accepts.
+    fn serves(&self, need: u64, generation: u64) -> bool {
+        matches!(&self.last, Some((t, g, _)) if *t >= need && *g == generation)
+    }
+
+    /// Whether the tick in flight is one a waiter needing tick `need` under `generation`
+    /// will accept: such a waiter waits for it, as a launch once waited for its own list.
+    fn coming(&self, need: u64, generation: u64) -> bool {
+        matches!(self.in_flight, Some((t, g)) if t >= need && g == generation)
+    }
+
+    /// Whether a blocked waiter still has no snapshot it accepts.
+    fn unmet(&self) -> bool {
+        self.wants
+            .values()
+            .any(|&(need, g, _)| !self.serves(need, g))
+    }
+
+    /// Whether a blocked waiter waits for its first look and no tick began since it
+    /// registered: the next tick need not wait out the pause.
+    fn first_look(&self) -> bool {
+        self.wants
+            .values()
+            .any(|&(need, _, first)| first && need >= self.next_tick)
+    }
+}
+
+/// The one thread that reads the server's pane list for every launch waiting on a pane (a
+/// seen wait or an early-exit watch), so the server is asked once per tick however many
+/// launches wait. Each tick is numbered, and stamped with the server generation, both taken
+/// before its list is read and with no lock held while it is read; a [`Waiter`] accepts only
+/// a tick numbered at or after its registration, of its own generation. So a list that
+/// began before a pane existed never says it is gone, nor does a list of an older server.
+///
+/// The thread (`keitora-pane-poller`) starts with the first [`PanePoller::watch`] while none
+/// runs, ticks only while a waiter wants a snapshot (at most every [`SEEN_POLL`]), and exits
+/// once no waiter is left.
+pub(crate) struct PanePoller {
+    host: Arc<dyn SessionHost>,
+    generation: Arc<AtomicU64>,
+    state: Mutex<PollState>,
+    cv: Condvar,
+    /// Waiters ever registered (tests count watches with it).
+    #[cfg(test)]
+    watched: AtomicU64,
+}
+
+/// One launch's wait on one pane through the [`PanePoller`]: registered right after its
+/// pane exists, it reads only the ticks that began after that, of its own generation.
+pub(crate) struct Waiter {
+    poller: Arc<PanePoller>,
+    id: u64,
+    pane: String,
+    /// The first tick number it accepts.
+    need: u64,
+    /// Whether it took no snapshot yet.
+    first: bool,
+    /// The server generation it was registered under.
+    generation: u64,
+}
+
+impl PanePoller {
+    /// A poller over `host`, stamping each tick with `generation`'s value.
+    pub(crate) fn new(host: Arc<dyn SessionHost>, generation: Arc<AtomicU64>) -> Arc<PanePoller> {
+        Arc::new(PanePoller {
+            host,
+            generation,
+            state: Mutex::new(PollState::default()),
+            cv: Condvar::new(),
+            #[cfg(test)]
+            watched: AtomicU64::new(0),
+        })
+    }
+
+    /// Wait on `pane` from now on: only ticks numbered from the next one, under the current
+    /// generation, count. Starts the thread if none runs.
+    pub(crate) fn watch(self: &Arc<Self>, pane: &str) -> Waiter {
+        #[cfg(test)]
+        self.watched.fetch_add(1, Ordering::SeqCst);
+        let mut st = lock(&self.state);
+        st.waiters += 1;
+        st.next_id += 1;
+        let waiter = Waiter {
+            poller: Arc::clone(self),
+            id: st.next_id,
+            pane: pane.to_string(),
+            need: st.next_tick,
+            first: true,
+            generation: self.generation.load(Ordering::SeqCst),
+        };
+        self.ensure_running(&mut st);
+        waiter
+    }
+
+    /// Start the thread unless it runs. A thread that can't be spawned leaves every wait to
+    /// time out (unknown), and the next want tries again.
+    fn ensure_running(self: &Arc<Self>, st: &mut PollState) {
+        if st.running {
+            return;
+        }
+        let me = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("keitora-pane-poller".into())
+            .spawn(move || me.run());
+        st.running = spawned.is_ok();
+    }
+
+    fn wait<'a>(
+        &self,
+        st: MutexGuard<'a, PollState>,
+        timeout: Option<Duration>,
+    ) -> MutexGuard<'a, PollState> {
+        match timeout {
+            Some(t) => {
+                self.cv
+                    .wait_timeout(st, t)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => self.cv.wait(st).unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// The thread: tick while a blocked waiter has no snapshot it accepts; exit once none
+    /// is registered.
+    fn run(self: Arc<Self>) {
+        // A list that panics (a test's hook) ends the thread; the next want restarts it.
+        struct Unwound<'a>(&'a PanePoller);
+        impl Drop for Unwound<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let mut st = lock(&self.0.state);
+                    st.running = false;
+                    st.in_flight = None;
+                    drop(st);
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+        let _unwound = Unwound(&self);
+        loop {
+            let mut st = lock(&self.state);
+            let (t, g) = loop {
+                if st.waiters == 0 {
+                    // Under the same hold as the check, so a watch now starts a new thread.
+                    st.running = false;
+                    return;
+                }
+                if !st.unmet() {
+                    st = self.wait(st, None);
+                    continue;
+                }
+                let now = Instant::now();
+                match st.last_start.map(|s| s + SEEN_POLL) {
+                    Some(due) if due > now && !st.first_look() => {
+                        st = self.wait(st, Some(due - now));
+                        continue;
+                    }
+                    _ => {}
+                }
+                // The tick's number and generation, both before its list is read.
+                let t = st.next_tick;
+                st.next_tick += 1;
+                st.last_start = Some(now);
+                let g = self.generation.load(Ordering::SeqCst);
+                st.in_flight = Some((t, g));
+                break (t, g);
+            };
+            drop(st);
+            // No lock held: a list may run anything (a test's hook runs a quit check).
+            let listed = self
+                .host
+                .list()
+                .map(|panes| panes.into_iter().map(|p| p.pane_id).collect())
+                .map_err(|_| ());
+            let mut st = lock(&self.state);
+            st.last = Some((t, g, listed));
+            st.in_flight = None;
+            drop(st);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Whether the thread runs.
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> bool {
+        lock(&self.state).running
+    }
+
+    /// Waiters registered so far.
+    #[cfg(all(test, any(windows, target_os = "macos")))]
+    pub(crate) fn watched(&self) -> u64 {
+        self.watched.load(Ordering::SeqCst)
+    }
+}
+
+impl Waiter {
+    /// The next fresh snapshot's word on this pane, waiting no later than `until` unless a
+    /// tick it accepts is already being read (that one is waited for): the first tick at or
+    /// after the one it needs, under its own generation (others are skipped). Each accepted
+    /// snapshot moves the need past it.
+    ///
+    /// Once the server generation moved on from its own, no tick it accepts will come: it
+    /// stops wanting one and answers [`Listed::Unknown`] within [`SEEN_POLL`] (never later
+    /// than `until`), so its caller looks at `still()` again and stops, or goes on paced as
+    /// if the list couldn't be read, instead of sleeping out its whole deadline.
+    pub(crate) fn next(&mut self, until: Instant) -> Listed {
+        let poller = Arc::clone(&self.poller);
+        let mut st = lock(&poller.state);
+        let mut wants = false;
+        // When a moved generation's pause ends.
+        let mut moved_by: Option<Instant> = None;
+        let out = loop {
+            if let Some((t, _, listed)) = st
+                .last
+                .as_ref()
+                .filter(|_| st.serves(self.need, self.generation))
+            {
+                self.need = t + 1;
+                self.first = false;
+                break match listed {
+                    Ok(ids) if ids.contains(&self.pane) => Listed::Present,
+                    Ok(_) => Listed::Gone,
+                    Err(()) => Listed::Unknown,
+                };
+            }
+            let now = Instant::now();
+            if poller.generation.load(Ordering::SeqCst) != self.generation {
+                if wants {
+                    wants = false;
+                    st.wants.remove(&self.id);
+                }
+                let by = *moved_by.get_or_insert_with(|| (now + SEEN_POLL).min(until));
+                if now >= by {
+                    break Listed::Unknown;
+                }
+                st = poller.wait(st, Some(by - now));
+                continue;
+            }
+            // A list it will accept already being read is waited out, however long it
+            // takes (the server's own call has its deadline).
+            let coming = st.coming(self.need, self.generation);
+            if now >= until && !coming {
+                break Listed::Timeout;
+            }
+            if !wants {
+                wants = true;
+                st.wants
+                    .insert(self.id, (self.need, self.generation, self.first));
+                poller.cv.notify_all();
+            }
+            poller.ensure_running(&mut st);
+            st = poller.wait(st, (!coming).then(|| until - now));
+        };
+        if wants {
+            st.wants.remove(&self.id);
+        }
+        out
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        lock(&self.poller.state).waiters -= 1;
+        self.poller.cv.notify_all();
+    }
+}
+
 /// Look at `pane`'s process list until it runs `exe`, at most `cap`; what it last said.
-/// With a `host`, each look reads its pane list first: a pane no longer listed answers
-/// [`Seen::Gone`] at once (a list that can't be read is unknown, and the process list is
-/// read as without one).
+/// With a `waiter` (registered on `pane` once it existed), each look first waits for a fresh
+/// pane list (one begun since the last look), up to the cap: no look is taken without one,
+/// so a pane no longer listed answers [`Seen::Gone`] before its process list is read. A
+/// list that can't be read is unknown, and the process list is read as without one; with
+/// no fresh list by the cap, the last look is the process list's alone. Without a waiter
+/// the looks are [`SEEN_POLL`] apart. Before each look `still()` must hold, else
+/// [`Seen::Stopped`].
 pub(crate) fn wait_seen(
     io: &dyn PaneIo,
-    host: Option<&dyn SessionHost>,
+    mut waiter: Option<&mut Waiter>,
     pane: &HostPane,
     exe: &Path,
     cap: Duration,
+    still: &dyn Fn() -> bool,
 ) -> Seen {
     let until = Instant::now() + cap;
     loop {
-        if host.is_some_and(|h| unlisted(h, pane)) {
+        if !still() {
+            return Seen::Stopped;
+        }
+        // The fresh list gates and paces the looks; without one, they sleep.
+        let listed = waiter.as_deref_mut().map(|w| w.next(until));
+        if listed == Some(Listed::Gone) {
             return Seen::Gone;
         }
         let last = seen(io, pane, exe);
         if last == Seen::Runs || Instant::now() >= until {
             return last;
         }
-        std::thread::sleep(SEEN_POLL);
+        if listed.is_none() {
+            std::thread::sleep(SEEN_POLL);
+        }
     }
 }
 
 /// Whether `pane` is seen running `exe` within `cap`.
 pub(crate) fn wait_runs(io: &dyn PaneIo, pane: &HostPane, exe: &Path, cap: Duration) -> bool {
-    wait_seen(io, None, pane, exe, cap) == Seen::Runs
+    wait_seen(io, None, pane, exe, cap, &|| true) == Seen::Runs
 }
 
-/// Whether `pane` leaves the server's pane list within `window`, read every
-/// [`SEEN_POLL`]. A list that can't be read is unknown: the watch goes on, and it is never
-/// taken for an exit.
-pub(crate) fn watch_window(host: &dyn SessionHost, pane: &HostPane, window: Duration) -> bool {
-    let until = Instant::now() + window;
+/// Whether `waiter`'s pane leaves the server's pane list within `window`, read on each
+/// fresh tick (the first waited for up to [`SEEN_CAP`], however short the window). A list that can't be read is unknown: the watch goes on, and it is never
+/// taken for an exit. Before each read `still()` must hold, else [`Watch::Stopped`].
+pub(crate) fn watch_window(
+    waiter: &mut Waiter,
+    window: Duration,
+    still: &dyn Fn() -> bool,
+) -> Watch {
+    let start = Instant::now();
+    let until = start + window;
+    // The first look waits for a fresh list even past a short window (up to the seen cap):
+    // a watch never ends Stayed without one list read since it began.
+    let mut by = until.max(start + SEEN_CAP);
+    // Whether the window ran out between looks: one last fresh list, begun after its end,
+    // decides (as a look that woke late still read the list).
+    let mut last_look = false;
     loop {
-        if unlisted(host, pane) {
-            return true;
+        if !still() {
+            return Watch::Stopped;
         }
-        let now = Instant::now();
-        if now >= until {
-            return false;
+        match waiter.next(by) {
+            Listed::Gone => return Watch::Gone,
+            Listed::Timeout if !last_look => {
+                last_look = true;
+                by = Instant::now() + SEEN_CAP;
+                continue;
+            }
+            Listed::Timeout => return Watch::Stayed,
+            Listed::Present | Listed::Unknown => {}
         }
-        std::thread::sleep(SEEN_POLL.min(until - now));
+        if last_look || Instant::now() >= until {
+            return Watch::Stayed;
+        }
+        by = until;
     }
 }
 

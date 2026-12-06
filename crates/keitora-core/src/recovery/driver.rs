@@ -8,8 +8,16 @@
 //! Any other command's answer (a headroom sample, a started server) is fed
 //! straight back to the machine in the same turn.
 //!
+//! Every resume worker is tracked in [`ResumeThreads`]. Before a server start or
+//! a reconcile the driver waits (at most [`DRAIN_BOUND`]) for the workers of the
+//! previous run to end, so none of them still works against the server being
+//! replaced; events that arrive during that wait are read after it. Before a
+//! server start's wait it first has the executor stop them
+//! ([`Executor::stop_resumes`]), so the wait ends as soon as each reaches its next
+//! step.
+//!
 //! Before any command of a step runs, the driver publishes the machine's phase,
-//! in-flight keys and settled keys into the gate cell and refreshes the cached payload, so the
+//! in-flight, queued and settled keys into the gate cell and refreshes the cached payload, so the
 //! gate already admits a resume when the executor launches it.
 //!
 //! The host owns the gate that reads the published [`GateView`], the executor
@@ -20,11 +28,14 @@
 use std::collections::{HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use keitora_probe_counters::{Gauge, Registry};
+
 use crate::headroom::HeadroomSnapshot;
+use crate::locks::lock;
 use crate::server::{DeathEvent, Generation, ReconcileOutcome, ServerInstance, ServerStartHow};
 use crate::session::SessionKey;
 
@@ -49,8 +60,9 @@ fn phase_stamp(to: Phase) -> Option<&'static str> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeReport {
     pub outcome: ResumeOutcomeKind,
-    /// The resume timed out, or its agent exited early and a weaker decision
-    /// was used: evidence that the machine is overloaded.
+    /// The resume timed out (its agent did not start): evidence that the
+    /// machine is overloaded. A launch that fell back to a weaker decision and
+    /// came up is not.
     pub load_related: bool,
 }
 
@@ -82,6 +94,12 @@ pub enum ResumeDispatch {
 /// resume's through the driver's channel, see [`ResumeDispatch`]).
 pub trait Executor: Send {
     fn sample_headroom(&mut self) -> Option<HeadroomSnapshot>;
+    /// Make every resume still running stop at its next step (the host moves its
+    /// server generation on): called before a server start waits for the resume
+    /// workers, so a user restart accepted with resumes still on their threads
+    /// (waiting for memory, or paused) doesn't wait out the drain bound while
+    /// they keep launching on the server about to be replaced. Never blocks.
+    fn stop_resumes(&mut self);
     /// Start the server (stopping the running one first when `stop_first`) and
     /// wait until it answers.
     fn start_server(
@@ -128,11 +146,13 @@ impl Recorder for NoopRecorder {
 }
 
 /// What a gate needs from the machine: the phase, the keys whose resume the
-/// driver is running, and the keys whose resume already succeeded.
+/// driver is running, the keys still waiting for theirs (queued or suspended),
+/// and the keys whose resume already succeeded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateView {
     pub phase: Phase,
     pub inflight: HashSet<SessionKey>,
+    pub queued: HashSet<SessionKey>,
     pub settled: HashSet<SessionKey>,
 }
 
@@ -141,8 +161,112 @@ impl Default for GateView {
         GateView {
             phase: Phase::Healthy,
             inflight: HashSet::new(),
+            queued: HashSet::new(),
             settled: HashSet::new(),
         }
+    }
+}
+
+/// How long a server start or a reconcile waits for the resume workers still
+/// running before it goes ahead anyway.
+pub const DRAIN_BOUND: Duration = Duration::from_secs(10);
+
+/// The resume workers still running, each as the attempt it runs and its key.
+/// Shared by the driver (which adds a worker before spawning it and waits for
+/// them to end) and the [`RecoveryHandle`] (so the host can wait at shutdown).
+#[derive(Clone, Default)]
+pub struct ResumeThreads(Arc<ThreadsInner>);
+
+#[derive(Default)]
+struct ThreadsInner {
+    running: Mutex<Vec<(u64, SessionKey)>>,
+    /// Notified whenever a worker ends.
+    ended: Condvar,
+    /// How many callers are inside [`ResumeThreads::wait_idle`] (tests wait on it).
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl ResumeThreads {
+    /// How many resume workers are running.
+    pub fn count(&self) -> usize {
+        lock(&self.0.running).len()
+    }
+
+    /// The keys of the resume workers running, oldest first.
+    pub fn running_keys(&self) -> Vec<SessionKey> {
+        lock(&self.0.running)
+            .iter()
+            .map(|(_, k)| k.clone())
+            .collect()
+    }
+
+    /// Wait until no resume worker runs, at most `bound`. `false`: some still
+    /// ran when the bound passed.
+    pub fn wait_idle(&self, bound: Duration) -> bool {
+        #[cfg(test)]
+        let _waiting = WaitingMark::new(&self.0.waiting);
+        let running = lock(&self.0.running);
+        let (running, _) = self
+            .0
+            .ended
+            .wait_timeout_while(running, bound, |r| !r.is_empty())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        running.is_empty()
+    }
+
+    /// Add the worker for `attempt` of `key`; it counts as running until the
+    /// returned mark drops.
+    fn enter(&self, attempt: u64, key: SessionKey) -> RunningMark {
+        lock(&self.0.running).push((attempt, key));
+        RunningMark {
+            threads: self.clone(),
+            attempt,
+        }
+    }
+
+    /// How many callers wait in [`Self::wait_idle`] right now.
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.0.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// One running resume worker; dropping it (when the worker ends, sent a result
+/// or not, or unwinds) removes the worker and wakes whoever waits for idle.
+struct RunningMark {
+    threads: ResumeThreads,
+    attempt: u64,
+}
+
+impl Drop for RunningMark {
+    fn drop(&mut self) {
+        let inner = &self.threads.0;
+        let mut running = lock(&inner.running);
+        if let Some(i) = running.iter().position(|(a, _)| *a == self.attempt) {
+            running.remove(i);
+        }
+        drop(running);
+        inner.ended.notify_all();
+    }
+}
+
+/// Counts one caller inside [`ResumeThreads::wait_idle`] while it lives.
+#[cfg(test)]
+struct WaitingMark<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(test)]
+impl<'a> WaitingMark<'a> {
+    fn new(n: &'a std::sync::atomic::AtomicUsize) -> Self {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        WaitingMark(n)
+    }
+}
+
+#[cfg(test)]
+impl Drop for WaitingMark<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -161,6 +285,13 @@ pub struct Driver {
     /// Where resume workers send their outcome (the driver's own channel).
     tx: Sender<Event>,
     dispatch: ResumeDispatch,
+    /// The resume workers running.
+    threads: ResumeThreads,
+    /// How long a server start or a reconcile waits for them.
+    drain_bound: Duration,
+    /// Where the driver's gauges go: a test's own registry, else the
+    /// process-wide one.
+    gauges: Option<Arc<Registry>>,
 }
 
 impl Driver {
@@ -174,6 +305,7 @@ impl Driver {
         clock: Clock,
         tx: Sender<Event>,
         dispatch: ResumeDispatch,
+        threads: ResumeThreads,
     ) -> Self {
         let runner = exec.resume_runner();
         Driver {
@@ -186,6 +318,50 @@ impl Driver {
             clock,
             tx,
             dispatch,
+            threads,
+            drain_bound: DRAIN_BOUND,
+            gauges: None,
+        }
+    }
+
+    /// Wait at most `bound` for old resume workers before a start or reconcile
+    /// (tests use a short one).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_drain_bound(mut self, bound: Duration) -> Self {
+        self.drain_bound = bound;
+        self
+    }
+
+    /// Record the driver's gauges into `registry` instead of the process-wide one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_gauges(mut self, registry: Arc<Registry>) -> Self {
+        self.gauges = Some(registry);
+        self
+    }
+
+    /// Wait (at most the drain bound) for the resume workers still running; past
+    /// the bound go ahead and log the keys still running. A straggler stops at
+    /// its next generation check.
+    fn drain(&self) {
+        if !self.threads.wait_idle(self.drain_bound) {
+            let keys: Vec<String> = self
+                .threads
+                .running_keys()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            log::warn!(
+                "herdr: resumes still running after {:?}, going ahead: {}",
+                self.drain_bound,
+                keys.join(", ")
+            );
+        }
+    }
+
+    fn set_max(&self, g: Gauge, v: u64) {
+        match &self.gauges {
+            Some(r) => r.set_max(g, v),
+            None => keitora_probe_counters::set_max(g, v),
         }
     }
 
@@ -241,6 +417,7 @@ impl Driver {
         let view = GateView {
             phase: self.machine.phase(),
             inflight: self.machine.inflight().clone(),
+            queued: self.machine.queued(),
             settled: self.machine.settled().clone(),
         };
         let payload = self.machine.snapshot();
@@ -258,6 +435,8 @@ impl Driver {
         match cmd {
             Command::SampleHeadroom => Some(Event::HeadroomTick(self.exec.sample_headroom())),
             Command::StartServer { stop_first, how } => {
+                self.exec.stop_resumes();
+                self.drain();
                 Some(match self.exec.start_server(stop_first, how) {
                     Ok(instance) => Event::ServerStarted(instance),
                     Err(e) => Event::ServerStartFailed(e),
@@ -266,9 +445,12 @@ impl Driver {
             Command::Reconcile {
                 generation,
                 observed,
-            } => Some(Event::ReconcileDone(
-                self.exec.reconcile(generation, observed),
-            )),
+            } => {
+                self.drain();
+                Some(Event::ReconcileDone(
+                    self.exec.reconcile(generation, observed),
+                ))
+            }
             Command::Resume {
                 key,
                 generation,
@@ -306,14 +488,16 @@ impl Driver {
             } => {
                 self.recorder
                     .timing(sustain_ms, resume_ms, sessions, failed, final_cap);
+                self.set_max(Gauge::RecoveryFinalCap, u64::from(final_cap));
                 None
             }
         }
     }
 
     /// Run one resume on a worker thread that sends its outcome (tagged with
-    /// `attempt`) on the driver's channel; nothing to feed back now. A worker
-    /// that cannot be started fails the resume at once.
+    /// `attempt`) on the driver's channel; nothing to feed back now. The worker
+    /// counts in [`ResumeThreads`] from before it is spawned until it ends. A
+    /// worker that cannot be started fails the resume at once.
     fn spawn_resume(
         &self,
         key: SessionKey,
@@ -324,9 +508,13 @@ impl Driver {
         let runner = Arc::clone(&self.runner);
         let tx = self.tx.clone();
         let worker_key = key.clone();
+        // Moved into the worker: dropped when it ends, however it ends (or with
+        // the closure, when the thread cannot be started).
+        let mark = self.threads.enter(attempt, key.clone());
         let spawned = std::thread::Builder::new()
             .name("herdr-resume".into())
             .spawn(move || {
+                let _mark = mark;
                 if let Some(ev) = run_resume(&*runner, worker_key, generation, mode, attempt) {
                     // A driver that is gone no longer wants the outcome.
                     let _ = tx.send(ev);
@@ -435,6 +623,7 @@ impl PayloadReader {
 pub struct RecoveryHandle {
     tx: Sender<Event>,
     cache: Arc<RwLock<RecoveryPayload>>,
+    threads: ResumeThreads,
 }
 
 impl RecoveryHandle {
@@ -482,6 +671,17 @@ impl RecoveryHandle {
 
     pub fn focus(&self, key: &SessionKey) {
         self.send(Event::UserFocus(key.clone()));
+    }
+
+    /// The person launched `key` themselves: recovery drops it from its queue
+    /// (unless its resume already runs) and counts it settled.
+    pub fn user_took(&self, key: &SessionKey) {
+        self.send(Event::UserTook(key.clone()));
+    }
+
+    /// The resume workers the driver still has running.
+    pub fn resume_threads(&self) -> &ResumeThreads {
+        &self.threads
     }
 
     /// Ask the driver to start `key` fresh in its own slot. `false` (and nothing
@@ -575,6 +775,7 @@ pub struct Parked {
     view: Arc<RwLock<GateView>>,
     cache: Arc<RwLock<RecoveryPayload>>,
     dispatch: ResumeDispatch,
+    threads: ResumeThreads,
 }
 
 impl Parked {
@@ -599,6 +800,7 @@ impl Parked {
             Box::new(Instant::now),
             self.tx,
             self.dispatch,
+            self.threads,
         );
         let rx = self.rx;
         std::thread::Builder::new()
@@ -617,9 +819,11 @@ pub fn controller(
     let (tx, rx) = mpsc::channel();
     let view = Arc::new(RwLock::new(GateView::default()));
     let cache = Arc::new(RwLock::new(RecoveryPayload::healthy()));
+    let threads = ResumeThreads::default();
     let handle = RecoveryHandle {
         tx: tx.clone(),
         cache: Arc::clone(&cache),
+        threads: threads.clone(),
     };
     let parked = Parked {
         machine: RecoveryMachine::new(params, Instant::now()),
@@ -629,6 +833,7 @@ pub fn controller(
         view: Arc::clone(&view),
         cache,
         dispatch: ResumeDispatch::Threads,
+        threads,
     };
     (handle, view, parked)
 }
@@ -640,6 +845,7 @@ mod tests {
     use crate::headroom::MIB;
     use crate::server::DeathSource;
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::SystemTime;
 
@@ -702,6 +908,41 @@ mod tests {
         Skip,
         /// The runner panics.
         Panic,
+        /// The resume fails.
+        Fail,
+        /// The runner says it entered, then waits for the gate to open, then
+        /// resumes the session.
+        Hold,
+    }
+
+    /// Holds [`Behaviour::Hold`] resumes until opened, and tells who entered.
+    struct Gate {
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+        entered: Mutex<Sender<SessionKey>>,
+    }
+
+    impl Gate {
+        fn new() -> (Gate, Receiver<SessionKey>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let gate = Gate {
+                open: Mutex::new(false),
+                opened: std::sync::Condvar::new(),
+                entered: Mutex::new(tx),
+            };
+            (gate, rx)
+        }
+
+        fn pass(&self, key: &SessionKey) {
+            let _ = self.entered.lock().unwrap().send(key.clone());
+            let open = self.open.lock().unwrap();
+            let _open = self.opened.wait_while(open, |o| !*o).unwrap();
+        }
+
+        fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
     }
 
     /// A gate's refusal of the driver's own resume.
@@ -764,6 +1005,7 @@ mod tests {
         view: Arc<RwLock<GateView>>,
         admitted: Arc<Mutex<Vec<Result<(), Refused>>>>,
         behaviour: Mutex<Behaviour>,
+        gate: Gate,
     }
 
     impl ResumeRunner for FakeRunner {
@@ -782,6 +1024,13 @@ mod tests {
                 Behaviour::Resume => {}
                 Behaviour::Skip => return None,
                 Behaviour::Panic => panic!("resume blew up"),
+                Behaviour::Fail => {
+                    return Some(ResumeReport {
+                        outcome: ResumeOutcomeKind::Failed("no pane".into()),
+                        load_related: false,
+                    })
+                }
+                Behaviour::Hold => self.gate.pass(key),
             }
             let admitted = admits(&self.view.read().unwrap(), key);
             self.admitted.lock().unwrap().push(admitted);
@@ -802,12 +1051,23 @@ mod tests {
         notifier: Arc<RecordingNotifier>,
         runner: Arc<FakeRunner>,
         panic_on_reconcile: bool,
+        /// Times the driver asked the resumes to stop.
+        resume_stops: Arc<AtomicUsize>,
+        /// Whether a stop lets every held resume go (as a host's moved generation
+        /// stops a resume at its next step).
+        stop_releases: Arc<AtomicBool>,
     }
 
     impl Executor for FakeExecutor {
         fn sample_headroom(&mut self) -> Option<HeadroomSnapshot> {
             self.calls.lock().unwrap().push(Call::Sample);
             self.headroom.pop_front().unwrap_or(Some(ample()))
+        }
+        fn stop_resumes(&mut self) {
+            self.resume_stops.fetch_add(1, Ordering::SeqCst);
+            if self.stop_releases.load(Ordering::SeqCst) {
+                self.runner.gate.release();
+            }
         }
         fn start_server(
             &mut self,
@@ -904,6 +1164,14 @@ mod tests {
         records: Arc<Mutex<Vec<Rec>>>,
         /// The driver's channel: threaded resume workers send their results here.
         rx: Receiver<Event>,
+        /// The resume workers the driver has running.
+        threads: ResumeThreads,
+        /// Each key a [`Behaviour::Hold`] resume entered with.
+        entered: Receiver<SessionKey>,
+        /// Times the driver asked the resumes to stop.
+        resume_stops: Arc<AtomicUsize>,
+        /// Whether a stop lets every held resume go.
+        stop_releases: Arc<AtomicBool>,
     }
 
     fn rig(
@@ -925,6 +1193,25 @@ mod tests {
         panic_on_reconcile: bool,
         dispatch: ResumeDispatch,
     ) -> Rig {
+        rig_params(
+            to_resume,
+            headroom,
+            panic_on_reconcile,
+            dispatch,
+            RecoveryParams {
+                resume_concurrency: 3,
+                ..RecoveryParams::default()
+            },
+        )
+    }
+
+    fn rig_params(
+        to_resume: Vec<SessionKey>,
+        headroom: Vec<Option<HeadroomSnapshot>>,
+        panic_on_reconcile: bool,
+        dispatch: ResumeDispatch,
+        params: RecoveryParams,
+    ) -> Rig {
         let base = Instant::now();
         let now = Arc::new(Mutex::new(base));
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -932,12 +1219,16 @@ mod tests {
         let view = Arc::new(RwLock::new(GateView::default()));
         let cache = Arc::new(RwLock::new(RecoveryPayload::healthy()));
         let admitted = Arc::new(Mutex::new(Vec::new()));
+        let (gate, entered) = Gate::new();
         let runner = Arc::new(FakeRunner {
             calls: Arc::clone(&calls),
             view: Arc::clone(&view),
             admitted: Arc::clone(&admitted),
             behaviour: Mutex::new(Behaviour::Resume),
+            gate,
         });
+        let resume_stops = Arc::new(AtomicUsize::new(0));
+        let stop_releases = Arc::new(AtomicBool::new(false));
         let exec = FakeExecutor {
             calls: Arc::clone(&calls),
             headroom: headroom.into(),
@@ -946,12 +1237,15 @@ mod tests {
             notifier: Arc::clone(&notifier),
             runner: Arc::clone(&runner),
             panic_on_reconcile,
+            resume_stops: Arc::clone(&resume_stops),
+            stop_releases: Arc::clone(&stop_releases),
         };
         let clock_now = Arc::clone(&now);
         let (tx, rx) = std::sync::mpsc::channel();
         let records = Arc::new(Mutex::new(Vec::new()));
+        let threads = ResumeThreads::default();
         let driver = Driver::new(
-            RecoveryMachine::new(RecoveryParams::default(), base),
+            RecoveryMachine::new(params, base),
             Box::new(exec),
             Box::new(RecordingRecorder(Arc::clone(&records))),
             Arc::clone(&view),
@@ -959,6 +1253,7 @@ mod tests {
             Box::new(move || *clock_now.lock().unwrap()),
             tx,
             dispatch,
+            threads.clone(),
         );
         Rig {
             driver,
@@ -972,6 +1267,10 @@ mod tests {
             runner,
             records,
             rx,
+            threads,
+            entered,
+            resume_stops,
+            stop_releases,
         }
     }
 
@@ -1500,6 +1799,7 @@ mod tests {
         h.explicit_stop();
         h.resume_now();
         h.focus(&key("a"));
+        h.user_took(&key("c"));
         h.cancel(&key("b"));
         h.cancel_project("p");
         h.boot_recovery(Generation(1), None, true, 0);
@@ -1514,6 +1814,7 @@ mod tests {
                 Event::ExplicitStop,
                 Event::UserResumeNow,
                 Event::UserFocus(key("a")),
+                Event::UserTook(key("c")),
                 Event::Cancel(key("b")),
                 Event::CancelProject("p".into()),
                 Event::BootRecovery {
@@ -1577,6 +1878,7 @@ mod tests {
         fn sample_headroom(&mut self) -> Option<HeadroomSnapshot> {
             Some(ample())
         }
+        fn stop_resumes(&mut self) {}
         fn start_server(&mut self, _: bool, _: ServerStartHow) -> Result<ServerInstance, String> {
             Ok(inst(9))
         }
@@ -1637,5 +1939,301 @@ mod tests {
             spawned_resume_threads(Some(ResumeDispatch::Inline)),
             vec!["herdr-recovery"]
         );
+    }
+
+    // -- resume workers and the drain
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// Wait until `threads` has a caller inside `wait_idle` (the driver drains).
+    fn until_draining(threads: &ResumeThreads) {
+        let deadline = Instant::now() + WAIT;
+        while threads.waiting() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the driver never started draining"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn starts(calls: &[Call]) -> usize {
+        calls.iter().filter(|c| matches!(c, Call::Start(_))).count()
+    }
+
+    /// The calls from the first server start on, without emits or samples.
+    fn from_start(calls: Vec<Call>) -> Vec<Call> {
+        let calls: Vec<Call> = without_emits(calls)
+            .into_iter()
+            .filter(|c| *c != Call::Sample)
+            .collect();
+        let i = calls
+            .iter()
+            .position(|c| matches!(c, Call::Start(_)))
+            .expect("a start");
+        calls[i..].to_vec()
+    }
+
+    fn held_rig(to_resume: Vec<SessionKey>, params: RecoveryParams) -> Rig {
+        let r = rig_params(
+            to_resume,
+            Vec::new(),
+            false,
+            ResumeDispatch::Threads,
+            params,
+        );
+        *r.runner.behaviour.lock().unwrap() = Behaviour::Hold;
+        r
+    }
+
+    fn death_of_boot_server() -> Event {
+        Event::Death {
+            ev: death_of(5),
+            generation: Generation(2),
+        }
+    }
+
+    #[test]
+    fn resume_threads_count_a_running_resume_until_it_ends() {
+        let mut r = held_rig(vec![key("a")], RecoveryParams::default());
+        assert!(r.threads.wait_idle(Duration::ZERO), "idle at once");
+        r.driver.feed(boot_live());
+        assert_eq!(r.entered.recv_timeout(WAIT).unwrap(), key("a"));
+        assert_eq!(r.threads.count(), 1);
+        assert_eq!(r.threads.running_keys(), vec![key("a")]);
+        // The handle the host holds sees the same set as the driver.
+        assert!(
+            !r.threads.wait_idle(Duration::from_millis(20)),
+            "still held"
+        );
+        r.runner.gate.release();
+        assert!(r.threads.wait_idle(WAIT));
+        assert_eq!(r.threads.count(), 0);
+        assert!(r.threads.running_keys().is_empty());
+        assert_eq!(
+            result_keys(&worker_results(&r, 1)),
+            HashSet::from([key("a")])
+        );
+    }
+
+    #[test]
+    fn resume_threads_clear_whether_the_worker_sends_a_result_or_not() {
+        for behaviour in [
+            Behaviour::Resume,
+            Behaviour::Fail,
+            Behaviour::Skip,
+            Behaviour::Panic,
+        ] {
+            let mut r = rig_with(
+                vec![key("a"), key("b")],
+                Vec::new(),
+                false,
+                ResumeDispatch::Threads,
+            );
+            *r.runner.behaviour.lock().unwrap() = behaviour;
+            r.driver.feed(boot_live());
+            assert!(r.threads.wait_idle(WAIT), "{behaviour:?}");
+            assert_eq!(r.threads.count(), 0, "{behaviour:?}");
+            let sent: Vec<Event> = r.rx.try_iter().collect();
+            let want = if behaviour == Behaviour::Skip { 0 } else { 2 };
+            assert_eq!(sent.len(), want, "{behaviour:?}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_worker_that_unwinds_still_leaves_the_set() {
+        let threads = ResumeThreads::default();
+        let mark = threads.enter(7, key("a"));
+        assert_eq!(threads.count(), 1);
+        let join = std::thread::spawn(move || {
+            let _mark = mark;
+            panic!("the worker died");
+        });
+        assert!(join.join().is_err());
+        assert_eq!(threads.count(), 0);
+        assert!(threads.wait_idle(Duration::ZERO));
+        // Entries leave by attempt: the same key twice is two workers.
+        let one = threads.enter(1, key("a"));
+        let two = threads.enter(2, key("a"));
+        drop(one);
+        assert_eq!(threads.running_keys(), vec![key("a")]);
+        drop(two);
+        assert_eq!(threads.count(), 0);
+    }
+
+    #[test]
+    fn a_death_during_a_run_waits_for_the_old_worker_before_restarting() {
+        let mut r = held_rig(vec![key("a")], RecoveryParams::default());
+        r.driver.feed(boot_live());
+        assert_eq!(r.entered.recv_timeout(WAIT).unwrap(), key("a"));
+        let threads = r.threads.clone();
+        let calls = Arc::clone(&r.calls);
+        let runner = Arc::clone(&r.runner);
+        let join = std::thread::spawn(move || {
+            r.driver.feed(death_of_boot_server());
+            r.settle();
+            r
+        });
+        until_draining(&threads);
+        assert_eq!(
+            starts(&calls.lock().unwrap()),
+            0,
+            "started over a live worker"
+        );
+        runner.gate.release();
+        let r = join.join().unwrap();
+        assert_eq!(
+            from_start(r.calls())[..2],
+            [Call::Start(false), Call::Reconcile(Generation(2))]
+        );
+        assert_eq!(r.phase(), Phase::Resuming, "the new run resumes `a`");
+        assert!(r.threads.wait_idle(WAIT));
+    }
+
+    /// A user restart accepted while a resume is still on its thread (recovery
+    /// paused with it in flight): the driver has the executor stop the resumes
+    /// before it waits for them, so the wait ends as soon as the resume reaches
+    /// its next step, not at the drain bound, and the start follows at once.
+    #[test]
+    fn a_user_restart_stops_running_resumes_before_it_waits_for_them() {
+        let mut r = held_rig(vec![key("a")], RecoveryParams::default());
+        r.driver = r.driver.with_drain_bound(WAIT);
+        r.stop_releases.store(true, Ordering::SeqCst);
+        r.driver.feed(boot_live());
+        assert_eq!(r.entered.recv_timeout(WAIT).unwrap(), key("a"));
+        r.driver.feed(Event::DriverFault);
+        assert_eq!(r.phase(), Phase::Paused);
+        assert_eq!(r.threads.count(), 1, "still on its thread");
+        assert_eq!(r.resume_stops.load(Ordering::SeqCst), 0);
+        let started = Instant::now();
+        r.driver.feed(Event::UserRestart {
+            generation: Generation(3),
+        });
+        let took = started.elapsed();
+        assert_eq!(r.resume_stops.load(Ordering::SeqCst), 1);
+        assert!(took < WAIT / 3, "waited out the drain: {took:?}");
+        assert_eq!(starts(&r.calls()), 1);
+        assert!(r.threads.wait_idle(WAIT));
+    }
+
+    #[test]
+    fn past_the_drain_bound_the_driver_goes_ahead() {
+        let mut r = held_rig(vec![key("a")], RecoveryParams::default());
+        r.driver = r.driver.with_drain_bound(Duration::from_millis(20));
+        r.driver.feed(boot_live());
+        assert_eq!(r.entered.recv_timeout(WAIT).unwrap(), key("a"));
+        r.driver.feed(death_of_boot_server());
+        r.settle();
+        // Started and reconciled with the old worker still running; the new
+        // run's resume of `a` is held too.
+        assert_eq!(
+            from_start(r.calls())[..2],
+            [Call::Start(false), Call::Reconcile(Generation(2))]
+        );
+        assert_eq!(r.threads.running_keys(), vec![key("a"), key("a")]);
+        r.runner.gate.release();
+        assert!(r.threads.wait_idle(WAIT));
+    }
+
+    #[test]
+    fn a_shutdown_sent_during_the_drain_is_read_after_it() {
+        // No sustained memory wait, so the death goes straight to a start.
+        let params = RecoveryParams {
+            sustain: Duration::ZERO,
+            ..RecoveryParams::default()
+        };
+        let Rig {
+            driver,
+            rx,
+            threads,
+            calls,
+            runner,
+            entered,
+            ..
+        } = held_rig(vec![key("a")], params);
+        let tx = driver.tx.clone();
+        let join = std::thread::spawn(move || driver.run(rx));
+        tx.send(boot_live()).unwrap();
+        assert_eq!(entered.recv_timeout(WAIT).unwrap(), key("a"));
+        tx.send(death_of_boot_server()).unwrap();
+        until_draining(&threads);
+        tx.send(Event::Shutdown).unwrap();
+        assert_eq!(starts(&calls.lock().unwrap()), 0);
+        runner.gate.release();
+        join.join().unwrap();
+        // The death the drain held up still ran to its start and reconcile
+        // before the shutdown ended the driver.
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            from_start(calls)[..2],
+            [Call::Start(false), Call::Reconcile(Generation(2))]
+        );
+        assert!(threads.wait_idle(WAIT));
+    }
+
+    #[test]
+    fn the_gate_view_publishes_the_queued_keys() {
+        let params = RecoveryParams {
+            resume_concurrency: 1,
+            ..RecoveryParams::default()
+        };
+        let mut r = held_rig(vec![key("a"), key("b")], params);
+        r.driver.feed(boot_live());
+        {
+            let view = r.view.read().unwrap();
+            assert_eq!(view.phase, Phase::Resuming);
+            assert_eq!(view.inflight, HashSet::from([key("a")]));
+            assert_eq!(view.queued, HashSet::from([key("b")]));
+        }
+        r.runner.gate.release();
+        let results = worker_results(&r, 1);
+        r.driver.feed(results.into_iter().next().unwrap());
+        {
+            let view = r.view.read().unwrap();
+            assert_eq!(view.inflight, HashSet::from([key("b")]));
+            assert!(view.queued.is_empty());
+        }
+        // The person launched `b` while it resumes: it stays in flight.
+        r.driver.feed(Event::UserTook(key("b")));
+        assert_eq!(r.view.read().unwrap().inflight, HashSet::from([key("b")]));
+        assert!(r.threads.wait_idle(WAIT));
+    }
+
+    /// A crash episode resuming `a`, recording its gauges into `gauges`.
+    fn episode_into(gauges: &Arc<Registry>, params: RecoveryParams) {
+        let mut r = rig_params(
+            vec![key("a")],
+            vec![Some(low()), Some(ample())],
+            false,
+            ResumeDispatch::Inline,
+            params,
+        );
+        r.driver = r.driver.with_gauges(Arc::clone(gauges));
+        r.observe(&[key("a")]);
+        r.driver.feed(Event::Death {
+            ev: death_of(1),
+            generation: Generation(2),
+        });
+        r.settle();
+        assert_eq!(r.phase(), Phase::Healthy);
+    }
+
+    #[test]
+    fn record_timing_sets_the_final_cap_gauge_to_the_largest_seen() {
+        let gauges = Arc::new(Registry::new());
+        assert_eq!(gauges.gauge(Gauge::RecoveryFinalCap), 0);
+        let three = RecoveryParams {
+            resume_concurrency: 3,
+            ..RecoveryParams::default()
+        };
+        episode_into(&gauges, three);
+        assert_eq!(gauges.gauge(Gauge::RecoveryFinalCap), 3);
+        // A later episode that finished at a lower cap keeps the largest.
+        let serial = RecoveryParams {
+            resume_concurrency: 1,
+            ..RecoveryParams::default()
+        };
+        episode_into(&gauges, serial);
+        assert_eq!(gauges.gauge(Gauge::RecoveryFinalCap), 3);
     }
 }

@@ -135,7 +135,9 @@ pub mod startup_phases {
 /// run that times them).
 #[cfg(feature = "perf")]
 pub mod stamps {
-    pub use keitora_probe_counters::stamps::{set_sink, stamp, Sink};
+    pub use keitora_probe_counters::stamps::{
+        set_keyed_sink, set_sink, stamp, stamp_keyed, KeyedSink, Sink,
+    };
 }
 
 /// Which updater a run gets (a perf run's test pins that it never checks for one).

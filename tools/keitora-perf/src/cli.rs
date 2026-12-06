@@ -639,14 +639,9 @@ mod tests {
             "board,startup-scale-home-rail",
         ]);
         assert!(select(&mixed).is_err());
+        // The opt-in resume suite is baselined, so it may be seeded on its own.
         let resume = scale(&["--update-baselines", "--only", SCALE_HOME_RESUME]);
-        assert_eq!(
-            select(&resume).unwrap_err(),
-            format!(
-                "{SCALE_HOME_RESUME} is information only and has no baseline: with --update-baselines name only {}",
-                SCALE_HOME_SUITES.join(", ")
-            )
-        );
+        assert_eq!(names(&select(&resume).unwrap()), vec![SCALE_HOME_RESUME]);
     }
 
     #[test]

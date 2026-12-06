@@ -7,9 +7,10 @@
 //! its transcripts the way the home's fake does: a fresh start writes a new transcript
 //! in the pane's worktree folder, and a `--resume` of a missing one or a `--continue` with
 //! none exits at once (its pane goes). Without one, every agent runs and nothing is written.
-//! A test can also have the next agent run and then exit a few list reads later (seen
-//! running, then gone), fail the pane list, refuse every create, or hook a create or a list
-//! read.
+//! A test can also have an agent run in a given folder and then exit a few list reads later
+//! (seen running, then gone), hold the create in a given folder, fail the pane list, refuse
+//! every create, or hook a create or a list read. The controls are per lane (by the create's
+//! folder), so two lanes are held or made to exit independently.
 //!
 //! Its pane I/O records what is typed, answers reads with a scripted text, and reports a
 //! pane's processes as the server would: by default the pane's shell (`cmd.exe`) and, once
@@ -19,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 
 use keitora_core::locks::lock;
@@ -81,8 +82,8 @@ pub struct FakeHost {
     create_agents: Mutex<Vec<Option<PathBuf>>>,
     /// Where the running server's exit is told.
     exit_tx: Mutex<Option<mpsc::Sender<String>>>,
-    /// A create waits for a message here first (to hold the session worker).
-    pub(crate) hold_create: Mutex<Option<mpsc::Receiver<()>>>,
+    /// A create in the folder waits for a message here first (to hold its launch), once.
+    hold_create_in: Mutex<BTreeMap<PathBuf, mpsc::Receiver<()>>>,
     /// The pane I/O calls that ran, in order (reads included).
     io: Mutex<Vec<String>>,
     /// The text typed into each pane, in order.
@@ -142,15 +143,19 @@ pub struct FakeHost {
     pub(crate) on_list: Mutex<Option<Hook>>,
     /// Run by every pane list read, after `on_list` and before it answers.
     pub(crate) on_every_list: Mutex<Option<EveryHook>>,
+    /// Run (once) by the next pane list read after it read its panes, before it answers:
+    /// a test holds a list there whose answer was read before something changed.
+    pub(crate) in_list: Mutex<Option<Hook>>,
     /// Every agent run is refused with this before anything is typed, until cleared.
     pub(crate) refuse_run: Mutex<Option<HostError>>,
-    /// The next agent run runs, then exits once this many pane list reads answered with it.
-    pub(crate) exit_after_lists: Mutex<Option<u32>>,
-    /// Each agent run takes the front as its `exit_after_lists`, before the single setting
-    /// is looked at; an empty queue changes nothing.
-    pub(crate) exit_after_lists_queue: Mutex<VecDeque<u32>>,
-    /// The panes whose agent exits after a number of list reads, by pane id.
-    leaving: Mutex<BTreeMap<String, u32>>,
+    /// Each agent run in the folder takes the front: it runs, then exits once that many
+    /// pane list reads begun after it ran answered with it. An empty queue changes nothing.
+    exit_after_lists_in: Mutex<BTreeMap<PathBuf, VecDeque<u32>>>,
+    /// The panes whose agent exits after a number of list reads, by pane id: the reads
+    /// left, and the last read begun before it ran (that one and earlier don't count).
+    leaving: Mutex<BTreeMap<String, (u32, u64)>>,
+    /// Pane list reads begun so far.
+    list_reads: AtomicU64,
 }
 
 /// The first server start's pid; each later start reports the next one (unless the host
@@ -171,6 +176,28 @@ impl FakeHost {
             claude_projects: Some(dir),
             ..FakeHost::default()
         }
+    }
+
+    /// The agents run in `dir` from now on, one per entry, each exit once its count of pane
+    /// list reads (begun after it ran) answered with it.
+    pub(crate) fn exit_after_lists_in(&self, dir: &Path, counts: impl IntoIterator<Item = u32>) {
+        lock(&self.exit_after_lists_in)
+            .entry(dir.to_path_buf())
+            .or_default()
+            .extend(counts);
+    }
+
+    /// Hold the next create in `dir` until the test sends on the answer (or drops it).
+    pub(crate) fn hold_create_in(&self, dir: &Path) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel();
+        lock(&self.hold_create_in).insert(dir.to_path_buf(), held);
+        release
+    }
+
+    /// Whether a hold set on `dir` still waits for its create (`false` once a create there
+    /// took it).
+    pub(crate) fn create_hold_waits_in(&self, dir: &Path) -> bool {
+        lock(&self.hold_create_in).contains_key(dir)
     }
 
     /// The pane's agent is gone, as if the user quit it: the pane leaves the list.
@@ -422,7 +449,7 @@ impl SessionHost for FakeHost {
         env: &[(String, OsString)],
         agent: Option<&Path>,
     ) -> Result<HostPane, HostError> {
-        let held = lock(&self.hold_create).take();
+        let held = lock(&self.hold_create_in).remove(cwd);
         if let Some(rx) = held {
             let _ = rx.recv();
         }
@@ -479,9 +506,15 @@ impl SessionHost for FakeHost {
         let (_, agent) = pids_of(pane);
         lock(&self.images).insert(agent, image.clone());
         lock(&self.agents).insert(pane.pane_id.clone(), image);
-        let queued = lock(&self.exit_after_lists_queue).pop_front();
-        if let Some(n) = queued.or_else(|| lock(&self.exit_after_lists).take()) {
-            lock(&self.leaving).insert(pane.pane_id.clone(), n);
+        let cwd = lock(&self.cwds).get(&pane.pane_id).cloned();
+        let queued = cwd.and_then(|cwd| {
+            lock(&self.exit_after_lists_in)
+                .get_mut(&cwd)
+                .and_then(VecDeque::pop_front)
+        });
+        if let Some(n) = queued {
+            let since = self.list_reads.load(Ordering::SeqCst);
+            lock(&self.leaving).insert(pane.pane_id.clone(), (n, since));
         }
         Ok(())
     }
@@ -528,6 +561,7 @@ impl SessionHost for FakeHost {
     }
 
     fn list(&self) -> Result<Vec<HostPane>, HostError> {
+        let read = self.list_reads.fetch_add(1, Ordering::SeqCst) + 1;
         let hook = lock(&self.on_list).take();
         if let Some(hook) = hook {
             hook();
@@ -541,18 +575,21 @@ impl SessionHost for FakeHost {
             return Err(HostError::Failed("pane list failed".into()));
         }
         // An agent due to exit goes once its count of reads ran out; the rest count down.
+        // Only reads begun after its agent ran count.
         let due: Vec<String> = {
             let mut leaving = lock(&self.leaving);
             let due: Vec<String> = leaving
                 .iter()
-                .filter(|(_, n)| **n == 0)
+                .filter(|(_, (n, since))| *n == 0 && read > *since)
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in &due {
                 leaving.remove(id);
             }
-            for n in leaving.values_mut() {
-                *n -= 1;
+            for (n, since) in leaving.values_mut() {
+                if read > *since {
+                    *n -= 1;
+                }
             }
             due
         };
@@ -561,7 +598,12 @@ impl SessionHost for FakeHost {
                 self.remove_pane(&pane);
             }
         }
-        Ok(self.panes())
+        let panes = self.panes();
+        let hook = lock(&self.in_list).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(panes)
     }
 
     /// The saved panes it still runs, by both ids.
@@ -947,10 +989,10 @@ mod tests {
     fn an_agent_set_to_exit_runs_then_leaves_the_list_after_its_reads() {
         let (_tmp, host, _projects, cwd) = rig();
         let codex = Path::new(r"C:\sb\bin\codex.exe");
-        *lock(&host.exit_after_lists) = Some(1);
+        host.exit_after_lists_in(&cwd, [1]);
         let leaving = host.create(&cwd, &[], None).unwrap();
         host.run_agent(&leaving, codex, AgentArgs::none()).unwrap();
-        // The setting is used once: the next agent stays.
+        // The entry is used once: the next agent stays.
         let staying = host.create(&cwd, &[], None).unwrap();
         host.run_agent(&staying, codex, AgentArgs::none()).unwrap();
         assert!(!host.processes(&leaving).unwrap().pids.is_empty());
@@ -960,7 +1002,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_exits_go_first_and_every_list_hook_runs_on_each_read() {
+    fn queued_exits_go_in_order_and_every_list_hook_runs_on_each_read() {
         let (_tmp, host, _projects, cwd) = rig();
         let codex = Path::new(r"C:\sbin\codex.exe");
         let reads = std::sync::Arc::new(AtomicU32::new(0));
@@ -968,22 +1010,65 @@ mod tests {
         *lock(&host.on_every_list) = Some(std::sync::Arc::new(move || {
             r.fetch_add(1, Ordering::SeqCst);
         }));
-        lock(&host.exit_after_lists_queue).extend([0, 1]);
-        *lock(&host.exit_after_lists) = Some(0);
+        host.exit_after_lists_in(&cwd, [0, 1, 0]);
         let first = host.create(&cwd, &[], None).unwrap();
         host.run_agent(&first, codex, AgentArgs::none()).unwrap();
         let second = host.create(&cwd, &[], None).unwrap();
         host.run_agent(&second, codex, AgentArgs::none()).unwrap();
-        // The queue is empty now: the single setting is taken.
         let third = host.create(&cwd, &[], None).unwrap();
         host.run_agent(&third, codex, AgentArgs::none()).unwrap();
-        // An empty queue and no setting: the next agent stays.
+        // An empty queue: the next agent stays.
         let fourth = host.create(&cwd, &[], None).unwrap();
         host.run_agent(&fourth, codex, AgentArgs::none()).unwrap();
         assert_eq!(host.list().unwrap(), [second.clone(), fourth.clone()]);
         assert_eq!(host.list().unwrap(), std::slice::from_ref(&fourth));
         assert_eq!(host.list().unwrap(), [fourth]);
         assert_eq!(reads.load(Ordering::SeqCst), 3);
+    }
+
+    /// Each lane's exit count is its own, and a create held in one folder never holds a
+    /// create in another.
+    #[test]
+    fn exits_and_create_holds_are_per_lane() {
+        let (tmp, host, _projects, cwd) = rig();
+        let other = tmp.path().join("repos").join("bravo");
+        std::fs::create_dir_all(&other).unwrap();
+        let codex = Path::new(r"C:\sbin\codex.exe");
+        host.exit_after_lists_in(&other, [0]);
+        let release = host.hold_create_in(&other);
+        assert!(host.create_hold_waits_in(&other));
+        // Not held, and never set to exit: the lane in `cwd` stays.
+        let staying = host.create(&cwd, &[], None).unwrap();
+        host.run_agent(&staying, codex, AgentArgs::none()).unwrap();
+        assert!(host.create_hold_waits_in(&other));
+        let leaving = std::thread::scope(|s| {
+            let creating = s.spawn(|| host.create(&other, &[], None).unwrap());
+            while host.create_hold_waits_in(&other) {
+                std::thread::yield_now();
+            }
+            release.send(()).unwrap();
+            creating.join().unwrap()
+        });
+        host.run_agent(&leaving, codex, AgentArgs::none()).unwrap();
+        assert_eq!(host.list().unwrap(), std::slice::from_ref(&staying));
+    }
+
+    /// A list read begun before an agent ran never counts toward its exit, even when it
+    /// answers after the run.
+    #[test]
+    fn a_list_begun_before_an_agent_ran_never_counts_for_its_exit() {
+        let (_tmp, host, _projects, cwd) = rig();
+        let host = std::sync::Arc::new(host);
+        let codex = Path::new(r"C:\sbin\codex.exe");
+        host.exit_after_lists_in(&cwd, [0]);
+        let pane = host.create(&cwd, &[], None).unwrap();
+        // The read begins, then the agent runs before it reads its panes.
+        let (h, p) = (host.clone(), pane.clone());
+        *lock(&host.on_list) = Some(Box::new(move || {
+            h.run_agent(&p, codex, AgentArgs::none()).unwrap();
+        }));
+        assert_eq!(host.list().unwrap(), std::slice::from_ref(&pane));
+        assert_eq!(host.list().unwrap(), []);
     }
 
     #[test]

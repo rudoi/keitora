@@ -142,6 +142,7 @@ pub fn apply_trust_all_at(
     if !allowed || worktrees.is_empty() {
         return Ok(false);
     }
+    let _files = crate::locks::lock(&super::fill::AGY_FILES);
     let Some(existing) = super::json::read_json_or_skip(file, "antigravity trust") else {
         return Ok(false);
     };
@@ -361,6 +362,43 @@ mod tests {
         assert_eq!(doc, json!({ "trustedWorkspaces": ["/a", "/b"] }));
         assert!(!apply_trust_all_at(&file, &wts, false, true).unwrap());
         assert!(!apply_trust_all_at(&file, &[], false, true).unwrap());
+    }
+
+    #[test]
+    fn trust_merges_racing_hooks_merges_keep_both_results() {
+        for round in 0..200 {
+            let dir = tempfile::tempdir().unwrap();
+            let trust = settings_file(dir.path());
+            let hooks = super::super::antigravity::hooks_file(dir.path());
+            let barrier = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                for wt in ["/a", "/b"] {
+                    let (trust, barrier) = (&trust, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        apply_trust_all_at(trust, &[PathBuf::from(wt)], false, true).unwrap();
+                    });
+                }
+                s.spawn(|| {
+                    barrier.wait();
+                    super::super::antigravity::apply_hooks_at(&hooks, false, None, true).unwrap();
+                });
+            });
+            let doc: Value =
+                serde_json::from_str(&std::fs::read_to_string(&trust).unwrap()).unwrap();
+            let mut got: Vec<&str> = doc["trustedWorkspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            got.sort();
+            assert_eq!(got, ["/a", "/b"], "round {round}");
+            assert!(
+                std::fs::read_to_string(&hooks).unwrap().contains("keitora"),
+                "round {round}"
+            );
+        }
     }
 
     #[test]

@@ -562,7 +562,7 @@ impl Default for RecoveryConfig {
             headroom_sustain_secs: 60,
             headroom_cap_secs: 600,
             stagger_secs: 5,
-            resume_concurrency: 3,
+            resume_concurrency: 6,
             backoff_secs: vec![0, 60, 300],
             breaker_deaths: 3,
             breaker_window_secs: 1800,
@@ -4757,7 +4757,7 @@ path = "/work/proj"
         assert_eq!(c.headroom_sustain_secs, 60);
         assert_eq!(c.headroom_cap_secs, 600);
         assert_eq!(c.stagger_secs, 5);
-        assert_eq!(c.resume_concurrency, 3);
+        assert_eq!(c.resume_concurrency, 6);
         assert_eq!(c.backoff_secs, vec![0, 60, 300]);
         assert_eq!(c.breaker_deaths, 3);
         assert_eq!(c.breaker_window_secs, 1800);
@@ -4766,6 +4766,28 @@ path = "/work/proj"
         assert_eq!(c.healthy_reset_secs, 1800);
         assert!(c.is_default());
         assert_eq!(UserConfig::default().pty.herdr.recovery, c);
+    }
+
+    #[test]
+    fn recovery_config_resume_concurrency_default_and_explicit() {
+        let missing: UserConfig = toml::from_str(
+            "[pty.herdr.recovery]
+stagger_secs = 9
+",
+        )
+        .unwrap();
+        assert_eq!(missing.pty.herdr.recovery.resume_concurrency, 6);
+        let explicit: UserConfig = toml::from_str(
+            "[pty.herdr.recovery]
+resume_concurrency = 3
+",
+        )
+        .unwrap();
+        assert_eq!(explicit.pty.herdr.recovery.resume_concurrency, 3);
+        assert_eq!(
+            explicit.pty.herdr.recovery.normalized().resume_concurrency,
+            3
+        );
     }
 
     #[test]
@@ -4791,12 +4813,12 @@ path = "/work/proj"
         let mut cfg = UserConfig::default();
         cfg.pty.herdr.recovery.backoff_secs = vec![0, 30];
         cfg.pty.herdr.recovery.headroom_base_mib = 2048;
-        cfg.pty.herdr.recovery.resume_concurrency = 6;
+        cfg.pty.herdr.recovery.resume_concurrency = 8;
         let out = toml::to_string(&cfg).unwrap();
         assert!(out.contains("[pty.herdr.recovery]"), "got: {out}");
         let back: UserConfig = toml::from_str(&out).unwrap();
         assert_eq!(back.pty.herdr.recovery, cfg.pty.herdr.recovery);
-        assert_eq!(back.pty.herdr.recovery.resume_concurrency, 6);
+        assert_eq!(back.pty.herdr.recovery.resume_concurrency, 8);
     }
 
     #[test]

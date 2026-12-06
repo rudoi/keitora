@@ -3,9 +3,17 @@
 //! so the next run takes those panes back ([`SavedPane`]) instead of resuming them. A file
 //! of the first format (no panes) reads with none. The store keeps the flags in memory and
 //! writes them whole on every change; the file is read once, when the store opens.
+//!
+//! Beside the flags, in memory only, each lane a launch has read has an intent epoch
+//! ([`Epoch`]): an action that stops the lane (terminate, stop all, release, quit, shutdown)
+//! bumps it inside its own flag write, and a launch commits through
+//! [`FlagStore::update_checked`], which writes nothing once the lane was bumped since the
+//! launch read it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use keitora_core::locks::lock;
 use keitora_tasks::CliKind;
@@ -175,12 +183,149 @@ impl SessionFlags {
     }
 }
 
+/// Why a lane's intent epoch moved: the action that wanted the lane stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Why {
+    Terminate = 1,
+    StopAll = 2,
+    Release = 3,
+    Quit = 4,
+    Shutdown = 5,
+}
+
+impl Why {
+    /// The action in the past tense, as a user-facing message puts it ("@wt was {text}").
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Why::Terminate => "terminated",
+            Why::StopAll => "stopped",
+            Why::Release => "released",
+            Why::Quit => "quit",
+            Why::Shutdown => "shut down",
+        }
+    }
+
+    fn from_u8(v: u8) -> Why {
+        match v {
+            2 => Why::StopAll,
+            3 => Why::Release,
+            4 => Why::Quit,
+            5 => Why::Shutdown,
+            // A bump stores its reason before it moves the epoch, so a moved epoch always
+            // has one; 1 is the only other value written.
+            _ => Why::Terminate,
+        }
+    }
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+/// Why a launch stopped before its commit: an action bumped the lane, or the resume run it
+/// belonged to is over (its generation moved).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Actor(Why),
+    Generation,
+}
+
+/// What [`FlagStore::update_checked`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Checked {
+    /// The write was applied and the file written; `after` ran under the flag lock.
+    Written,
+    /// Nothing was written and `after` did not run.
+    Stale(Stop),
+}
+
+/// One lane's intent: how many times an action wanted it stopped, and the latest reason.
+/// Never written to disk.
+#[derive(Debug, Default)]
+struct LaneIntent {
+    epoch: AtomicU64,
+    why: AtomicU8,
+}
+
+impl LaneIntent {
+    /// The reason first, then the epoch: whoever sees the epoch move sees the reason.
+    fn bump(&self, why: Why) {
+        self.why.store(why as u8, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A lane's intent epoch as a launch read it.
+#[derive(Clone, Debug)]
+pub(crate) struct Epoch {
+    cell: Arc<LaneIntent>,
+    seen: u64,
+}
+
+impl Epoch {
+    /// The action that bumped this lane since it was read, if any: one atomic load, no
+    /// lock. The commit checks again under the flag lock.
+    pub(crate) fn stale(&self) -> Option<Why> {
+        if self.cell.epoch.load(Ordering::SeqCst) == self.seen {
+            None
+        } else {
+            Some(Why::from_u8(self.cell.why.load(Ordering::SeqCst)))
+        }
+    }
+}
+
+/// One lane's flag, saved launch and intent epoch, read in one hold of the flag lock.
+#[derive(Clone, Debug)]
+pub(crate) struct LaneRead {
+    pub flag: Flag,
+    pub launch: Option<SavedLaunch>,
+    pub epoch: Epoch,
+}
+
+/// The lanes an action stops ([`FlagStore::stop_lanes`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Lanes<'a> {
+    /// One lane: its registry key and worktree.
+    One(&'a str, &'a str),
+    /// Every lane of the project registered as this key.
+    Project(&'a str),
+    /// Every lane.
+    All,
+}
+
+/// Bump the intents of `which` lanes. Only lanes that have an intent entry are bumped: a
+/// lane with none was never read by a launch, so no launch of it is in flight.
+fn bump(lanes: &HashMap<(String, String), Arc<LaneIntent>>, which: Lanes, why: Why) {
+    match which {
+        Lanes::One(key, wt) => {
+            if let Some(cell) = lanes.get(&(key.to_string(), wt.to_string())) {
+                cell.bump(why);
+            }
+        }
+        Lanes::Project(key) => lanes
+            .iter()
+            .filter(|((k, _), _)| k == key)
+            .for_each(|(_, cell)| cell.bump(why)),
+        Lanes::All => lanes.values().for_each(|cell| cell.bump(why)),
+    }
+}
+
+/// What the flag lock guards: the flags, and the lane intents beside them.
+#[derive(Debug)]
+struct FlagsInner {
+    flags: SessionFlags,
+    lanes: HashMap<(String, String), Arc<LaneIntent>>,
+}
+
 /// The flag file, and the flags in memory. It only ever writes its own explicit path (and,
 /// once, moves a broken one aside next to it).
 #[derive(Debug)]
 pub struct FlagStore {
     path: PathBuf,
-    flags: Mutex<SessionFlags>,
+    inner: Mutex<FlagsInner>,
 }
 
 impl FlagStore {
@@ -206,7 +351,10 @@ impl FlagStore {
         };
         let store = FlagStore {
             path,
-            flags: Mutex::new(flags),
+            inner: Mutex::new(FlagsInner {
+                flags,
+                lanes: HashMap::new(),
+            }),
         };
         (store, note)
     }
@@ -228,19 +376,92 @@ impl FlagStore {
 
     /// The flags in memory.
     pub fn flags(&self) -> SessionFlags {
-        lock(&self.flags).clone()
+        lock(&self.inner).flags.clone()
     }
 
     /// The flags of `key`/`wt`.
     pub fn get(&self, key: &str, wt: &str) -> Flag {
-        lock(&self.flags).get(key, wt)
+        lock(&self.inner).flags.get(key, wt)
+    }
+
+    /// Under the flag lock: the lane's flag, saved launch and intent epoch (creating the
+    /// lane's intent entry at 0 if it has none).
+    pub(crate) fn read_lane(&self, key: &str, wt: &str) -> LaneRead {
+        let mut inner = lock(&self.inner);
+        let flag = inner.flags.get(key, wt);
+        let launch = inner.flags.launch(key, wt).cloned();
+        let cell = inner
+            .lanes
+            .entry((key.to_string(), wt.to_string()))
+            .or_default()
+            .clone();
+        let seen = cell.epoch.load(Ordering::SeqCst);
+        LaneRead {
+            flag,
+            launch,
+            epoch: Epoch { cell, seen },
+        }
     }
 
     /// Change the flags and write them all (`write_atomic`: a temp file, then a rename).
     /// The change is kept only once it is written; the file is never read back.
-    pub fn update(&self, f: impl FnOnce(&mut SessionFlags)) -> Result<SessionFlags, String> {
-        let mut flags = lock(&self.flags);
-        let mut next = flags.clone();
+    pub fn update(&self, f: impl FnOnce(&mut SessionFlags)) -> Result<(), String> {
+        self.apply(&mut lock(&self.inner), f)
+    }
+
+    /// An action that stops lanes (`which`, for `why`): their intents are bumped, then
+    /// `edit` is applied and written as by [`FlagStore::update`], all in one hold of the flag
+    /// lock, so a launch of one of them in flight goes stale. The bump stands even if the
+    /// write fails.
+    pub(crate) fn stop_lanes(
+        &self,
+        which: Lanes,
+        why: Why,
+        edit: impl FnOnce(&mut SessionFlags),
+    ) -> Result<(), String> {
+        let mut inner = lock(&self.inner);
+        bump(&inner.lanes, which, why);
+        self.apply(&mut inner, edit)
+    }
+
+    /// Bump every lane intent without a file write (shutdown: the flags stay for the next
+    /// start).
+    pub(crate) fn bump_all(&self, why: Why) {
+        bump(&lock(&self.inner).lanes, Lanes::All, why);
+    }
+
+    /// A launch's checked write. Under the flag lock, the lane must not have been bumped
+    /// since `epoch` was read and `still()` must hold; then `write` is applied, the file is
+    /// written, and `after` runs, still under the flag lock (it may take the map lock: the
+    /// lock order is flags, then map). Otherwise nothing is written, nothing runs, and the
+    /// reason comes back. A failed file write is an `Err`, with `after` not run.
+    pub(crate) fn update_checked(
+        &self,
+        epoch: &Epoch,
+        still: impl FnOnce() -> bool,
+        write: impl FnOnce(&mut SessionFlags),
+        after: impl FnOnce(),
+    ) -> Result<Checked, String> {
+        let mut inner = lock(&self.inner);
+        if let Some(why) = epoch.stale() {
+            return Ok(Checked::Stale(Stop::Actor(why)));
+        }
+        if !still() {
+            return Ok(Checked::Stale(Stop::Generation));
+        }
+        self.apply(&mut inner, write)?;
+        after();
+        Ok(Checked::Written)
+    }
+
+    /// The one write path, under the flag lock (`inner`): apply `f` to a copy of the flags,
+    /// write the copy to the file and, once written, keep it in memory.
+    fn apply(
+        &self,
+        inner: &mut FlagsInner,
+        f: impl FnOnce(&mut SessionFlags),
+    ) -> Result<(), String> {
+        let mut next = inner.flags.clone();
         f(&mut next);
         next.version = VERSION;
         let text = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
@@ -251,8 +472,8 @@ impl FlagStore {
             keitora_tasks::write_atomic(&self.path, text.as_bytes())
         };
         write().map_err(|e| format!("writing {}: {e}", self.path.display()))?;
-        *flags = next.clone();
-        Ok(next)
+        inner.flags = next;
+        Ok(())
     }
 }
 
@@ -546,5 +767,518 @@ mod tests {
             .update(|f| f.set("proj", "alpha", Flag::default()))
             .is_err());
         assert!(!store.flags().knows("proj", "alpha"));
+    }
+
+    fn live() -> Flag {
+        Flag {
+            live: true,
+            terminated: false,
+        }
+    }
+
+    fn has_lane(store: &FlagStore, key: &str, wt: &str) -> bool {
+        lock(&store.inner)
+            .lanes
+            .contains_key(&(key.to_string(), wt.to_string()))
+    }
+
+    #[test]
+    fn why_reads_in_the_past_tense() {
+        let all = [
+            (Why::Terminate, "terminated"),
+            (Why::StopAll, "stopped"),
+            (Why::Release, "released"),
+            (Why::Quit, "quit"),
+            (Why::Shutdown, "shut down"),
+        ];
+        for (why, text) in all {
+            assert_eq!(why.text(), text);
+            assert_eq!(why.to_string(), text);
+            assert_eq!(Why::from_u8(why as u8), why);
+        }
+    }
+
+    #[test]
+    fn read_lane_returns_the_flag_and_launch_and_a_fresh_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        store
+            .update(|f| {
+                f.set("proj", "alpha", live());
+                f.set_launch("proj", "alpha", Some(SavedLaunch::Shell));
+            })
+            .unwrap();
+        assert!(!has_lane(&store, "proj", "alpha"), "no entry until read");
+        let first = store.read_lane("proj", "alpha");
+        assert_eq!(first.flag, live());
+        assert_eq!(first.launch, Some(SavedLaunch::Shell));
+        assert_eq!(first.epoch.seen, 0);
+        assert_eq!(first.epoch.stale(), None);
+        let again = store.read_lane("proj", "alpha");
+        assert!(
+            Arc::ptr_eq(&first.epoch.cell, &again.epoch.cell),
+            "same cell"
+        );
+        assert_eq!(again.epoch.seen, 0);
+        // A lane with no flags reads as none set, and still gets an epoch.
+        let unknown = store.read_lane("proj", "bravo");
+        assert_eq!(unknown.flag, Flag::default());
+        assert_eq!(unknown.launch, None);
+        assert_eq!(unknown.epoch.stale(), None);
+    }
+
+    #[test]
+    fn epochs_are_never_written_to_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        store.update(|f| f.set("proj", "alpha", live())).unwrap();
+        let before = std::fs::read_to_string(store.path()).unwrap();
+        store.read_lane("proj", "alpha");
+        store
+            .stop_lanes(Lanes::One("proj", "alpha"), Why::Release, |_| {})
+            .unwrap();
+        let after = std::fs::read_to_string(store.path()).unwrap();
+        assert_eq!(after, before, "a bump changes no byte of the file");
+        assert!(
+            !after.contains("epoch") && !after.contains("why"),
+            "{after}"
+        );
+        // A new store over the same file starts every lane at 0.
+        let (again, _) = FlagStore::open(dir.path());
+        let read = again.read_lane("proj", "alpha");
+        assert_eq!(read.epoch.seen, 0);
+        assert_eq!(read.flag, live());
+    }
+
+    #[test]
+    fn a_stop_makes_an_earlier_read_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        let before = store.read_lane("proj", "alpha");
+        store
+            .stop_lanes(Lanes::One("proj", "alpha"), Why::Terminate, |f| {
+                f.set(
+                    "proj",
+                    "alpha",
+                    Flag {
+                        live: false,
+                        terminated: true,
+                    },
+                );
+            })
+            .unwrap();
+        assert_eq!(before.epoch.stale(), Some(Why::Terminate));
+        let after = store.read_lane("proj", "alpha");
+        assert!(after.flag.terminated, "the bump's write landed with it");
+        assert_eq!(after.epoch.seen, 1);
+        assert_eq!(after.epoch.stale(), None, "read after the bump");
+        store
+            .stop_lanes(Lanes::One("proj", "alpha"), Why::Release, |_| {})
+            .unwrap();
+        assert_eq!(
+            before.epoch.stale(),
+            Some(Why::Release),
+            "the latest reason"
+        );
+        assert_eq!(after.epoch.stale(), Some(Why::Release));
+        // update ignores the intents.
+        store.update(|f| f.set("proj", "alpha", live())).unwrap();
+        assert_eq!(store.read_lane("proj", "alpha").epoch.seen, 2);
+    }
+
+    #[test]
+    fn project_and_all_bumps_touch_only_lanes_with_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        let alpha = store.read_lane("proj", "alpha");
+        let bravo = store.read_lane("proj", "bravo");
+        let other = store.read_lane("other-proj", "alpha");
+        store
+            .stop_lanes(Lanes::One("proj", "charlie"), Why::Terminate, |_| {})
+            .unwrap();
+        store
+            .stop_lanes(Lanes::Project("proj"), Why::Release, |_| {})
+            .unwrap();
+        assert_eq!(alpha.epoch.stale(), Some(Why::Release));
+        assert_eq!(bravo.epoch.stale(), Some(Why::Release));
+        assert_eq!(other.epoch.stale(), None, "another project is untouched");
+        assert!(!has_lane(&store, "proj", "charlie"), "no entry is made");
+        store.stop_lanes(Lanes::All, Why::StopAll, |_| {}).unwrap();
+        assert_eq!(alpha.epoch.stale(), Some(Why::StopAll));
+        assert_eq!(other.epoch.stale(), Some(Why::StopAll));
+        assert!(!has_lane(&store, "proj", "charlie"));
+        let charlie = store.read_lane("proj", "charlie");
+        assert_eq!(charlie.epoch.seen, 0, "a lane never bumped starts at 0");
+        assert_eq!(store.read_lane("proj", "alpha").epoch.seen, 2);
+    }
+
+    #[test]
+    fn the_store_bump_all_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        store.update(|f| f.set("proj", "alpha", live())).unwrap();
+        let alpha = store.read_lane("proj", "alpha");
+        let bravo = store.read_lane("proj", "bravo");
+        let meta = std::fs::metadata(store.path()).unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        let flags = store.flags();
+        store.bump_all(Why::Shutdown);
+        assert_eq!(alpha.epoch.stale(), Some(Why::Shutdown));
+        assert_eq!(bravo.epoch.stale(), Some(Why::Shutdown));
+        let now = std::fs::metadata(store.path()).unwrap();
+        assert_eq!(now.modified().unwrap(), meta.modified().unwrap());
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), text);
+        assert_eq!(store.flags(), flags, "the flags stay for the next start");
+    }
+
+    #[test]
+    fn a_bump_stands_when_the_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // The store's folder is a file: nothing can be written under it.
+        let home = dir.path().join("herdr");
+        std::fs::write(&home, "a file").unwrap();
+        let (store, _) = FlagStore::open(&home);
+        let read = store.read_lane("proj", "alpha");
+        let wrote = store.stop_lanes(Lanes::One("proj", "alpha"), Why::Terminate, |f| {
+            f.set(
+                "proj",
+                "alpha",
+                Flag {
+                    live: false,
+                    terminated: true,
+                },
+            );
+        });
+        assert!(wrote.is_err());
+        assert_eq!(read.epoch.stale(), Some(Why::Terminate), "the bump stands");
+        assert!(!store.flags().knows("proj", "alpha"), "the write does not");
+    }
+
+    #[test]
+    fn a_checked_write_lands_and_runs_after_under_the_flag_lock() {
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        let store = Arc::new(store);
+        let read = store.read_lane("proj", "alpha");
+        let after_done = Arc::new(AtomicBool::new(false));
+        let mut reader = None;
+        let got = store
+            .update_checked(
+                &read.epoch,
+                || true,
+                |f| {
+                    f.set("proj", "alpha", live());
+                    f.set_pane("proj", "alpha", Some(saved("p1", 4)));
+                },
+                || {
+                    assert!(store.inner.try_lock().is_err(), "the flag lock is held");
+                    // Another thread's read waits until `after` has returned.
+                    let (store, done) = (Arc::clone(&store), Arc::clone(&after_done));
+                    reader = Some(std::thread::spawn(move || {
+                        let flags = store.flags();
+                        (done.load(Ordering::SeqCst), flags)
+                    }));
+                    after_done.store(true, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+        assert_eq!(got, Checked::Written);
+        let (saw_done, flags) = reader.unwrap().join().unwrap();
+        assert!(saw_done, "the concurrent read blocked until after returned");
+        assert!(flags.get("proj", "alpha").live);
+        let file = store.load().unwrap();
+        assert!(file.get("proj", "alpha").live, "the file is written");
+        assert_eq!(file.pane("proj", "alpha"), Some(&saved("p1", 4)));
+    }
+
+    #[test]
+    fn a_stale_epoch_writes_nothing_and_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        store.update(|f| f.set("proj", "alpha", live())).unwrap();
+        let read = store.read_lane("proj", "alpha");
+        store
+            .stop_lanes(Lanes::One("proj", "alpha"), Why::Terminate, |f| {
+                f.set(
+                    "proj",
+                    "alpha",
+                    Flag {
+                        live: false,
+                        terminated: true,
+                    },
+                );
+            })
+            .unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        let (mut still, mut wrote, mut after) = (false, false, false);
+        let got = store
+            .update_checked(
+                &read.epoch,
+                || {
+                    still = true;
+                    true
+                },
+                |f| {
+                    wrote = true;
+                    f.set("proj", "alpha", live());
+                },
+                || after = true,
+            )
+            .unwrap();
+        assert_eq!(got, Checked::Stale(Stop::Actor(Why::Terminate)));
+        assert!(
+            !still && !wrote && !after,
+            "nothing runs past the epoch check"
+        );
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), text);
+        assert!(store.get("proj", "alpha").terminated);
+    }
+
+    #[test]
+    fn a_moved_generation_writes_nothing_and_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        let read = store.read_lane("proj", "alpha");
+        let (mut wrote, mut after) = (false, false);
+        let got = store
+            .update_checked(
+                &read.epoch,
+                || false,
+                |f| {
+                    wrote = true;
+                    f.set("proj", "alpha", live());
+                },
+                || after = true,
+            )
+            .unwrap();
+        assert_eq!(got, Checked::Stale(Stop::Generation));
+        assert!(!wrote && !after);
+        assert!(!store.flags().knows("proj", "alpha"));
+        assert!(!store.path().exists(), "no file was written");
+    }
+
+    #[test]
+    fn a_checked_write_that_fails_to_write_runs_no_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("herdr");
+        std::fs::write(&home, "a file").unwrap();
+        let (store, _) = FlagStore::open(&home);
+        let read = store.read_lane("proj", "alpha");
+        let mut after = false;
+        let got = store.update_checked(
+            &read.epoch,
+            || true,
+            |f| f.set("proj", "alpha", live()),
+            || after = true,
+        );
+        assert!(got.is_err());
+        assert!(!after);
+        assert!(!store.flags().knows("proj", "alpha"));
+    }
+
+    fn terminate(store: &FlagStore) {
+        store
+            .stop_lanes(Lanes::One("proj", "alpha"), Why::Terminate, |f| {
+                f.set(
+                    "proj",
+                    "alpha",
+                    Flag {
+                        live: false,
+                        terminated: true,
+                    },
+                );
+            })
+            .unwrap();
+    }
+
+    fn commit(store: &FlagStore, epoch: &Epoch, write: impl FnOnce()) -> Checked {
+        store
+            .update_checked(
+                epoch,
+                || true,
+                |f| {
+                    write();
+                    f.set("proj", "alpha", live());
+                    f.set_pane("proj", "alpha", Some(saved("p1", 1)));
+                },
+                || {},
+            )
+            .unwrap()
+    }
+
+    /// An actor already inside its write when a commit arrives: the commit sees its bump.
+    #[test]
+    fn an_actor_inside_its_write_makes_a_racing_commit_stale() {
+        use std::sync::mpsc::channel;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        let store = Arc::new(store);
+        store.update(|f| f.set("proj", "alpha", live())).unwrap();
+        let read = store.read_lane("proj", "alpha");
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel::<()>();
+        let actor = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                store
+                    .stop_lanes(Lanes::One("proj", "alpha"), Why::Terminate, |f| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        f.set(
+                            "proj",
+                            "alpha",
+                            Flag {
+                                live: false,
+                                terminated: true,
+                            },
+                        );
+                    })
+                    .unwrap();
+            })
+        };
+        entered.recv().unwrap();
+        let committer = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || commit(&store, &read.epoch, || {}))
+        };
+        release.send(()).unwrap();
+        actor.join().unwrap();
+        let got = committer.join().unwrap();
+        assert_eq!(got, Checked::Stale(Stop::Actor(Why::Terminate)));
+        let file = store.load().unwrap();
+        assert_eq!(
+            file.get("proj", "alpha"),
+            Flag {
+                live: false,
+                terminated: true
+            }
+        );
+        assert_eq!(file.pane("proj", "alpha"), None);
+        assert_eq!(file, store.flags());
+    }
+
+    /// A commit already inside its write when an actor arrives: the commit lands whole,
+    /// then the actor's write lands over it.
+    #[test]
+    fn a_commit_inside_its_write_lands_before_a_racing_actor() {
+        use std::sync::mpsc::channel;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        let store = Arc::new(store);
+        let read = store.read_lane("proj", "alpha");
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel::<()>();
+        let committer = {
+            let store = Arc::clone(&store);
+            let epoch = read.epoch.clone();
+            std::thread::spawn(move || {
+                commit(&store, &epoch, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+            })
+        };
+        entered.recv().unwrap();
+        let actor = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || terminate(&store))
+        };
+        release.send(()).unwrap();
+        assert_eq!(committer.join().unwrap(), Checked::Written);
+        actor.join().unwrap();
+        assert_eq!(read.epoch.stale(), Some(Why::Terminate), "bumped after");
+        let file = store.load().unwrap();
+        assert!(file.get("proj", "alpha").terminated);
+        assert!(!file.get("proj", "alpha").live, "the actor's write is last");
+        assert_eq!(file.pane("proj", "alpha"), None);
+        assert_eq!(file, store.flags());
+    }
+
+    /// Started together, either order may win, but never a commit in between an actor's
+    /// bump and its write: the lane always ends not live.
+    #[test]
+    fn an_actor_and_a_commit_started_together_never_interleave() {
+        use std::sync::Barrier;
+        for _ in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, _) = FlagStore::open(dir.path());
+            let store = Arc::new(store);
+            let read = store.read_lane("proj", "alpha");
+            let start = Arc::new(Barrier::new(2));
+            let committer = {
+                let (store, start) = (Arc::clone(&store), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    commit(&store, &read.epoch, || {})
+                })
+            };
+            let actor = {
+                let (store, start) = (Arc::clone(&store), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    terminate(&store);
+                })
+            };
+            let got = committer.join().unwrap();
+            actor.join().unwrap();
+            assert!(
+                matches!(
+                    got,
+                    Checked::Written | Checked::Stale(Stop::Actor(Why::Terminate))
+                ),
+                "{got:?}"
+            );
+            let flags = store.flags();
+            assert!(flags.get("proj", "alpha").terminated);
+            assert!(!flags.get("proj", "alpha").live, "{got:?}");
+            assert_eq!(flags.pane("proj", "alpha"), None);
+        }
+    }
+
+    /// A lane's flag, saved launch and epoch always come from the same write.
+    #[test]
+    fn read_lane_is_one_consistent_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = FlagStore::open(dir.path());
+        let store = Arc::new(store);
+        store.read_lane("proj", "alpha");
+        let writer = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                for n in 1..=60u64 {
+                    store
+                        .stop_lanes(Lanes::One("proj", "alpha"), Why::Release, |f| {
+                            let odd = n % 2 == 1;
+                            f.set(
+                                "proj",
+                                "alpha",
+                                Flag {
+                                    live: odd,
+                                    terminated: false,
+                                },
+                            );
+                            f.set_launch("proj", "alpha", odd.then_some(SavedLaunch::Shell));
+                        })
+                        .unwrap();
+                }
+            })
+        };
+        loop {
+            let done = writer.is_finished();
+            let read = store.read_lane("proj", "alpha");
+            let odd = read.epoch.seen % 2 == 1;
+            assert_eq!(read.flag.live, odd, "flag and epoch from one write");
+            assert_eq!(
+                read.launch.is_some(),
+                odd,
+                "launch and epoch from one write"
+            );
+            if done {
+                break;
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(store.read_lane("proj", "alpha").epoch.seen, 60);
     }
 }

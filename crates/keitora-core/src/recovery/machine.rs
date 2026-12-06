@@ -197,8 +197,7 @@ pub enum Event {
     /// Answer to [`Command::Reconcile`].
     ReconcileDone(Result<ReconcileOutcome, String>),
     /// Answer to [`Command::Resume`], carrying its `attempt` back.
-    /// `load_related`: the resume timed out or its agent exited early (the
-    /// machine is likely overloaded).
+    /// `load_related`: the resume timed out (the machine is likely overloaded).
     ResumeResult {
         key: SessionKey,
         generation: Generation,
@@ -218,6 +217,11 @@ pub enum Event {
     UserFocus(SessionKey),
     /// "Start fresh conversation" on a recovering or suspended pane.
     UserStartFresh(SessionKey),
+    /// The person launched the session themselves (a launch, restart or move
+    /// that committed): a queued or suspended entry for it leaves the queue, and
+    /// it counts as settled whether or not recovery owed it. A resume already in
+    /// flight for it is left alone.
+    UserTook(SessionKey),
     /// The session was killed or its worktree removed.
     Cancel(SessionKey),
     /// The project was removed.
@@ -676,6 +680,7 @@ impl RecoveryMachine {
             Event::DriverFault => self.pause(PauseReason::Internal),
             Event::UserFocus(k) => self.promote(k, false, now),
             Event::UserStartFresh(k) => self.promote(k, true, now),
+            Event::UserTook(k) => self.user_took(k, now),
             Event::Cancel(k) => self.cancel_key(&k, now),
             Event::CancelProject(project) => {
                 let keys: Vec<SessionKey> = self
@@ -972,7 +977,8 @@ impl RecoveryMachine {
         }
     }
 
-    /// Order: mid-turn at death first, then most recently busy, then by name.
+    /// Order: mid-turn at death first, then most recently busy, then the order
+    /// `to_resume` gave (the caller puts the active project first).
     fn build_queue(&mut self, to_resume: Vec<SessionKey>) {
         let cancelled = std::mem::take(&mut self.cancelled_keys);
         let mut entries: Vec<QueueEntry> = to_resume
@@ -991,13 +997,11 @@ impl RecoveryMachine {
             })
             .collect();
         let recency = &self.last_busy_at_death;
+        // A stable sort: ties keep their input order.
         entries.sort_by(|a, b| {
             b.busy_at_death
                 .cmp(&a.busy_at_death)
                 .then_with(|| recency.get(&b.key).cmp(&recency.get(&a.key)))
-                .then_with(|| {
-                    (&a.key.project, &a.key.worktree).cmp(&(&b.key.project, &b.key.worktree))
-                })
         });
         self.queue = entries;
         self.inflight.clear();
@@ -1186,8 +1190,8 @@ impl RecoveryMachine {
             }
         }
         self.inflight.remove(&key);
-        // A timeout or an early exit means the machine is struggling: one at a
-        // time for the rest of the episode.
+        // A timeout means the machine is struggling: one at a time for the rest
+        // of the episode.
         if load_related && self.resume_cap > 1 {
             self.resume_cap = 1;
         }
@@ -1307,6 +1311,25 @@ impl RecoveryMachine {
             self.enter_resuming("resume requested for a session", now);
         }
         self.pump(now);
+    }
+
+    /// The person launched `k`: drop a queued or suspended entry for it (counted
+    /// like an `AlreadyRunning` outcome: out of the total, settled), and settle
+    /// the key even when recovery never owed it. A key in flight is left to its
+    /// own resume, whose claim loses to the launch. While resuming the queue is
+    /// pumped, so removing the last entry ends the run.
+    fn user_took(&mut self, k: SessionKey, now: Instant) {
+        if let Some(idx) = self.queue.iter().position(|e| e.key == k) {
+            if self.queue[idx].state == EntryState::Resuming {
+                return;
+            }
+            self.queue.remove(idx);
+            self.stats.total = self.stats.total.saturating_sub(1);
+        }
+        self.settled.insert(k);
+        if self.phase == Phase::Resuming {
+            self.pump(now);
+        }
     }
 
     /// Kill / worktree removal: drop the entry (or discard the in-flight result).
@@ -1570,6 +1593,15 @@ impl RecoveryMachine {
     /// The keys whose resume succeeded since the episode began.
     pub fn settled(&self) -> &HashSet<SessionKey> {
         &self.settled
+    }
+
+    /// The keys still waiting for a resume: queued or suspended, not in flight.
+    pub fn queued(&self) -> HashSet<SessionKey> {
+        self.queue
+            .iter()
+            .filter(|e| matches!(e.state, EntryState::Queued | EntryState::Suspended))
+            .map(|e| e.key.clone())
+            .collect()
     }
 
     /// The `daemon://recovery` payload; every call takes the next `seq`.
@@ -2030,7 +2062,7 @@ mod tests {
         assert_eq!(p.sustain, Duration::from_secs(60));
         assert_eq!(p.headroom_cap, Duration::from_secs(600));
         assert_eq!(p.stagger, Duration::from_secs(5));
-        assert_eq!(p.resume_concurrency, 3);
+        assert_eq!(p.resume_concurrency, 6);
         assert_eq!(
             p.backoff,
             vec![
@@ -2219,7 +2251,7 @@ mod tests {
         to_resume: Vec<SessionKey>,
         failing: HashSet<SessionKey>,
         /// Keys whose resume reports a load-related outcome (a timeout when
-        /// also failing, an early-exit fallback otherwise).
+        /// also failing, a load-related success otherwise).
         load: HashSet<SessionKey>,
         /// Keys the user already started again (their resume does nothing).
         running: HashSet<SessionKey>,
@@ -2237,7 +2269,10 @@ mod tests {
 
     impl Sim {
         fn new() -> Self {
-            Self::with(RecoveryParams::default())
+            Self::with(RecoveryParams {
+                resume_concurrency: 3,
+                ..RecoveryParams::default()
+            })
         }
 
         fn with(p: RecoveryParams) -> Self {
@@ -2970,7 +3005,7 @@ mod tests {
     // -- resuming / stagger / ordering
 
     #[test]
-    fn queue_order_busy_first_then_most_recent_then_name() {
+    fn queue_order_busy_first_then_most_recent_then_input_order() {
         let mut s = Sim::new();
         let obs = |busy: &[&str]| {
             Event::Observed(
@@ -2989,23 +3024,23 @@ mod tests {
         s.at(20);
         s.auto_resume = false;
         s.to_resume = vec![
-            key("o", "z"),
-            key("p", "a"),
             key("p", "b"),
+            key("p", "a"),
             key("p", "c"),
+            key("o", "z"),
             key("p", "d"),
         ];
         s.kill();
         s.settle();
-        // d was busy at death; c was busy most recently; then by name.
+        // d was busy at death; c was busy most recently; then the order given.
         assert_eq!(
             queue_keys(&s.m),
             vec![
                 key("p", "d"),
                 key("p", "c"),
-                key("o", "z"),
+                key("p", "b"),
                 key("p", "a"),
-                key("p", "b")
+                key("o", "z"),
             ]
         );
         assert_eq!(
@@ -3194,7 +3229,7 @@ mod tests {
         assert_eq!(s.m.phase, Phase::Healthy);
         assert_eq!(s.m.resume_cap, 3);
 
-        // An early-exit fallback succeeds but counts as load-related.
+        // A load-related outcome that still came back drops the cap too.
         let mut s = Sim::new();
         s.auto_resume = false;
         s.to_resume = keys(&["a", "b", "c", "d"]);
@@ -3214,6 +3249,38 @@ mod tests {
         s.finish_key(&key("p", "a"));
         assert_eq!(s.m.resume_cap, 3);
         assert_eq!(s.m.stats.failed, 1);
+    }
+
+    #[test]
+    fn a_fallen_back_resume_keeps_the_cap_and_one_that_did_not_start_drops_it() {
+        // The runner reports a fallback (a weaker decision that came up) as not
+        // load-related: the cap stays and no stagger follows.
+        let mut s = Sim::new();
+        s.auto_resume = false;
+        s.to_resume = keys(&["a", "b", "c", "d"]);
+        s.boot_live();
+        let (k, generation, attempt) = s.pending.pop_front().unwrap();
+        s.feed(Event::ResumeResult {
+            key: k,
+            generation,
+            attempt,
+            outcome: ResumeOutcomeKind::StartedFresh,
+            load_related: false,
+        });
+        assert_eq!(s.m.resume_cap, 3);
+        assert!(s.m.stagger_until.is_none());
+        assert_eq!(s.m.settled(), &set(&["a"]));
+
+        // An agent that did not start is reported failed and load-related.
+        let (k, generation, attempt) = s.pending.pop_front().unwrap();
+        s.feed(Event::ResumeResult {
+            key: k,
+            generation,
+            attempt,
+            outcome: ResumeOutcomeKind::Failed("claude did not start".into()),
+            load_related: true,
+        });
+        assert_eq!(s.m.resume_cap, 1);
     }
 
     #[test]
@@ -4270,6 +4337,7 @@ mod tests {
     fn death_with_three_in_flight_accounts_for_all_of_them() {
         let mut s = Sim::with(RecoveryParams {
             breaker_deaths: 10,
+            resume_concurrency: 3,
             ..RecoveryParams::default()
         });
         s.auto_resume = false;
@@ -4566,5 +4634,271 @@ mod tests {
         s.boot_live();
         assert!(s.feed(Event::Shutdown).is_empty());
         assert_eq!(s.m.phase, Phase::Resuming);
+    }
+
+    // -- a lane the person launched
+
+    fn took(name: &str) -> Event {
+        Event::UserTook(key("p", name))
+    }
+
+    fn all_resumed(s: &Sim) -> Vec<SessionKey> {
+        let cmds: Vec<Command> = s.log.iter().map(|(_, c)| c.clone()).collect();
+        resumes(&cmds)
+    }
+
+    #[test]
+    fn user_took_a_queued_key_drops_it_and_no_later_fill_starts_it() {
+        let mut s = Sim::with(serial());
+        s.auto_resume = false;
+        s.to_resume = keys(&["a", "b", "c"]);
+        s.boot_live();
+        assert_eq!(s.m.queued(), set(&["b", "c"]), "queued, not in flight");
+        let c = s.feed(took("b"));
+        assert!(resumes(&c).is_empty(), "a still holds the only slot");
+        assert_eq!(queue_keys(&s.m), keys(&["a", "c"]));
+        assert_eq!(s.m.queued(), set(&["c"]));
+        assert!(s.m.settled().contains(&key("p", "b")));
+        // Accounted as an `AlreadyRunning` outcome: out of the total.
+        assert_eq!(s.m.snapshot().total, 2);
+        assert_eq!(resumes(&s.finish_pending()), keys(&["c"]));
+        let c = s.finish_pending();
+        assert_eq!(s.m.phase, Phase::Healthy);
+        assert_eq!(all_resumed(&s), keys(&["a", "c"]));
+        assert_eq!(s.m.settled(), &set(&["a", "b", "c"]));
+        assert_eq!(
+            timings(&c),
+            vec![Command::RecordTiming {
+                sustain_ms: 0,
+                resume_ms: 0,
+                sessions: 2,
+                failed: 0,
+                final_cap: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn user_took_a_budget_suspended_key_and_a_reset_requeued_one() {
+        let mut s = death_after_four();
+        s.auto_resume = true;
+        s.settle();
+        assert_eq!(s.m.phase, Phase::Healthy);
+        assert_eq!(s.m.suspended_count(), 8);
+        let w05 = twelve()[5].clone();
+        let w06 = twelve()[6].clone();
+        // Healthy with budget-suspended leftovers: the entry goes, nothing runs.
+        let c = s.feed(Event::UserTook(w05.clone()));
+        assert!(records(&c).is_empty() && resumes(&c).is_empty(), "{c:?}");
+        assert_eq!(s.m.suspended_count(), 7);
+        assert!(!queue_keys(&s.m).contains(&w05));
+        assert!(s.m.settled().contains(&w05));
+        assert_eq!(s.m.queued().len(), 7, "suspended entries count as queued");
+        // The healthy reset re-queues the other seven; one starts at once.
+        s.now = s.m.next_deadline().unwrap();
+        s.auto_resume = false;
+        s.feed(Event::TimerFired);
+        assert_eq!(s.m.phase, Phase::Resuming);
+        assert_eq!(s.m.snapshot().total, 7);
+        assert!(s.m.queued().contains(&w06));
+        s.feed(Event::UserTook(w06.clone()));
+        assert!(!queue_keys(&s.m).contains(&w06));
+        assert_eq!(s.m.snapshot().total, 6);
+        s.auto_resume = true;
+        s.finish_all_pending();
+        s.settle();
+        assert_eq!(s.m.phase, Phase::Healthy);
+        let resumed = all_resumed(&s);
+        assert!(
+            !resumed.contains(&w05) && !resumed.contains(&w06),
+            "{resumed:?}"
+        );
+        assert!(s.m.queue.is_empty());
+    }
+
+    #[test]
+    fn user_took_a_gate_suspended_key_while_waiting_for_memory() {
+        let mut s = gate_fails_after_first();
+        assert_eq!(s.m.phase, Phase::AwaitHeadroom);
+        let c = s.feed(took("c"));
+        assert!(records(&c).is_empty(), "{c:?}");
+        assert_eq!(s.m.phase, Phase::AwaitHeadroom);
+        assert_eq!(queue_keys(&s.m), keys(&["b"]));
+        assert_eq!(s.m.queued(), set(&["b"]));
+        assert!(s.m.settled().contains(&key("p", "c")));
+    }
+
+    #[test]
+    fn user_took_a_key_recovery_never_owed_settles_it() {
+        let mut s = Sim::with(serial());
+        s.auto_resume = false;
+        s.to_resume = keys(&["a", "b"]);
+        s.boot_live();
+        s.feed(took("zz"));
+        assert!(s.m.settled().contains(&key("p", "zz")));
+        assert_eq!(queue_keys(&s.m), keys(&["a", "b"]));
+        assert_eq!(s.m.snapshot().total, 2, "nothing owed was dropped");
+        assert_eq!(s.m.phase, Phase::Resuming);
+
+        // Healthy with nothing queued: only the settled set moves.
+        let mut s = Sim::new();
+        let c = s.feed(took("a"));
+        assert_eq!(c, vec![Command::EmitRecovery]);
+        assert_eq!(s.m.settled(), &set(&["a"]));
+    }
+
+    #[test]
+    fn user_took_an_in_flight_key_leaves_its_resume_alone() {
+        let mut s = Sim::with(serial());
+        s.auto_resume = false;
+        s.to_resume = keys(&["a", "b"]);
+        s.boot_live();
+        let c = s.feed(took("a"));
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(s.m.inflight(), &set(&["a"]));
+        assert!(!s.m.settled().contains(&key("p", "a")));
+        assert_eq!(s.m.snapshot().total, 2);
+        // Its own result still lands and counts.
+        assert_eq!(resumes(&s.finish_pending()), keys(&["b"]));
+        assert_eq!(s.m.stats.resumed, 1);
+        assert!(s.m.settled().contains(&key("p", "a")));
+    }
+
+    #[test]
+    fn user_took_the_last_entry_ends_the_run_healthy() {
+        let mut s = Sim::with(serial());
+        s.auto_resume = false;
+        s.to_resume = keys(&["a", "b"]);
+        s.feed(Event::TransferLock(key("p", "b"), true));
+        s.kill();
+        s.settle();
+        s.finish_pending();
+        assert_eq!(s.m.phase, Phase::Resuming, "b waits for the transfer");
+        let c = s.feed(took("b"));
+        assert_eq!(records(&c), vec![(Phase::Resuming, Phase::Healthy)]);
+        assert_eq!(
+            notifies(&c),
+            vec![NotifyKind::Done {
+                resumed: 1,
+                mid_turn: 0,
+                failed: 0,
+                suspended: 0
+            }]
+        );
+        let t = timings(&c);
+        assert!(
+            matches!(
+                t.as_slice(),
+                [Command::RecordTiming {
+                    sessions: 1,
+                    failed: 0,
+                    final_cap: 1,
+                    ..
+                }]
+            ),
+            "{t:?}"
+        );
+        assert_eq!(s.m.settled(), &set(&["a", "b"]));
+        assert!(s.m.queued().is_empty());
+
+        // With another resume in flight the run waits for its result.
+        let mut s = Sim::new();
+        s.auto_resume = false;
+        s.to_resume = keys(&["a", "b", "c", "d"]);
+        s.boot_live();
+        let c = s.feed(took("d"));
+        assert!(records(&c).is_empty(), "{c:?}");
+        s.finish_all_pending();
+        assert_eq!(s.m.phase, Phase::Healthy);
+        assert_eq!(all_resumed(&s), keys(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn user_took_while_down_or_restarting_only_settles() {
+        // A second death in the window waits out a backoff in `Down`.
+        let mut s = Sim::new();
+        s.kill();
+        s.settle();
+        s.at(s.secs() + 1);
+        s.kill();
+        assert_eq!(s.m.phase, Phase::Down);
+        let c = s.feed(took("a"));
+        assert!(records(&c).is_empty(), "{c:?}");
+        assert_eq!(s.m.phase, Phase::Down);
+        assert_eq!(s.m.settled(), &set(&["a"]));
+        assert!(s.m.queue.is_empty());
+
+        // A restart nobody answered yet.
+        let mut s = Sim::new();
+        s.answer_starts = false;
+        s.feed(Event::UserRestart {
+            generation: Generation(2),
+        });
+        assert_eq!(s.m.phase, Phase::Restarting);
+        let c = s.feed(took("a"));
+        assert!(records(&c).is_empty() && !has_start(&c), "{c:?}");
+        assert_eq!(s.m.phase, Phase::Restarting);
+        assert_eq!(s.m.settled(), &set(&["a"]));
+    }
+
+    #[test]
+    fn queued_holds_queued_and_suspended_entries_only() {
+        let mut s = Sim::with(serial());
+        s.auto_resume = false;
+        s.to_resume = keys(&["a", "b", "c"]);
+        s.boot_live();
+        s.m.queue[2].state = EntryState::Suspended;
+        s.m.queue[2].cause = Some(SuspendCause::Budget);
+        assert_eq!(s.m.inflight(), &set(&["a"]));
+        assert_eq!(s.m.queued(), set(&["b", "c"]));
+        assert!(Sim::new().m.queued().is_empty());
+    }
+
+    #[test]
+    fn queue_keeps_input_order_within_a_busy_tier() {
+        let mut s = Sim::new();
+        // `act` is the active project, supplied first; nothing was busy.
+        s.to_resume = vec![
+            key("act", "zz"),
+            key("act", "aa"),
+            key("b", "mm"),
+            key("a", "bb"),
+            key("a", "aa"),
+        ];
+        s.auto_resume = false;
+        s.kill();
+        s.settle();
+        assert_eq!(queue_keys(&s.m), s.to_resume);
+
+        // A busy key moves ahead of its tier; the rest keep the order given.
+        let mut s = Sim::new();
+        s.feed(Event::Observed(vec![
+            Observation {
+                key: key("a", "aa"),
+                busy: true,
+            },
+            Observation {
+                key: key("act", "zz"),
+                busy: false,
+            },
+        ]));
+        s.to_resume = vec![
+            key("act", "zz"),
+            key("act", "aa"),
+            key("b", "mm"),
+            key("a", "aa"),
+        ];
+        s.auto_resume = false;
+        s.kill();
+        s.settle();
+        assert_eq!(
+            queue_keys(&s.m),
+            vec![
+                key("a", "aa"),
+                key("act", "zz"),
+                key("act", "aa"),
+                key("b", "mm"),
+            ]
+        );
     }
 }

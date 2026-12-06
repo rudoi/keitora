@@ -18,6 +18,7 @@
 //! two app versions must not read as a gap, or they would loop.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use keitora_tasks::CliKind;
 use serde_json::{json, Value};
@@ -375,8 +376,16 @@ pub fn fill_antigravity_file(
     fill_agy_file(file, &env, bin, &mut Filled::default())
 }
 
+/// Serialises every read-merge-write of the global Antigravity trust and hooks files within
+/// this process, so concurrent launches cannot overwrite each other's entries. Each writer
+/// takes it separately around only its own read-merge-write, never nested, through
+/// [`crate::locks::lock`]: a writer that panicked while holding it left the files either
+/// untouched or atomically replaced, so a poisoned lock is taken over as is.
+pub(super) static AGY_FILES: Mutex<()> = Mutex::new(());
+
 /// Fill the global Antigravity hooks file (read, fill, atomic write when changed).
 fn fill_agy_file(file: &Path, env: &HookEnv, bin: Option<&str>, out: &mut Filled) -> FileWrite {
+    let _files = crate::locks::lock(&AGY_FILES);
     let Some(existing) = super::json::read_json_or_skip(file, "antigravity hooks") else {
         return FileWrite::Failed;
     };
@@ -423,6 +432,80 @@ mod tests {
             FileWrite::Unchanged
         );
         assert!(std::fs::read_to_string(&file).unwrap().contains(&bin));
+    }
+
+    /// An Antigravity-only fill environment over `dir`'s global files.
+    fn agy_env(dir: &Path) -> HookEnv {
+        HookEnv {
+            sources: KeitoraBinSources::default(),
+            agy: Some(AgyTargets {
+                hooks_file: dir.join("hooks.json"),
+                trust_file: dir.join("settings.json"),
+            }),
+            replace_gone: false,
+            windows: false,
+        }
+    }
+
+    fn trusted(file: &Path) -> Vec<String> {
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        doc["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_fills_for_different_worktrees_keep_both_entries() {
+        for round in 0..300 {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = agy_env(tmp.path());
+            let wts: Vec<PathBuf> = ["alpha", "bravo"]
+                .iter()
+                .map(|n| {
+                    let p = tmp.path().join(n);
+                    std::fs::create_dir_all(&p).unwrap();
+                    p
+                })
+                .collect();
+            let barrier = std::sync::Barrier::new(wts.len());
+            std::thread::scope(|s| {
+                for wt in &wts {
+                    s.spawn(|| {
+                        barrier.wait();
+                        fill_worktree_hooks(wt, CliKind::Antigravity, &env);
+                    });
+                }
+            });
+            let got = trusted(&tmp.path().join("settings.json"));
+            for wt in &wts {
+                let want = wt.to_string_lossy();
+                assert!(
+                    got.iter().any(|g| g == want.as_ref()),
+                    "round {round}: {want} lost from {got:?}"
+                );
+            }
+            let hooks = std::fs::read_to_string(tmp.path().join("hooks.json")).unwrap();
+            assert!(hooks.contains("keitora"), "round {round}: hooks entry lost");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_writer_does_not_wedge_the_lock() {
+        let died = std::thread::spawn(|| {
+            let _files = crate::locks::lock(&AGY_FILES);
+            panic!("writer died holding the lock");
+        })
+        .join();
+        assert!(died.is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("alpha");
+        std::fs::create_dir_all(&wt).unwrap();
+        let out = fill_worktree_hooks(&wt, CliKind::Antigravity, &agy_env(tmp.path()));
+        assert_eq!(out.agy_trust, FileWrite::Written);
+        assert_eq!(out.agy_hooks, FileWrite::Written);
     }
 
     fn bin_in(dir: &Path, name: &str) -> String {

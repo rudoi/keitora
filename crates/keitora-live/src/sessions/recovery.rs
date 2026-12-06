@@ -1,26 +1,31 @@
 //! Recovery of the home's own server: the shared recovery machine, run by the shared
 //! driver over [`Sessions`].
 //!
-//! The driver runs on its own thread. Everything it does to the server and the sessions
-//! ([`GpuiExecutor`], [`GpuiRunner`]) runs as a job on the session worker, so recovery's
-//! host calls are serialized with the user's session actions; the driver waits for each
-//! job's answer. No worker job ever waits on the driver: the session side only *sends* it
-//! events (through the non-blocking [`RecoveryHandle`]). Resumes run one at a time
-//! ([`ResumeDispatch::Inline`]), each on the driver thread through a worker job.
+//! The driver runs on its own thread. Its server start and reconcile ([`GpuiExecutor`]) run
+//! as jobs on the session worker, so they are serialized with the user's session actions;
+//! the driver waits for each job's answer. No worker job ever waits on the driver: the
+//! session side only *sends* it events (through the non-blocking [`RecoveryHandle`]).
+//! Resumes ([`GpuiRunner`]) run on their own threads ([`ResumeDispatch::Threads`]), up to
+//! the machine's cap at once, each calling [`Sessions::resume_one`] directly: a resume
+//! holds its lane's claim, so it never races a user launch of the same lane, and an action
+//! that stops a lane or a moved generation stops it at its next step.
 //!
 //! The machine's inputs come from [`Sessions`] (boot, a death, a user restart, a
-//! shutdown, a terminate), the backend (a project's removal, resume now, focus, start
-//! fresh) and the transfer holds. A gate ([`admit_user`], [`admit_session`]) over the view
-//! the driver publishes keeps user launches, restarts and pane closes from racing it.
+//! shutdown, a terminate, a user launch that took a lane), the backend (a project's
+//! removal, resume now, focus, start fresh) and the transfer holds. A gate
+//! ([`admit_user`], [`admit_session`]) over the view the driver publishes admits user
+//! launches and restarts while healthy or resuming, and pane closes for the sessions
+//! recovery is not about to resume.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use keitora_core::headroom::{Headroom, HeadroomSnapshot, SystemHeadroom};
 use keitora_core::locks::lock;
 use keitora_core::recovery::driver::{
-    Executor, GateView, RecoveryHandle, ResumeReport, ResumeRunner,
+    Executor, GateView, RecoveryHandle, ResumeDispatch, ResumeReport, ResumeRunner,
 };
 use keitora_core::recovery::machine::{Phase, RecoveryParams, ResumeMode};
 use keitora_core::recovery::payload::RecoveryPayload;
@@ -61,6 +66,13 @@ pub struct SessionTuning {
     pub(crate) hook_live: HookLive,
     /// Whether the sessions start held ([`super::hold`]); not by default.
     pub(crate) hold: bool,
+    /// How long a resume that lost its lane's claim waits for it to settle:
+    /// [`super::pane_io::LOST_CLAIM_WAIT`] by default (a test may shorten it).
+    pub(crate) lost_claim_wait: std::time::Duration,
+    /// Where the driver runs resumes: on their own threads by default, several at once. A
+    /// test that asserts the order across lanes runs them on the driver thread instead
+    /// ([`ResumeDispatch::Inline`]), so one resume ends before the next begins.
+    pub dispatch: ResumeDispatch,
 }
 
 /// A test's tuning: the production sources, the hook fill looking on the test's own host.
@@ -80,6 +92,8 @@ impl SessionTuning {
             live_launcher: Arc::new(Unlaunchable),
             hook_live: crate::hooks::LivePaths::lookup(host),
             hold: false,
+            lost_claim_wait: super::pane_io::LOST_CLAIM_WAIT,
+            dispatch: ResumeDispatch::Threads,
         }
     }
 }
@@ -91,6 +105,8 @@ pub(crate) struct Recovery {
     view: Arc<RwLock<GateView>>,
     /// As the driver emitted it.
     snapshot: Mutex<DaemonRecovery>,
+    /// The driver was told to stop ([`Recovery::close`]): it publishes nothing more.
+    closed: AtomicBool,
 }
 
 impl Recovery {
@@ -99,7 +115,19 @@ impl Recovery {
             handle,
             view,
             snapshot: Mutex::new(DaemonRecovery::healthy()),
+            closed: AtomicBool::new(false),
         }
+    }
+
+    /// Tell the driver to stop (the backend is closing). Its last published view stays.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.handle.shutdown();
+    }
+
+    /// Whether [`Recovery::close`] stopped the driver.
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// The gate view the driver last published.
@@ -149,23 +177,26 @@ fn refusal(phase: Phase) -> BackendError {
     }
 }
 
-/// A user launch or restart: admitted only while recovery is healthy.
+/// A user launch or restart: admitted while recovery is healthy or resuming (the launch
+/// claims its lane, so it never races a resume of it, and tells recovery it took the lane);
+/// refused while the server is down, restarting or reconciling, while recovery waits for
+/// memory, and while it is paused.
 pub(crate) fn admit_user(view: &GateView) -> Result<(), BackendError> {
     match view.phase {
-        Phase::Healthy => Ok(()),
+        Phase::Healthy | Phase::Resuming => Ok(()),
         phase => Err(refusal(phase)),
     }
 }
 
 /// An action on a live session (closing its pane): admitted while healthy, and, unless
-/// recovery is paused, for a session already resumed this episode or (while resuming)
-/// the one being resumed.
+/// recovery is paused, for a session already resumed this episode or (while resuming) any
+/// session recovery is not waiting to resume: one being resumed, or one the user launched.
 pub(crate) fn admit_session(view: &GateView, key: &SessionKey) -> Result<(), BackendError> {
     match view.phase {
         Phase::Healthy => Ok(()),
         Phase::Paused => Err(refusal(Phase::Paused)),
         _ if view.settled.contains(key) => Ok(()),
-        Phase::Resuming if view.inflight.contains(key) => Ok(()),
+        Phase::Resuming if !view.queued.contains(key) => Ok(()),
         phase => Err(refusal(phase)),
     }
 }
@@ -285,6 +316,16 @@ impl Executor for GpuiExecutor {
         self.headroom.sample()
     }
 
+    /// The generation moves on here, on the driver's thread (an atomic store, never the
+    /// session worker's queue), before the driver waits for the old resumes: each stops at
+    /// its next step instead of launching on the server the start replaces.
+    /// [`Sessions::recovery_start`] moves it on again, harmlessly.
+    fn stop_resumes(&mut self) {
+        if let Some(se) = self.link.sessions.upgrade() {
+            se.bump_generation();
+        }
+    }
+
     fn start_server(
         &mut self,
         stop_first: bool,
@@ -330,7 +371,9 @@ impl Executor for GpuiExecutor {
     }
 }
 
-/// Resumes one session on the session worker ([`Sessions::resume_one`]).
+/// Resumes one session on the calling thread ([`Sessions::resume_one`]): a resume thread
+/// of the driver's, so several run at once and none holds the session worker. The sessions
+/// and the state are held alive for the call only; a backend already gone fails the resume.
 pub(crate) struct GpuiRunner {
     pub(crate) link: WorkerLink,
 }
@@ -342,17 +385,15 @@ impl ResumeRunner for GpuiRunner {
         generation: Generation,
         mode: ResumeMode,
     ) -> Option<ResumeReport> {
-        let key = key.clone();
-        self.link
-            .on_worker(move |se, s| se.resume_one(s, &key, generation, mode))
-            .unwrap_or_else(|| {
-                Some(ResumeReport {
-                    outcome: keitora_core::recovery::machine::ResumeOutcomeKind::Failed(
-                        NO_WORKER.into(),
-                    ),
-                    load_related: false,
-                })
-            })
+        let (Some(se), Some(s)) = (self.link.sessions.upgrade(), self.link.state.upgrade()) else {
+            return Some(ResumeReport {
+                outcome: keitora_core::recovery::machine::ResumeOutcomeKind::Failed(
+                    NO_WORKER.into(),
+                ),
+                load_related: false,
+            });
+        };
+        se.resume_one(&s, key, generation, mode)
     }
 }
 
@@ -371,11 +412,13 @@ mod tests {
         }
     }
 
-    fn view(phase: Phase, inflight: &[&str], settled: &[&str]) -> GateView {
+    fn view(phase: Phase, inflight: &[&str], queued: &[&str], settled: &[&str]) -> GateView {
+        let keys = |ws: &[&str]| ws.iter().map(|w| key(w)).collect::<HashSet<_>>();
         GateView {
             phase,
-            inflight: inflight.iter().map(|w| key(w)).collect::<HashSet<_>>(),
-            settled: settled.iter().map(|w| key(w)).collect::<HashSet<_>>(),
+            inflight: keys(inflight),
+            queued: keys(queued),
+            settled: keys(settled),
         }
     }
 
@@ -397,44 +440,69 @@ mod tests {
     }
 
     #[test]
-    fn a_user_launch_is_admitted_only_while_healthy() {
+    fn a_user_launch_is_admitted_while_healthy_or_resuming() {
         for phase in PHASES {
-            // Neither a settled nor an in-flight key earns a user launch an exception.
-            let v = view(phase, &["alpha"], &["alpha"]);
-            let want = match phase {
-                Phase::Healthy => None,
-                Phase::Paused => Some(PAUSED.to_string()),
-                _ => Some(RECOVERING.to_string()),
-            };
-            assert_eq!(text(admit_user(&v)), want, "{phase:?}");
+            // The gate reads the phase only: no key, settled, in flight or queued, changes
+            // it (the lane's claim decides between a launch and a resume of one lane).
+            for v in [
+                view(phase, &[], &[], &[]),
+                view(phase, &["alpha"], &["bravo"], &["alpha"]),
+            ] {
+                let want = match phase {
+                    Phase::Healthy | Phase::Resuming => None,
+                    Phase::Paused => Some(PAUSED.to_string()),
+                    Phase::Down | Phase::Restarting | Phase::Reconciling | Phase::AwaitHeadroom => {
+                        Some(RECOVERING.to_string())
+                    }
+                };
+                assert_eq!(text(admit_user(&v)), want, "{phase:?}");
+            }
         }
     }
 
     #[test]
-    fn a_session_action_is_admitted_for_a_settled_or_in_flight_key_unless_paused() {
+    fn a_session_action_is_admitted_unless_recovery_waits_to_resume_the_session() {
         for phase in PHASES {
-            let v = view(phase, &["bravo"], &["alpha"]);
+            // `alpha` resumed, `bravo` being resumed, `charlie` queued, `delta` neither
+            // (one the user launched while recovery resumed).
+            let v = view(phase, &["bravo"], &["charlie"], &["alpha"]);
             let settled = text(admit_session(&v, &key("alpha")));
             let inflight = text(admit_session(&v, &key("bravo")));
-            let other = text(admit_session(&v, &key("charlie")));
+            let queued = text(admit_session(&v, &key("charlie")));
+            let other = text(admit_session(&v, &key("delta")));
             match phase {
-                Phase::Healthy => assert_eq!((settled, inflight, other), (None, None, None)),
+                Phase::Healthy => {
+                    assert_eq!((settled, inflight, queued, other), (None, None, None, None));
+                }
                 Phase::Paused => {
-                    for t in [settled, inflight, other] {
+                    for t in [settled, inflight, queued, other] {
                         assert_eq!(t.as_deref(), Some(PAUSED), "{phase:?}");
                     }
                 }
                 Phase::Resuming => {
-                    assert_eq!((settled, inflight), (None, None));
-                    assert_eq!(other.as_deref(), Some(RECOVERING));
+                    assert_eq!((settled, inflight, other), (None, None, None));
+                    assert_eq!(queued.as_deref(), Some(RECOVERING));
                 }
                 _ => {
                     assert_eq!(settled, None, "{phase:?}");
-                    assert_eq!(inflight.as_deref(), Some(RECOVERING), "{phase:?}");
-                    assert_eq!(other.as_deref(), Some(RECOVERING), "{phase:?}");
+                    for t in [inflight, queued, other] {
+                        assert_eq!(t.as_deref(), Some(RECOVERING), "{phase:?}");
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_queued_session_is_refused_until_it_settles() {
+        // Queued, then resumed: the same key goes from refused to admitted.
+        let queued = view(Phase::Resuming, &[], &["alpha"], &[]);
+        assert_eq!(
+            text(admit_session(&queued, &key("alpha"))).as_deref(),
+            Some(RECOVERING)
+        );
+        let resumed = view(Phase::Resuming, &[], &[], &["alpha"]);
+        assert_eq!(text(admit_session(&resumed, &key("alpha"))), None);
     }
 
     #[test]
@@ -508,6 +576,33 @@ mod tests {
                 "{phase:?}"
             );
         }
+    }
+
+    #[test]
+    fn resumes_run_on_their_own_threads_by_default() {
+        assert_eq!(SessionTuning::default().dispatch, ResumeDispatch::Threads);
+    }
+
+    #[test]
+    fn a_resume_after_the_backend_went_fails_as_no_worker() {
+        let (worker, _rx) = mpsc::channel();
+        let runner = GpuiRunner {
+            link: WorkerLink {
+                sessions: Weak::new(),
+                state: Weak::new(),
+                worker,
+            },
+        };
+        let report = runner.resume(&key("alpha"), Generation(1), ResumeMode::Stored);
+        assert_eq!(
+            report,
+            Some(ResumeReport {
+                outcome: keitora_core::recovery::machine::ResumeOutcomeKind::Failed(
+                    NO_WORKER.into()
+                ),
+                load_related: false,
+            })
+        );
     }
 
     #[test]
