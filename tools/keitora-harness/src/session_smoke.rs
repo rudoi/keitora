@@ -26,9 +26,10 @@
 //! driver is [`AppDriver`], which `perf session-start` and `perf resume` drive too (with a
 //! [`LaunchLog`] when the launches are timed).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,8 +50,10 @@ use serde_json::{json, Value};
 use crate::session_start::{self, LaunchLog};
 use crate::stats::ms;
 use keitora_app::boot::{Scenario, ScenarioCtx};
-use keitora_app::harness::focus::pane::TerminalPane;
-use keitora_app::harness::focus::probe::{at_prompt, has_row, show_lane, shown, wait_for, Wake};
+use keitora_app::harness::focus::pane::{PaneObserver, TerminalPane};
+use keitora_app::harness::focus::probe::{
+    at_prompt, has_row, show_lane, shown, shows_at_prompt, wait_for, Wake,
+};
 use keitora_app::harness::focus::FocusShell;
 use keitora_app::harness::rail::RailView;
 use keitora_app::harness::stamps::stamp;
@@ -582,6 +585,56 @@ pub(crate) struct AppDriver<'a> {
     background: Option<(String, bool)>,
     /// Each launch's stamps and herdr calls, when the launches are timed.
     log: Option<LaunchLog>,
+    /// When the launches are timed: the lane's pane's own first Snapshot and paint, as they
+    /// happen (the launch call returns only once its agent stayed, which may be after both).
+    first: Option<(gpui_kit::EntityId, Rc<FirstFrames>)>,
+}
+
+/// Stamps a timed launch's first Snapshot and first paint from inside the pane, when they
+/// happen, rather than when a step that waits for the launch call to return looks.
+#[derive(Default)]
+struct FirstFrames {
+    /// A timed launch is under way.
+    armed: Cell<bool>,
+    /// The model version of its first Snapshot, once applied.
+    snapshot: Cell<Option<u64>>,
+    painted: Cell<bool>,
+}
+
+impl FirstFrames {
+    fn arm(&self) {
+        self.armed.set(true);
+        self.snapshot.set(None);
+        self.painted.set(false);
+    }
+
+    fn disarm(&self) {
+        self.armed.set(false);
+    }
+}
+
+impl PaneObserver for FirstFrames {
+    fn model_applied(&self, model: &keitora_terminal::model::TermModel, _: Instant, version: u64) {
+        // As the attach step judges it: the fake agent's banner, at a prompt.
+        if self.armed.get()
+            && self.snapshot.get().is_none()
+            && shows_at_prompt(model, FAKE_AGENT_BANNER)
+        {
+            stamp("first_snapshot");
+            self.snapshot.set(Some(version));
+        }
+    }
+
+    fn stamps_paints(&self) -> bool {
+        self.armed.get() && self.snapshot.get().is_some() && !self.painted.get()
+    }
+
+    fn painted(&self, version: u64, _: Instant) {
+        if self.stamps_paints() && self.snapshot.get().is_some_and(|v| version >= v) {
+            stamp("first_painted");
+            self.painted.set(true);
+        }
+    }
 }
 
 pub(crate) fn backend_error(e: keitora_surfaces::BackendError) -> String {
@@ -605,7 +658,35 @@ impl<'a> AppDriver<'a> {
             lane,
             background: None,
             log: None,
+            first: None,
         }
+    }
+
+    /// Arm the lane's pane's [`FirstFrames`] for a timed launch, hooking it into the pane
+    /// first if this pane has none yet.
+    fn arm_first_frames(&mut self) {
+        let Some(pane) = self.pane() else {
+            self.first = None;
+            return;
+        };
+        let id = pane.entity_id();
+        if self.first.as_ref().is_none_or(|(at, _)| *at != id) {
+            let first = Rc::new(FirstFrames::default());
+            let hooked: Rc<dyn PaneObserver> = first.clone();
+            pane.update(self.cx, |p, _| p.observe(hooked));
+            self.first = Some((id, first));
+        }
+        if let Some((_, first)) = &self.first {
+            first.arm();
+        }
+    }
+
+    /// The armed [`FirstFrames`], if any.
+    fn first_frames(&self) -> Option<&FirstFrames> {
+        self.first
+            .as_ref()
+            .map(|(_, f)| &**f)
+            .filter(|f| f.armed.get())
     }
 
     /// Time every launch from here on: each one's stamps and herdr calls go into `log`.
@@ -702,6 +783,9 @@ impl Driver for AppDriver<'_> {
             session_start::clear_recorded();
             log.begin(session_start::herdr_spawns());
         }
+        if self.log.is_some() {
+            self.arm_first_frames();
+        }
         stamp("session_launch");
         let (p, w) = (&self.lane.resolved, &self.lane.worktree);
         self.run
@@ -746,7 +830,13 @@ impl Driver for AppDriver<'_> {
         })
         .await;
         if done {
-            stamp("first_snapshot");
+            // Stamped by the pane itself when it came, if it was watched.
+            if self
+                .first_frames()
+                .is_none_or(|f| f.snapshot.get().is_none())
+            {
+                stamp("first_snapshot");
+            }
             Ok(())
         } else {
             Err(format!(
@@ -772,7 +862,12 @@ impl Driver for AppDriver<'_> {
         let timer = self.cx.background_executor().timer(STEP_TIMEOUT);
         match futures::future::select(rx, timer).await {
             futures::future::Either::Left((Ok(()), _)) => {
-                stamp("first_painted");
+                if self.first_frames().is_none_or(|f| !f.painted.get()) {
+                    stamp("first_painted");
+                }
+                if let Some((_, first)) = &self.first {
+                    first.disarm();
+                }
                 if let Some(log) = &mut self.log {
                     log.end(session_start::recorded(), session_start::herdr_spawns());
                 }
@@ -1116,6 +1211,29 @@ pub(crate) async fn pick_lane(run: &SessionSmokeRun) -> Result<Lane, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{FirstFrames, PaneObserver};
+
+    /// A timed launch's first paint counts only once armed, after its first Snapshot, and
+    /// from that Snapshot's version on; it counts once, and a new launch arms it afresh.
+    #[test]
+    fn first_frames_take_the_first_paint_after_the_first_snapshot() {
+        let f = FirstFrames::default();
+        f.snapshot.set(Some(3));
+        assert!(!f.stamps_paints(), "not armed");
+        f.arm();
+        assert!(!f.stamps_paints(), "no Snapshot yet");
+        f.snapshot.set(Some(3));
+        assert!(f.stamps_paints());
+        f.painted(2, std::time::Instant::now());
+        assert!(!f.painted.get(), "an older version's paint");
+        f.painted(3, std::time::Instant::now());
+        assert!(f.painted.get() && !f.stamps_paints());
+        f.arm();
+        assert!(f.snapshot.get().is_none() && !f.painted.get());
+        f.disarm();
+        assert!(!f.stamps_paints());
+    }
+
     use super::*;
     use futures::executor::block_on;
     use keitora_surfaces::CliKind;

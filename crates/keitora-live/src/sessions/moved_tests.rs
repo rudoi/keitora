@@ -6,8 +6,8 @@ use keitora_surfaces::Sessions as _;
 
 use super::super::fake::FakeHost;
 use super::super::tests::{
-    backend, claude_projects, fake_conversation, key, on_transcripts, resume_as_runner, test_home,
-    transcript_dir, worktree_dir, write_transcript, P, W,
+    backend, claude_projects, fake_conversation, key, on_transcripts, probe_lists,
+    resume_as_runner, test_home, transcript_dir, worktree_dir, write_transcript, P, W,
 };
 use super::*;
 use crate::migrate::journal::{Kind, SavedSession};
@@ -128,6 +128,49 @@ fn a_saved_agent_that_exits_early_never_becomes_another_conversation() {
     assert!(block_on(b.moved_waiting()).unwrap().is_empty());
     block_on(b.moved_choose(P, W, MovedChoice::TryAgain)).unwrap_err();
     assert!(claude_projects(&sb).is_dir());
+}
+
+/// The saved conversation's agent is seen and bound, then exits within the window: it is
+/// unbound, nothing weaker runs, nothing is lost, and the person is asked.
+#[test]
+fn a_saved_agent_that_exits_after_its_bind_gives_up_and_keeps_it() {
+    let (_tmp, sb) = test_home();
+    let (b, host) = on_transcripts(&sb);
+    let id = "kept-1";
+    save(&b, Some(agent(id)));
+    let se = b.sessions_for_test().unwrap();
+    let dir = se.target_key(b.state(), "proj", W).unwrap().dir;
+    write_transcript(&sb, &dir, id, 0);
+    // Seen running at the first list read, gone at the next.
+    *lock(&host.exit_after_lists) = Some(1);
+    let seen = probe_lists(&b, &host);
+    host.clear();
+    let why = failed(resume(&b));
+    *lock(&host.on_every_list) = None;
+    assert!(why.contains("did not start"), "{why}");
+    assert!(
+        why.contains(&format!("exited at once (tried: resume {id})")),
+        "{why}"
+    );
+    assert!(
+        lock(&seen).contains(&(Some(1), true)),
+        "bound while pending: {:?}",
+        lock(&seen)
+    );
+    let map = b.session_map().unwrap();
+    assert!(map.get("proj", W).is_none());
+    assert!(host.panes().is_empty(), "{:?}", host.panes());
+    assert_eq!(saved(&b), Some(agent(id)));
+    assert_eq!(se.flag("proj", W), LIVE);
+    assert_eq!(
+        block_on(b.moved_waiting()).unwrap(),
+        [MovedWaiting {
+            project: P.into(),
+            worktree: W.into(),
+            why: why.clone(),
+            can_retry: true,
+        }]
+    );
 }
 
 #[test]

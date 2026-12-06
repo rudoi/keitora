@@ -343,6 +343,10 @@ impl TerminalSource for PaneSource {
             None => b.generation > lanes.attached.get(lane).copied().unwrap_or(0),
         }
     }
+
+    fn launch_pending(&self, lane: &str) -> bool {
+        lane_key(lane).is_some_and(|(key, wt)| self.shared.feed.pending(key, wt))
+    }
 }
 
 /// A feed over a fixed map the caller changes by hand: the Demo world's sessions, and the

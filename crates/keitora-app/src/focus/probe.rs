@@ -92,6 +92,13 @@ pub fn typing_start(model: &TermModel) -> Option<GridPos> {
     (text.ends_with('>') && col == text.chars().count()).then_some(GridPos { row, col })
 }
 
+/// Whether `model` shows a row with `marker` and sits at a bare prompt: [`has_row`] and
+/// [`at_prompt`] on a model, for an observer that sees it applied.
+#[cfg(feature = "perf")]
+pub fn shows_at_prompt(model: &TermModel, marker: &str) -> bool {
+    model.find_output_row(marker).is_some() && typing_start(model).is_some()
+}
+
 #[cfg(feature = "perf")]
 pub fn at_prompt(pane: &Entity<TerminalPane>, cx: &mut AsyncApp) -> bool {
     pane.read_with(cx, |p, _| typing_start(p.model()).is_some())

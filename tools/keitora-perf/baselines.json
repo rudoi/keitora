@@ -1002,44 +1002,44 @@
     },
     "session-start-scale-home": {
       "warm_total_ms.p50": {
-        "value": 2418.127,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "value": 293.832,
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       },
       "cold_total_ms": {
-        "value": 2480.536,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "value": 302.152,
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       },
       "stages.launch_to_create.p50_ms": {
-        "value": 88.832,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "value": 89.726,
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       },
       "stages.create_to_run_agent.p50_ms": {
-        "value": 63.283,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "value": 67.016,
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       },
       "stages.run_agent_to_seen.p50_ms": {
-        "value": 133.723,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "value": 130.195,
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       },
       "stages.seen_to_bound.p50_ms": {
-        "value": 2059.196,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "value": 0.02,
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       },
       "stages.bound_to_pipe_open.p50_ms": {
-        "value": 56.573,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "value": 2.06,
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       },
       "stages.pipe_open_to_snapshot.p50_ms": {
-        "value": 0.384,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "value": 0.172,
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       },
       "stages.snapshot_to_painted.p50_ms": {
-        "value": 6.523,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "value": 5.711,
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       },
       "herdr_calls.p50": {
         "value": 0.0,
-        "source": "keitora-perf 8ded199c-dirty, median of 10 runs"
+        "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       }
     }
   },

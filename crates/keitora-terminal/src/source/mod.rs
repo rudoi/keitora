@@ -248,6 +248,12 @@ pub trait TerminalSource {
     fn wants_reopen(&self, _lane: &str) -> bool {
         false
     }
+    /// Whether `lane`'s launch is still under way: a pane whose stream ends meanwhile is
+    /// about to be replaced by the launch's fallback, so it waits for that pane instead of
+    /// ending.
+    fn launch_pending(&self, _lane: &str) -> bool {
+        false
+    }
 }
 
 /// The cmd line typed into a new Scratch pane's default shell: start `cmd` at a

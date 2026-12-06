@@ -854,6 +854,7 @@ struct Sessions {
     mock: MockSource,
     running: std::sync::atomic::AtomicBool,
     newer: std::sync::atomic::AtomicBool,
+    pending: std::sync::atomic::AtomicBool,
     opens: std::sync::atomic::AtomicUsize,
     changes: std::sync::Mutex<
         std::collections::HashMap<String, futures::channel::mpsc::UnboundedSender<()>>,
@@ -917,6 +918,9 @@ impl TerminalSource for Sessions {
     fn wants_reopen(&self, _lane: &str) -> bool {
         self.newer.load(std::sync::atomic::Ordering::SeqCst)
     }
+    fn launch_pending(&self, _lane: &str) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 #[gpui::test]
@@ -948,6 +952,70 @@ fn a_session_backed_pane_opens_again_when_a_newer_session_runs(cx: &mut TestAppC
     assert_eq!(sessions.opens(), before + 2);
     // Never a relaunch: the backend's session isn't restarted by the pane.
     assert_eq!(cx.read(|cx| pane.read(cx).relaunches()), 0);
+}
+
+/// A session-backed pane running on a launched lane, and the count of opens so far.
+fn running_session_pane(
+    cx: &mut TestAppContext,
+) -> (
+    Arc<Sessions>,
+    Rig,
+    gpui::Entity<TerminalPane>,
+    String,
+    usize,
+) {
+    let sessions = Arc::new(Sessions::default());
+    let src = sessions.clone();
+    let r = open_terminals(cx, "normal", StateFile::memory(), move |_| {
+        Terminals::Live(src.clone())
+    });
+    r.settle(cx);
+    let pane = r.visible(cx).unwrap();
+    let lane = cx.read(|cx| pane.read(cx).lane().to_string());
+    sessions.change(&lane, true);
+    cx.run_until_parked();
+    assert_ne!(cx.read(|cx| pane.read(cx).status()), Status::SpawnFailed);
+    let opens = sessions.opens();
+    (sessions, r, pane, lane, opens)
+}
+
+#[gpui::test]
+fn a_stream_ending_during_a_pending_launch_attaches_again(cx: &mut TestAppContext) {
+    let (sessions, r, pane, lane, before) = running_session_pane(cx);
+    sessions
+        .pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    sessions.mock.exit(&lane);
+    r.settle(cx);
+    assert_ne!(cx.read(|cx| pane.read(cx).status()), Status::Ended);
+    assert_eq!(sessions.opens(), before + 1);
+    assert_eq!(cx.read(|cx| pane.read(cx).relaunches()), 0);
+}
+
+#[gpui::test]
+fn a_pane_takes_no_input_while_its_launch_is_pending(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (sessions, _r, pane, _lane, _before) = running_session_pane(cx);
+    let send =
+        |cx: &mut TestAppContext| cx.update(|cx| pane.update(cx, |p, cx| p.send_text("x", cx)));
+    sessions.pending.store(true, SeqCst);
+    assert!(!cx.read(|cx| pane.read(cx).input_allowed()));
+    assert!(
+        !send(cx),
+        "a quit typed mid-launch would read as a failed resume"
+    );
+    sessions.pending.store(false, SeqCst);
+    assert!(cx.read(|cx| pane.read(cx).input_allowed()));
+    assert!(send(cx));
+}
+
+#[gpui::test]
+fn a_stream_ending_with_no_launch_pending_shows_ended(cx: &mut TestAppContext) {
+    let (sessions, r, pane, lane, before) = running_session_pane(cx);
+    sessions.mock.exit(&lane);
+    r.settle(cx);
+    assert_eq!(cx.read(|cx| pane.read(cx).status()), Status::Ended);
+    assert_eq!(sessions.opens(), before);
 }
 
 #[gpui::test]

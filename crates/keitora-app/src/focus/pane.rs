@@ -650,7 +650,16 @@ impl TerminalPane {
 
     /// Whether keys and text reach the terminal: only while running.
     pub fn input_allowed(&self) -> bool {
-        self.status == Status::Running && self.session.handle().is_some()
+        self.status == Status::Running && self.session.handle().is_some() && !self.launch_pending()
+    }
+
+    /// Whether this lane's launch is still under way: its pane shows as soon as the agent
+    /// is seen, but may yet exit and be replaced by a fallback, so it takes no input (a
+    /// quit typed into it would read as the agent failing to come back).
+    fn launch_pending(&self) -> bool {
+        self.source
+            .upgrade()
+            .is_some_and(|s| s.launch_pending(&self.lane))
     }
 
     #[cfg(any(test, feature = "screenshot"))]
@@ -1325,6 +1334,12 @@ impl TerminalPane {
         self.drop_session(false);
         if self.status == Status::Terminated || self.recovery == Some(PaneRecoveryState::Recovering)
         {
+            return;
+        }
+        // The launch is still under way: its fallback rebinds this lane, so wait for that
+        // pane rather than show an ended session.
+        if self.launch_pending() {
+            self.open_again(true, cx);
             return;
         }
         let end = stream_end(reason);

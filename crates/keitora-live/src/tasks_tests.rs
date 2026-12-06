@@ -965,6 +965,75 @@ mod real_projects {
         assert!(!r.b.state().runs_agent_lane(P, MAIN));
     }
 
+    /// A lane whose launch is still under way is not running to any reader outside the
+    /// launch, whatever its binding says; it is again once the launch settles.
+    #[test]
+    fn a_lane_whose_launch_is_under_way_reads_as_not_running() {
+        use keitora_core::transfer::{PaneControl, PaneError};
+
+        let r = shim_rig();
+        shim_lane(&r);
+        let state = r.b.state();
+        let sessions = r.b.sessions.as_ref().unwrap().0.clone();
+        let panes = crate::sessions::pane_io::SessionPanes {
+            sessions: sessions.clone(),
+            state: Arc::downgrade(state),
+        };
+        let handoff = crate::sessions::pane_io::HandoffPanes::new(sessions, Arc::downgrade(state));
+        let key = keitora_core::session::SessionKey {
+            project: P.into(),
+            worktree: MAIN.into(),
+        };
+        let map = r.b.session_map().unwrap();
+        let listed = |r: &Rig| {
+            let user = r.b.state().load().unwrap();
+            let se = &r.b.sessions.as_ref().unwrap().0;
+            let overlay = se.overlay(&r.b.state().view, &user);
+            overlay.apply(P, &[], Vec::new()).len()
+        };
+        let live = crate::real::Foreground::Agent;
+
+        let gen = map.get(KEY, MAIN).unwrap().gen;
+        assert!(state.pane_runs_agent(KEY, MAIN));
+        assert!(state.runs_agent_lane(P, MAIN));
+        assert_eq!(state.session_gen(KEY, MAIN), Some(gen));
+        assert!(panes.is_live(&key));
+        assert_eq!(panes.live_gen(&key), Ok(Some(gen)));
+        assert_eq!(state.pane_foreground(KEY, MAIN), live);
+        assert_eq!(state.live_sessions(keitora_tasks::CliKind::Claude).len(), 1);
+        assert_eq!(listed(&r), 1);
+
+        map.set_pending(KEY, MAIN, true);
+        let refused = PaneError::Refused("the agent in @proj isn't running".into());
+        assert!(!state.pane_runs_agent(KEY, MAIN));
+        assert!(!state.runs_agent_lane(P, MAIN));
+        assert_eq!(state.session_gen(KEY, MAIN), None);
+        assert!(!panes.is_live(&key));
+        assert_eq!(panes.live_gen(&key), Ok(None));
+        assert_eq!(panes.write_line(&key, "go", 0), Err(refused.clone()));
+        assert_eq!(handoff.write_line(&key, "go", 0), Err(refused));
+        assert_eq!(panes.kill(&key, gen), Ok(()));
+        assert!(map.get_raw(KEY, MAIN).is_some(), "a kill closes nothing");
+        assert_eq!(
+            state.pane_foreground(KEY, MAIN),
+            crate::real::Foreground::Unknown
+        );
+        assert!(state
+            .live_sessions(keitora_tasks::CliKind::Claude)
+            .is_empty());
+        assert_eq!(listed(&r), 0);
+
+        map.set_pending(KEY, MAIN, false);
+        assert!(state.pane_runs_agent(KEY, MAIN));
+        assert!(state.runs_agent_lane(P, MAIN));
+        assert_eq!(state.session_gen(KEY, MAIN), Some(gen));
+        assert!(panes.is_live(&key));
+        assert_eq!(panes.live_gen(&key), Ok(Some(gen)));
+        assert_eq!(state.pane_foreground(KEY, MAIN), live);
+        assert_eq!(state.live_sessions(keitora_tasks::CliKind::Claude).len(), 1);
+        assert_eq!(listed(&r), 1);
+    }
+
     /// An idle agent the app launched through a shim takes a dispatch.
     #[test]
     fn a_shim_launched_idle_agent_gets_the_task_typed_in() {

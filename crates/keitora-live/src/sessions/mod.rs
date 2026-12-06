@@ -10,10 +10,10 @@
 //!   pane in the worktree with the home's pane env (the server's live gate checks it), then
 //!   closes the lane's old pane and marks its hook row `offline` in the project's task DB
 //!   (the last agent's state must not read as the new one's; the reset creates the DB if it
-//!   had none), then runs the agent in the new pane, binds it with the next generation and
-//!   marks the session live. A refused create leaves the lane as it was. A Codex launch then
-//!   watches for Codex's own update screen. A launcher that can't launch opens a plain shell
-//!   on a rail launch, and refuses a restart;
+//!   had none), then runs the agent in the new pane, binds it with the next generation once
+//!   it is seen and marks the session live once it stays. A refused create leaves the lane
+//!   as it was. A Codex launch then watches for Codex's own update screen. A launcher that
+//!   can't launch opens a plain shell on a rail launch, and refuses a restart;
 //! - **which conversation** a launch or restart comes back in: the worktree's, from the
 //!   resume store ([`resume::ResumeStore`], `resume.db` in the home's herdr home) and the
 //!   registry's id, unless the user asked for a fresh one. Right before a Claude session is
@@ -28,10 +28,14 @@
 //!   because the panes' shell can't start an agent; after its `SessionsChanged` and `WorktreesChanged`);
 //! - **an agent that exits at once** after a resume or a continue (its pane gone from the
 //!   server's list before or within [`pane_io::EARLY_EXIT_WINDOW`] of being seen running)
-//!   found nothing to come back to: it is launched again one step weaker (resume, then
-//!   continue, then fresh) on a new pane, and the notice says it fell back. The stored id
-//!   is kept, so a slow start never loses a good conversation. A fresh launch is never
-//!   watched, and one whose pane is gone fails at once;
+//!   found nothing to come back to. Its pane is bound as soon as it is seen, so the view
+//!   attaches at once, and the watch runs after the bind while the lane is still pending
+//!   (no reader outside the launch takes it for a running session, nor its exit for a
+//!   quit). An exit unbinds the pane, and the agent is launched again one step weaker
+//!   (resume, then continue, then fresh) on a new pane with the next generation, and the
+//!   notice says it fell back. The flags and events are written only once a pane stays.
+//!   The stored id is kept, so a slow start never loses a good conversation. A fresh
+//!   launch is never watched, and one whose pane is gone fails at once;
 //! - **a launch that gives up** (its agent never seen, or gone after every step) reads the
 //!   pane's screen before closing it, and fails with the launch's reason: Codex parked on
 //!   its update screen as `AgentUpdatePrompt: codex`, anything else as
@@ -946,7 +950,8 @@ impl Sessions {
                     state: DaemonState::Connected,
                     pid: st.pid,
                     started_at: server.started_at,
-                    session_count: self.map.len() as u32,
+                    // As the session list counts them: a lane mid-launch is not yet one.
+                    session_count: self.map.all().len() as u32,
                     restartable: true,
                     ..DaemonInfo::never_started()
                 },
@@ -1061,9 +1066,20 @@ impl Sessions {
         pane_env(&self.paths)
     }
 
-    /// Close `key`/`wt`'s pane, if it has one, then forget it.
+    /// Close `key`/`wt`'s pane, if it has one, then forget it. A lane mid-launch has none
+    /// as far as this goes: its launch owns that pane until it settles.
     fn close(&self, key: &str, wt: &str) -> Result<(), BackendError> {
-        if let Some(b) = self.map.get(key, wt) {
+        self.close_binding(key, wt, self.map.get(key, wt))
+    }
+
+    /// [`Sessions::close`] from inside a launch, which closes its lane's old pane while
+    /// the lane is pending.
+    fn close_old(&self, key: &str, wt: &str) -> Result<(), BackendError> {
+        self.close_binding(key, wt, self.map.get_raw(key, wt))
+    }
+
+    fn close_binding(&self, key: &str, wt: &str, b: Option<Binding>) -> Result<(), BackendError> {
+        if let Some(b) = b {
             self.host.close(&b.pane())?;
             self.map.unbind(key, wt);
         }
@@ -1267,9 +1283,10 @@ impl Sessions {
     /// Run `agent` in `pane`, waiting until the pane is seen running it (at most
     /// [`SEEN_CAP`]), else [`Ran::NotSeen`] (under
     /// [`LaunchSeen::KeepUnsendable`], a pane whose list never named any process is kept,
-    /// unsendable). A resume or a continue whose pane leaves the server's list, before it is
-    /// seen or within [`EARLY_EXIT_WINDOW`] after, [`Ran::Exited`]; a fresh one whose pane
-    /// is gone is [`Ran::NotSeen`] at once.
+    /// unsendable). A resume or a continue whose pane leaves the server's list before it is
+    /// seen is [`Ran::Exited`], and one seen running comes back as [`Ran::Up`] (the caller
+    /// binds it, then watches it); a fresh one whose pane is gone is
+    /// [`Ran::NotSeen`] at once.
     fn run_agent(&self, pane: &HostPane, agent: Agent) -> Result<Ran, BackendError> {
         let Agent {
             exe,
@@ -1306,14 +1323,47 @@ impl Sessions {
                 });
             }
         }
-        if watched && pane_io::watch_window(&*self.host, pane, EARLY_EXIT_WINDOW) {
-            return Ok(Ran::Exited);
-        }
         Ok(Ran::Up(Launched {
             cli,
             unsendable: false,
             via_shim: pane_io::is_shim(&exe),
         }))
+    }
+
+    /// Bind `pane` as `wt`'s session under `t` with the lane's next generation, which it
+    /// returns. The view attaches on the bind itself.
+    fn bind_pane(&self, t: &Target, wt: &str, pane: HostPane, mark: map::LaunchMark) -> u64 {
+        let gen = self
+            .map
+            .bind_as(&t.key, wt, pane, t.dir.clone(), &t.resolved, mark);
+        keitora_probe_counters::stamps::stamp("bind_as");
+        gen
+    }
+
+    /// Bind `pane`, whose agent `l` was just seen running, at once (the view attaches and
+    /// paints while the watch runs), then watch a resume or a continue for
+    /// [`EARLY_EXIT_WINDOW`] (never a fresh start, nor a pane kept unsendable). The bound
+    /// generation if the pane stayed; `None` once it left within the window, its binding
+    /// dropped with it.
+    fn bind_and_watch(
+        &self,
+        t: &Target,
+        wt: &str,
+        pane: &HostPane,
+        l: &Launched,
+        decision: &ResumeDecision,
+    ) -> Option<u64> {
+        let mark = map::LaunchMark {
+            unsendable: l.unsendable,
+            via_shim: l.via_shim,
+        };
+        let gen = self.bind_pane(t, wt, pane.clone(), mark);
+        let watch = !l.unsendable && *decision != ResumeDecision::Fresh;
+        if watch && pane_io::watch_window(&*self.host, pane, EARLY_EXIT_WINDOW) {
+            self.map.unbind(&t.key, wt);
+            return None;
+        }
+        Some(gen)
     }
 
     /// A launch of `cli` in `pane` for `key` gave up after the steps in `tried`, the last
@@ -1360,7 +1410,7 @@ impl Sessions {
     ) -> Result<(), BackendError> {
         let gone = self
             .map
-            .get(&t.key, wt)
+            .get_raw(&t.key, wt)
             .is_some_and(|b| unlisted(&*self.host, &b.pane()));
         if gone {
             self.map.unbind(&t.key, wt);
@@ -1396,6 +1446,13 @@ impl Sessions {
                 },
             )
         })?;
+        // A terminated lane's pane waits for its flag to clear before it opens again: say
+        // so now, so the pane attaches as soon as the new one binds rather than once the
+        // launch settles.
+        if flag.terminated {
+            // The worktree list carries each lane's terminated flag.
+            s.send(Event::WorktreesChanged);
+        }
         let first = agent.as_ref().map(|a| a.decision.clone());
         let key = session_key(t, wt);
         let mut agent = agent;
@@ -1404,9 +1461,12 @@ impl Sessions {
         let hooks = s.request_store_for_write(&t.db)?;
         // The steps run so far, as a launch that gives up lists them.
         let mut tried: Vec<String> = Vec::new();
-        // Each attempt on a new pane; an agent that exits at once is run again one step
-        // weaker. `launched` is `None` for a plain shell (no agent).
-        let (pane, launched, decision) = loop {
+        // Each attempt on a new pane, bound as soon as its agent is seen (the lane stays
+        // pending meanwhile); an agent that exits at once, before it is seen or within the
+        // watch after its bind, is unbound and run again one step weaker. `launched` is
+        // `None` for a plain shell (no agent); `gen` is the generation of the pane that
+        // stayed.
+        let (launched, decision, gen) = loop {
             // The pane is made for its agent, whose folder the server puts first on the
             // pane's `PATH`.
             let for_agent = agent.as_ref().map(|a| a.exe.as_path());
@@ -1414,7 +1474,7 @@ impl Sessions {
             keitora_probe_counters::stamps::stamp("host_create");
             // The old pane goes only once the new one passed the server's live gate (the
             // create): a refused relaunch leaves the lane as it was, never empty.
-            self.close(&t.key, wt)
+            self.close_old(&t.key, wt)
                 .or_else(|e| self.close_failed(t, wt, &pane, e))?;
             // The hook row is reset once no old agent runs (its last writes can't land on
             // the cleared row) and before the new one starts.
@@ -1423,7 +1483,9 @@ impl Sessions {
                 return Err(e);
             }
             let Some(a) = agent.take() else {
-                break (pane, None, None);
+                // A plain shell is never watched.
+                let gen = self.bind_pane(t, wt, pane, map::LaunchMark::default());
+                break (None, None, gen);
             };
             let (exe, cli, decision, autonomy) =
                 (a.exe.clone(), a.cli, a.decision.clone(), a.autonomy);
@@ -1432,55 +1494,48 @@ impl Sessions {
             let args = AgentArgs::launch(cli, &decision, autonomy);
             self.note_launch(&key, live_launch_record(cli, &args, &self.pane_env()));
             match self.run_agent(&pane, a) {
-                Ok(Ran::Up(l)) => break (pane, Some(l), Some(decision)),
+                Ok(Ran::Up(l)) => {
+                    if let Some(gen) = self.bind_and_watch(t, wt, &pane, &l, &decision) {
+                        break (Some(l), Some(decision), gen);
+                    }
+                }
                 Ok(Ran::NotSeen { reason, code }) => {
                     return Err(self.gave_up(&pane, &key, cli, (&reason, code), &tried));
                 }
-                Ok(Ran::Exited) => {
-                    // An exact launch never becomes another conversation.
-                    let next = match exact {
-                        true => None,
-                        false => keitora_core::resume::next_fallback(&decision),
-                    };
-                    let Some(next) = next else {
-                        let reason = format!("{} exited at once", exe.display());
-                        let why = (reason.as_str(), launch_error::START_EXITED_AT_ONCE);
-                        return Err(self.gave_up(&pane, &key, cli, why, &tried));
-                    };
-                    // Normally already gone with its agent.
-                    let _ = self.host.close(&pane);
-                    agent = Some(Agent {
-                        exe,
-                        cli,
-                        decision: next,
-                        autonomy,
-                    });
-                }
+                // Handled below, with an exit within the watch.
+                Ok(Ran::Exited) => {}
                 Err(e) => {
                     self.note_start_refused(&key, launch_error::START_RUN_REFUSED);
                     let _ = self.host.close(&pane);
                     return Err(e);
                 }
             }
+            // The agent exited at once. An exact launch never becomes another conversation.
+            let next = match exact {
+                true => None,
+                false => keitora_core::resume::next_fallback(&decision),
+            };
+            let Some(next) = next else {
+                let reason = format!("{} exited at once", exe.display());
+                let why = (reason.as_str(), launch_error::START_EXITED_AT_ONCE);
+                return Err(self.gave_up(&pane, &key, cli, why, &tried));
+            };
+            // Normally already gone with its agent.
+            let _ = self.host.close(&pane);
+            agent = Some(Agent {
+                exe,
+                cli,
+                decision: next,
+                autonomy,
+            });
         };
         // A plain shell comes up new.
         let outcome = decision
             .as_ref()
             .map_or(ResumeOutcome::Fresh, ResumeOutcome::of);
         let fell_back = first != decision;
-        let gen = self.map.bind_as(
-            &t.key,
-            wt,
-            pane,
-            t.dir.clone(),
-            &t.resolved,
-            map::LaunchMark {
-                unsendable: launched.as_ref().is_some_and(|l| l.unsendable),
-                via_shim: launched.as_ref().is_some_and(|l| l.via_shim),
-            },
-        );
-        keitora_probe_counters::stamps::stamp("bind_as");
-        let saved = self.map.get(&t.key, wt).map(|b| SavedPane {
+        // The lane is still pending here: its own binding is read raw.
+        let saved = self.map.get_raw(&t.key, wt).map(|b| SavedPane {
             pane_id: b.pane_id,
             terminal_id: b.terminal_id,
             generation: b.gen,
@@ -1500,6 +1555,8 @@ impl Sessions {
             // It runs: what it was brought over with is done.
             f.set_launch(&t.key, wt, None);
         })?;
+        // Settled before the rail hears of it: a lane mid-launch reads as not running.
+        self.map.set_pending(&t.key, wt, false);
         s.send(Event::SessionsChanged);
         s.send(Event::WorktreesChanged);
         // A plain fresh start says nothing.
@@ -1512,7 +1569,7 @@ impl Sessions {
             });
         }
         if launched.is_some_and(|l| l.cli == CliKind::Codex) {
-            if let Some(binding) = self.map.get(&t.key, wt) {
+            if let Some(binding) = self.map.get_raw(&t.key, wt) {
                 crate::flows::agent_update::watch_prompt(
                     s.weak(),
                     self.io(),

@@ -279,6 +279,56 @@ fn attach_follows_a_new_generation() {
 }
 
 #[test]
+fn launch_pending_follows_the_feed() {
+    let (feed, src, _timer) = source();
+    assert!(!src.launch_pending(LANE));
+    feed.set_pending("proj", "alpha", true);
+    assert!(src.launch_pending(LANE));
+    feed.set_pending("proj", "alpha", false);
+    assert!(!src.launch_pending(LANE));
+    feed.set_pending("bare", "", true);
+    assert!(!src.launch_pending("bare"), "a lane without a worktree");
+}
+
+/// A pane attached to a launch that is pending, whose pane is replaced by the fallback's:
+/// its restarted open waits, then attaches to the newer binding.
+#[test]
+fn a_restarted_open_attaches_to_the_fallbacks_pane() {
+    let (feed, src, timer) = source();
+    bind(&feed, 1);
+    drop(block_on(src.open(LANE, SIZE)).unwrap());
+    feed.set_pending("proj", "alpha", true);
+    src.restart(LANE);
+    let open = spawn_open(src.open(LANE, SIZE));
+    waiting(&timer);
+    feed.unbind("proj", "alpha");
+    bind(&feed, 2);
+    let h = open.join().unwrap().unwrap();
+    assert_eq!(h.stream().pane, PaneId("t2".into()));
+    assert_eq!(src.attached_gen(LANE), Some(2));
+}
+
+/// The same, but the launch settles with nothing bound: the open fails.
+#[test]
+fn a_restarted_open_fails_when_the_launch_gives_up() {
+    let (feed, src, timer) = source();
+    bind(&feed, 1);
+    drop(block_on(src.open(LANE, SIZE)).unwrap());
+    feed.set_pending("proj", "alpha", true);
+    src.restart(LANE);
+    let open = spawn_open(src.open(LANE, SIZE));
+    waiting(&timer);
+    feed.unbind("proj", "alpha");
+    feed.set_pending("proj", "alpha", false);
+    let err = open.join().unwrap().unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "create failed: no session started in alpha"
+    );
+    assert!(src.lanes().is_empty());
+}
+
+#[test]
 fn the_static_feed_keeps_the_feed_contract() {
     let rig = contract::StaticRig::default();
     assert_eq!(contract::transcript(&rig), contract::EXPECTED);
