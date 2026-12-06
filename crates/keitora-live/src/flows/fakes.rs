@@ -17,7 +17,8 @@ use keitora_core::transfer::{
 
 use super::drive::PaneReader;
 
-/// A gate an import waits at until it is opened (then it stays open).
+/// A gate a held call (an import, a read, a launch step) waits at until it is opened (then
+/// it stays open).
 #[derive(Default)]
 pub(crate) struct Gate {
     open: Mutex<bool>,
@@ -31,7 +32,7 @@ impl Gate {
     }
 
     /// Wait until open, for at most 30 s (a test that never opens it fails on its outcome).
-    fn wait(&self) {
+    pub(crate) fn wait(&self) {
         let until = Instant::now() + Duration::from_secs(30);
         let mut open = lock(&self.open);
         while !*open && Instant::now() < until {

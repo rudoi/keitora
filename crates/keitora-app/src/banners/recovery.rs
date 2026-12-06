@@ -541,6 +541,79 @@ mod tests {
         }
     }
 
+    /// What the pane does with a recovery state, as the pane maps it (`None` is idle).
+    fn pane_status_after(
+        state: Option<PaneRecoveryState>,
+        status: keitora_terminal::pane_status::Status,
+    ) -> keitora_terminal::pane_status::Status {
+        use keitora_terminal::pane_status::{next_pane_status, DaemonState, PaneRecovery};
+        let rec = match state {
+            None => PaneRecovery::Idle,
+            Some(PaneRecoveryState::Recovering) => PaneRecovery::Recovering,
+            Some(PaneRecoveryState::Suspended) => PaneRecovery::Suspended,
+        };
+        next_pane_status(status, DaemonState::Connected, rec).status
+    }
+
+    #[test]
+    fn a_pane_launched_while_resuming_is_running_once_its_lane_is_settled() {
+        use keitora_terminal::pane_status::{input_blocked, Status};
+        // A resume in progress: another lane still queued, the person's lane not yet settled.
+        let before = info(|r| {
+            r.phase = Resuming;
+            r.queue = vec![item("queued", RecoveryItemState::Queued)];
+        });
+        let state = pane_recovery_state(&before, "p", "w");
+        assert_eq!(state, Some(PaneRecoveryState::Recovering));
+        assert_eq!(
+            pane_status_after(state, Status::Running),
+            Status::Recovering
+        );
+
+        // Its launch settles the key (as the settle event does): the phase is still
+        // Resuming, yet the pane is not recovering and lets input through.
+        let after = info(|r| {
+            r.phase = Resuming;
+            r.queue = vec![item("queued", RecoveryItemState::Queued)];
+            r.settled = vec![session("w")];
+        });
+        assert_eq!(after.phase, Resuming);
+        let state = pane_recovery_state(&after, "p", "w");
+        assert_eq!(state, None);
+        let status = pane_status_after(state, Status::Running);
+        assert_eq!(status, Status::Running);
+        assert!(!input_blocked(status));
+
+        // The lane still queued stays recovering and blocked, beside the settled one.
+        let queued = pane_recovery_state(&after, "p", "queued");
+        assert_eq!(queued, Some(PaneRecoveryState::Recovering));
+        let status = pane_status_after(queued, Status::Running);
+        assert_eq!(status, Status::Recovering);
+        assert!(input_blocked(status));
+
+        // Settling one lane does not settle another project's lane of the same name.
+        assert_eq!(
+            pane_recovery_state(&after, "q", "w"),
+            Some(PaneRecoveryState::Recovering)
+        );
+    }
+
+    #[test]
+    fn a_healthy_phase_is_unaffected_by_the_settled_set() {
+        use keitora_terminal::pane_status::Status;
+        for settled in [false, true] {
+            let r = info(|r| {
+                r.phase = Healthy;
+                if settled {
+                    r.settled = vec![session("w")];
+                }
+            });
+            let state = pane_recovery_state(&r, "p", "w");
+            assert_eq!(state, None, "settled {settled}");
+            assert_eq!(pane_status_after(state, Status::Running), Status::Running);
+        }
+    }
+
     #[test]
     fn another_projects_entry_is_not_this_pane() {
         let r = keyed(Healthy, Key::Suspended);

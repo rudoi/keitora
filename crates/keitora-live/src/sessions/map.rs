@@ -2,7 +2,7 @@
 //! the generation the rail matches its pane against. The Sessions surface's pane source
 //! reads it as its [`BindingFeed`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +10,7 @@ use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use keitora_core::locks::lock;
+use keitora_core::server::Generation;
 use keitora_surfaces::pane_source::{BindingFeed, PaneBinding};
 
 use super::host::HostPane;
@@ -57,8 +58,73 @@ type Key = (String, String);
 struct MapInner {
     bindings: HashMap<Key, Binding>,
     gens: HashMap<Key, u64>,
-    pending: HashSet<Key>,
+    /// The lanes whose launch is under way, and who launches each.
+    pending: HashMap<Key, Holder>,
     subscribers: Vec<UnboundedSender<Key>>,
+}
+
+/// Who holds a lane's claim, and so what it may claim ([`SessionMap::try_claim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Holder {
+    /// A user launch, restart, drive launch or a brought-over session's choice: a lane
+    /// already running is fine (the launch replaces its pane).
+    Launch,
+    /// Recovery's resume, with the generation it was given: only a lane with no pane, so a
+    /// resume never touches a lane the person started.
+    Resume { generation: Generation },
+}
+
+/// Why a claim was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lost {
+    /// Another launch holds the lane.
+    Pending(Holder),
+    /// The lane has a pane (only a resume's claim is refused for it).
+    Bound,
+}
+
+/// A lane's claim: while it is held the lane is pending (settled readers act as if it had no
+/// pane). Dropping it unsettled, on any return or an unwinding panic, releases the lane and
+/// tells subscribers; [`Claim::settle`] does the same for a launch that committed.
+pub(crate) struct Claim {
+    map: SessionMap,
+    key: String,
+    wt: String,
+    holder: Holder,
+    done: bool,
+}
+
+impl Claim {
+    /// Who holds this claim.
+    pub(crate) fn holder(&self) -> Holder {
+        self.holder
+    }
+
+    /// Clear `pending` for a committed claim; called only from the commit's checked write,
+    /// under the flag lock (the lock order is flags, then map).
+    pub(crate) fn settle(&mut self) {
+        if !self.done {
+            self.done = true;
+            self.map.release(&self.key, &self.wt);
+        }
+    }
+}
+
+impl std::fmt::Debug for Claim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Claim")
+            .field("key", &self.key)
+            .field("wt", &self.wt)
+            .field("holder", &self.holder)
+            .field("done", &self.done)
+            .finish()
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.settle();
+    }
 }
 
 /// The running sessions, keyed by (registry key, worktree).
@@ -85,7 +151,40 @@ impl SessionMap {
 
     /// Whether a launch of `key`/`wt` is under way.
     pub fn pending(&self, key: &str, wt: &str) -> bool {
-        lock(&self.0).pending.contains(&k(key, wt))
+        lock(&self.0).pending.contains_key(&k(key, wt))
+    }
+
+    /// Claim `key`/`wt` for a launch held by `holder`, checked and taken in one hold of the
+    /// map's lock. A lane already pending is refused with its holder; a resume's claim is
+    /// refused for a lane with a pane, even one mid-launch ([`Lost::Bound`]), which a
+    /// launch's never is. A claim taken tells subscribers, as its release does.
+    pub(crate) fn try_claim(&self, key: &str, wt: &str, holder: Holder) -> Result<Claim, Lost> {
+        let mut inner = lock(&self.0);
+        let lane = k(key, wt);
+        if let Some(h) = inner.pending.get(&lane) {
+            return Err(Lost::Pending(*h));
+        }
+        if matches!(holder, Holder::Resume { .. }) && inner.bindings.contains_key(&lane) {
+            return Err(Lost::Bound);
+        }
+        inner.pending.insert(lane.clone(), holder);
+        Self::tell(&mut inner, lane);
+        Ok(Claim {
+            map: self.clone(),
+            key: key.to_string(),
+            wt: wt.to_string(),
+            holder,
+            done: false,
+        })
+    }
+
+    /// A claim's release: the lane is no longer pending. Claims are exclusive per lane, so
+    /// this removes only the releasing claim's own entry.
+    fn release(&self, key: &str, wt: &str) {
+        let mut inner = lock(&self.0);
+        if inner.pending.remove(&k(key, wt)).is_some() {
+            Self::tell(&mut inner, k(key, wt));
+        }
     }
 
     /// Every running session, as `((key, worktree), binding)`, in key order, leaving out the
@@ -103,7 +202,7 @@ impl SessionMap {
     fn read_one(&self, key: &str, wt: &str, with_pending: bool) -> Option<Binding> {
         let inner = lock(&self.0);
         let key = k(key, wt);
-        if !with_pending && inner.pending.contains(&key) {
+        if !with_pending && inner.pending.contains_key(&key) {
             return None;
         }
         inner.bindings.get(&key).cloned()
@@ -115,7 +214,7 @@ impl SessionMap {
         let mut v: Vec<_> = inner
             .bindings
             .iter()
-            .filter(|(k, _)| with_pending || !inner.pending.contains(*k))
+            .filter(|(k, _)| with_pending || !inner.pending.contains_key(*k))
             .map(|(k, b)| (k.clone(), b.clone()))
             .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -143,14 +242,15 @@ impl SessionMap {
             .retain(|tx| tx.unbounded_send(key.clone()).is_ok());
     }
 
-    /// Mark a launch of `key`/`wt` as under way or settled. Subscribers hear both, so a
-    /// pane waiting on the launch learns at once when it settled without a pane.
+    /// Mark a launch of `key`/`wt` as under way (held by a launch) or settled, as a claim
+    /// and its release do. Subscribers hear both.
+    #[cfg(test)]
     pub(crate) fn set_pending(&self, key: &str, wt: &str, pending: bool) {
         let mut inner = lock(&self.0);
         let changed = if pending {
-            inner.pending.insert(k(key, wt))
+            inner.pending.insert(k(key, wt), Holder::Launch).is_none()
         } else {
-            inner.pending.remove(&k(key, wt))
+            inner.pending.remove(&k(key, wt)).is_some()
         };
         if changed {
             Self::tell(&mut inner, k(key, wt));
@@ -249,7 +349,8 @@ impl SessionMap {
         b
     }
 
-    /// Forget every binding: the server went away with its panes.
+    /// Forget every binding: the server went away with its panes. The claims stay: each is
+    /// its launch's, released by its own guard.
     pub(crate) fn clear(&self) {
         let mut inner = lock(&self.0);
         let keys: Vec<Key> = inner.bindings.drain().map(|(k, _)| k).collect();
@@ -436,5 +537,119 @@ mod tests {
         map.set_pending("proj", "alpha", false);
         assert_eq!(map.get("proj", "alpha").unwrap().pane_id, "p1");
         assert_eq!(names(map.all()), ["alpha", "bravo"]);
+    }
+
+    fn heard(rx: &mut UnboundedReceiver<Key>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|k| k.1)
+            .collect()
+    }
+
+    const RESUME: Holder = Holder::Resume {
+        generation: Generation(7),
+    };
+
+    #[test]
+    fn a_launch_claims_a_bound_lane_and_loses_a_pending_one() {
+        let map = SessionMap::default();
+        map.bind("proj", "alpha", pane(1), "C:/x".into(), "proj");
+        let claim = map
+            .try_claim("proj", "alpha", Holder::Launch)
+            .expect("a bound lane is a launch's to replace");
+        assert_eq!(claim.holder(), Holder::Launch);
+        assert!(map.pending("proj", "alpha"));
+        assert!(
+            map.get("proj", "alpha").is_none(),
+            "settled readers skip it"
+        );
+        assert_eq!(
+            map.try_claim("proj", "alpha", Holder::Launch).unwrap_err(),
+            Lost::Pending(Holder::Launch)
+        );
+        drop(claim);
+        assert!(!map.pending("proj", "alpha"));
+        // Held by a resume, a launch loses to it and learns who holds it.
+        let resume = map.try_claim("proj", "bravo", RESUME).unwrap();
+        assert_eq!(
+            map.try_claim("proj", "bravo", Holder::Launch).unwrap_err(),
+            Lost::Pending(RESUME)
+        );
+        drop(resume);
+    }
+
+    #[test]
+    fn a_resume_claims_only_a_lane_neither_pending_nor_bound() {
+        let map = SessionMap::default();
+        map.bind("proj", "alpha", pane(1), "C:/x".into(), "proj");
+        assert_eq!(
+            map.try_claim("proj", "alpha", RESUME).unwrap_err(),
+            Lost::Bound
+        );
+        assert!(!map.pending("proj", "alpha"), "a lost claim takes nothing");
+        let launch = map.try_claim("proj", "bravo", Holder::Launch).unwrap();
+        assert_eq!(
+            map.try_claim("proj", "bravo", RESUME).unwrap_err(),
+            Lost::Pending(Holder::Launch)
+        );
+        drop(launch);
+        let resume = map
+            .try_claim("proj", "bravo", RESUME)
+            .expect("free once the launch let go");
+        assert_eq!(resume.holder(), RESUME);
+    }
+
+    #[test]
+    fn a_claim_tells_subscribers_when_taken_and_once_when_released() {
+        let map = SessionMap::default();
+        let mut rx = map.subscribe();
+        let mut claim = map.try_claim("proj", "alpha", Holder::Launch).unwrap();
+        assert_eq!(heard(&mut rx), ["alpha"]);
+        claim.settle();
+        assert!(!map.pending("proj", "alpha"));
+        assert_eq!(heard(&mut rx), ["alpha"]);
+        // Settled: dropping it changes nothing, not even a newer claim on the lane.
+        let newer = map.try_claim("proj", "alpha", Holder::Launch).unwrap();
+        heard(&mut rx);
+        drop(claim);
+        assert!(map.pending("proj", "alpha"), "the newer claim stands");
+        assert!(heard(&mut rx).is_empty());
+        drop(newer);
+        assert!(!map.pending("proj", "alpha"));
+        assert_eq!(heard(&mut rx), ["alpha"]);
+    }
+
+    #[test]
+    fn the_guard_releases_the_lane_on_an_early_return_and_on_a_panic() {
+        let map = SessionMap::default();
+        let early = |map: &SessionMap| -> Result<(), &'static str> {
+            let _claim = map
+                .try_claim("proj", "alpha", Holder::Launch)
+                .map_err(|_| "lost")?;
+            Err("refused")
+        };
+        assert_eq!(early(&map), Err("refused"));
+        assert!(!map.pending("proj", "alpha"));
+        let m = map.clone();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _claim = m.try_claim("proj", "alpha", RESUME).unwrap();
+            assert!(m.pending("proj", "alpha"));
+            panic!("mid-launch");
+        }));
+        assert!(unwound.is_err());
+        assert!(!map.pending("proj", "alpha"), "the unwind released it");
+        map.try_claim("proj", "alpha", RESUME)
+            .expect("claimable again");
+    }
+
+    #[test]
+    fn clearing_the_bindings_leaves_the_claims() {
+        let map = SessionMap::default();
+        map.bind("proj", "alpha", pane(1), "C:/x".into(), "proj");
+        let claim = map.try_claim("proj", "alpha", Holder::Launch).unwrap();
+        map.clear();
+        assert!(map.get_raw("proj", "alpha").is_none());
+        assert!(map.pending("proj", "alpha"));
+        drop(claim);
+        assert!(!map.pending("proj", "alpha"));
     }
 }

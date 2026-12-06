@@ -128,6 +128,8 @@ slots! {
     Gauge {
         /// The most event subscribers seen at once.
         SubscribersPeak => "subscribers_peak",
+        /// The final concurrency cap a recovery ended with.
+        RecoveryFinalCap => "recovery_final_cap",
     }
 }
 
@@ -332,6 +334,15 @@ pub struct HistSnapshot {
 }
 
 impl Snapshot {
+    /// The gauge named `name` (snake_case), or `None` when there is no such gauge (as in a
+    /// build without the `enabled` feature).
+    pub fn gauge(&self, name: &str) -> Option<u64> {
+        self.gauges
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| *v)
+    }
+
     /// The counter named `name` (snake_case), or `None` when there is no such counter (as in
     /// a build without the `enabled` feature).
     pub fn counter(&self, name: &str) -> Option<u64> {
@@ -525,7 +536,10 @@ mod tests {
         r.set_max(Gauge::SubscribersPeak, 4);
         r.set_max(Gauge::SubscribersPeak, 9);
         r.set_max(Gauge::SubscribersPeak, 2);
-        assert_eq!(r.snapshot().gauges, [("subscribers_peak", 9)]);
+        assert_eq!(
+            r.snapshot().gauges,
+            [("subscribers_peak", 9), ("recovery_final_cap", 0)]
+        );
     }
 
     #[test]
@@ -633,7 +647,7 @@ mod tests {
         check(
             Gauge::ALL.iter().map(|c| c.name()).collect(),
             Gauge::COUNT,
-            1,
+            2,
         );
         for (i, c) in Counter::ALL.iter().enumerate() {
             assert_eq!(c.index(), i, "ALL is in declaration order");
@@ -648,6 +662,27 @@ mod tests {
         assert_eq!(s.counter("sqlite_opens"), Some(3));
         assert_eq!(s.counter("herdr_spawns"), Some(0));
         assert_eq!(s.counter("no_such_counter"), None);
+    }
+
+    #[test]
+    fn snapshot_gauge_is_none_when_unknown_and_the_max_after_set_max() {
+        let r = Registry::new();
+        assert_eq!(r.snapshot().gauge("no_such_gauge"), None);
+        assert_eq!(r.snapshot().gauge("recovery_final_cap"), Some(0));
+        r.set_max(Gauge::RecoveryFinalCap, 3);
+        r.set_max(Gauge::RecoveryFinalCap, 6);
+        r.set_max(Gauge::RecoveryFinalCap, 4);
+        let s = r.snapshot();
+        assert_eq!(s.gauge("recovery_final_cap"), Some(6));
+        assert_eq!(s.gauge("subscribers_peak"), Some(0));
+        // A snapshot from a build without `enabled` has no gauges at all.
+        let off = Snapshot {
+            enabled: false,
+            counters: Vec::new(),
+            gauges: Vec::new(),
+            hists: Vec::new(),
+        };
+        assert_eq!(off.gauge("recovery_final_cap"), None);
     }
 
     #[test]

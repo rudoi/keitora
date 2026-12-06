@@ -1925,9 +1925,22 @@ impl Server {
         label: &str,
         deadline: Duration,
     ) -> Result<RawOutput, ServerError> {
+        self.call_labeled_probed(&keitora_probe_counters::Global, args, label, deadline)
+    }
+
+    /// [`Self::call_labeled`], counting the call in `probe`. It runs through the ops' `run`,
+    /// which does not count on its own, so each call is counted here exactly once.
+    fn call_labeled_probed(
+        &self,
+        probe: &impl keitora_probe_counters::Probe,
+        args: &[&str],
+        label: &str,
+        deadline: Duration,
+    ) -> Result<RawOutput, ServerError> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let cmd = self.home.command(&args)?;
         self.checked()?;
+        probe.inc(keitora_probe_counters::Counter::HerdrSpawn);
         self.ops
             .run(cmd, label, deadline)
             .map_err(ServerError::Herdr)

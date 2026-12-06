@@ -75,7 +75,8 @@ impl keitora_surfaces::Sessions for Exec {
     }
 
     /// Runs the home's agent, in the worktree's conversation or, with `fresh`, a new one.
-    /// Refused while recovery runs.
+    /// Admitted while recovery is healthy or resuming (refused if a resume holds the lane);
+    /// refused while it restarts the server, waits for memory or is paused.
     fn session_launch(&self, project: &str, worktree: &str, fresh: bool) -> BackendFuture<u64> {
         if let Err(e) = self.admit_user() {
             return future::ready(Err(e)).boxed();
@@ -84,8 +85,10 @@ impl keitora_surfaces::Sessions for Exec {
         self.session_job(move |se, s| se.launch(s, &p, &w, false, fresh))
     }
 
-    /// Refused on a terminated session, and while recovery runs; otherwise closed and
-    /// launched again, in the worktree's conversation or, with `fresh`, a new one.
+    /// Refused on a terminated session, and while recovery restarts the server, waits for
+    /// memory or is paused (admitted while it resumes, unless a resume holds the lane);
+    /// otherwise closed and launched again, in the worktree's conversation or, with
+    /// `fresh`, a new one.
     fn session_restart(&self, project: &str, worktree: &str, fresh: bool) -> BackendFuture<u64> {
         if let Err(e) = self.admit_user() {
             return future::ready(Err(e)).boxed();
@@ -96,7 +99,7 @@ impl keitora_surfaces::Sessions for Exec {
 
     /// The terminated flag is persisted first and recovery told (even with the server
     /// down), then the pane closed (refused while recovery runs, unless the session
-    /// already came back).
+    /// already came back or, while recovery resumes, isn't waiting to be resumed).
     fn session_terminate(&self, project: &str, worktree: &str) -> BackendFuture<()> {
         let (p, w) = (project.to_string(), worktree.to_string());
         self.session_job(move |se, s| se.terminate(s, &p, &w))

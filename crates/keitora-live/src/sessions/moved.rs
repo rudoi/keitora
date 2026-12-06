@@ -53,13 +53,15 @@ pub struct MovedWaiting {
 pub(crate) const UNKNOWN_CONVERSATION: &str = "Its conversation isn't known.";
 
 impl Sessions {
-    /// Resume a brought-over session as `saved` says, and record what came of it.
+    /// Resume a brought-over session as `saved` says, under the resume's `hold`, and record
+    /// what came of it. A resume stopped on its way is cancelled.
     pub(super) fn resume_moved(
         &self,
         s: &State,
         t: &Target,
         wt: &str,
         saved: SavedLaunch,
+        hold: LaneHold,
     ) -> ResumeOutcomeKind {
         let how = match saved {
             SavedLaunch::Shell => LaunchHow::Shell,
@@ -72,27 +74,30 @@ impl Sessions {
                 return ResumeOutcomeKind::Failed(UNKNOWN_CONVERSATION.into());
             }
         };
-        match self.launch_moved(s, t, wt, how) {
+        match self.launch_moved(s, t, wt, how, hold) {
             Ok(l) => l.outcome.into(),
-            Err(e) => ResumeOutcomeKind::Failed(e.message().to_string()),
+            Err(LaunchFail::Stopped(_)) => ResumeOutcomeKind::Cancelled,
+            Err(LaunchFail::Error(e)) => ResumeOutcomeKind::Failed(e.message().to_string()),
         }
     }
 
-    /// Launch `t`'s worktree as `how` says, and record what came of it.
+    /// Launch `t`'s worktree as `how` says, under `hold`, and record what came of it. A
+    /// launch stopped on its way records nothing: the lane was stopped on purpose.
     fn launch_moved(
         &self,
         s: &State,
         t: &Target,
         wt: &str,
         how: LaunchHow,
-    ) -> Result<LaunchResult, BackendError> {
-        let launched = self.launch_target(s, t, wt, false, false, false, how);
+        hold: LaneHold,
+    ) -> Result<LaunchResult, LaunchFail> {
+        let launched = self.launch_target(s, t, wt, false, false, false, how, Some(hold));
         match &launched {
             Ok(_) => self.note_moved(t, wt, MovedResult::Reopened),
-            Err(e) => {
-                self.map.settled(&t.key, wt);
+            Err(LaunchFail::Error(e)) => {
                 self.note_moved(t, wt, MovedResult::Failed(e.message().to_string()));
             }
+            Err(LaunchFail::Stopped(_)) => {}
         }
         launched
     }
@@ -140,7 +145,10 @@ impl Sessions {
     }
 
     /// The person's `choice` for the session that didn't reopen. Whatever it starts clears
-    /// the saved launch once it runs; a choice that fails keeps it.
+    /// the saved launch once it runs; a choice that fails keeps it. The lane's claim comes
+    /// first, then everything the choice reads; a claim lost to another launch (a resume of
+    /// the lane, while recovery resumes) changes nothing. A choice that starts the lane tells
+    /// recovery it took it.
     pub(crate) fn moved_choose(
         &self,
         s: &State,
@@ -150,41 +158,49 @@ impl Sessions {
     ) -> Result<u64, BackendError> {
         self.refuse_held()?;
         let t = self.target(s, resolved, wt)?;
-        let flag = self.flag(&t.key, wt);
-        let saved = self.store.flags().launch(&t.key, wt).cloned();
-        let (true, false, Some(saved)) = (flag.live, flag.terminated, saved) else {
+        let claim = self
+            .map
+            .try_claim(&t.key, wt, Holder::Launch)
+            .map_err(|lost| lost_refusal(wt, lost))?;
+        // A launch's claim takes a lane with a pane; this choice never replaces one.
+        if self.map.get_raw(&t.key, wt).is_some() {
+            return Err(BackendError::Invalid(format!("@{wt} already runs")));
+        }
+        let read = self.store.read_lane(&t.key, wt);
+        let (true, false, Some(saved)) = (read.flag.live, read.flag.terminated, read.launch) else {
             return Err(BackendError::Invalid(format!(
                 "@{wt} has nothing to reopen"
             )));
         };
-        if self.map.get(&t.key, wt).is_some() || self.map.pending(&t.key, wt) {
-            return Err(BackendError::Invalid(format!("@{wt} already runs")));
-        }
         if s.holds.held(&session_key(&t, wt)) {
             return Err(BackendError::Unavailable(held_text(wt)));
         }
+        let hold = LaneHold {
+            claim,
+            epoch: read.epoch,
+        };
         let launched = match (choice, saved) {
             (MovedChoice::TryAgain, SavedLaunch::Agent { cli, session_id }) => {
                 let id = session_id;
-                self.launch_moved(s, &t, wt, LaunchHow::Exact { cli, id })
+                self.launch_moved(s, &t, wt, LaunchHow::Exact { cli, id }, hold)
             }
             (MovedChoice::TryAgain, SavedLaunch::Ask { .. }) => {
-                Err(BackendError::Invalid(UNKNOWN_CONVERSATION.into()))
+                Err(BackendError::Invalid(UNKNOWN_CONVERSATION.into()).into())
             }
             (MovedChoice::Shell, _) | (MovedChoice::TryAgain, SavedLaunch::Shell) => {
-                self.launch_moved(s, &t, wt, LaunchHow::Shell)
+                self.launch_moved(s, &t, wt, LaunchHow::Shell, hold)
             }
             (MovedChoice::StartNew, _) => {
-                let l = self.launch_target(s, &t, wt, false, true, false, LaunchHow::Usual);
-                match &l {
-                    Ok(_) => self.note_moved(&t, wt, MovedResult::Reopened),
-                    Err(_) => self.map.settled(&t.key, wt),
+                let how = LaunchHow::Usual;
+                let l = self.launch_target(s, &t, wt, false, true, false, how, Some(hold));
+                if l.is_ok() {
+                    self.note_moved(&t, wt, MovedResult::Reopened);
                 }
                 l
             }
         };
         s.send(Event::SessionsChanged);
-        launched.map(|l| l.gen)
+        launched.map(|l| l.gen).map_err(|e| e.into_error(wt))
     }
 
     /// The live lanes, by resolved name; one whose project doesn't resolve to a name of its

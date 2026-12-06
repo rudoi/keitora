@@ -1181,6 +1181,9 @@ fn scale_home_startup_gate(view: &str) -> &'static ScaleHomeStartupGate {
 const SESSION_LAUNCHES: u64 = 5;
 /// The resume suite's sessions.
 const RESUME_SESSIONS: u64 = 12;
+/// The longest a launch the person asks for may wait for recovery to admit it. Too noisy at
+/// tens of milliseconds for a relative gate, so it is a hard limit instead.
+const RESUME_USER_LAUNCH_BLOCKED_MAX_MS: f64 = 500.0;
 /// The session-start and resume suites' per-run timeouts: real launches on a real server.
 const SESSION_START_TIMEOUT_S: u64 = 300;
 const RESUME_TIMEOUT_S: u64 = 600;
@@ -1311,11 +1314,16 @@ fn session_start_scale_home() -> Suite {
 fn scale_home_resume() -> Suite {
     let n = RESUME_SESSIONS.to_string();
     let metrics = vec![
-        info("resume.all_resumed_ms", Unit::Ms),
-        info("resume.per_lane_ms.p50", Unit::Ms),
+        m("resume.all_resumed_ms", Unit::Ms),
+        m("resume.per_lane_ms.p50", Unit::Ms),
         info("resume.per_lane_ms.p95", Unit::Ms),
         info("resume.user_launch_blocked_ms", Unit::Ms),
+        info("resume.user_launch_ms", Unit::Ms),
+        info("resume.user_pane_running_ms", Unit::Ms),
         info("resume.headroom_wait_ms", Unit::Ms),
+        info("resume.max_overlap", Unit::Count),
+        info("resume.herdr_spawns_per_s", Unit::PerSec),
+        info("resume.final_cap", Unit::Count),
         info("counters.herdr_spawns", Unit::Count),
         info("counters.hist.worker_queue_wait_us.p95", Unit::Count),
     ];
@@ -1324,9 +1332,13 @@ fn scale_home_resume() -> Suite {
         Check::Eq("scenario", json!("home")),
         Check::Eq("resume.sessions", json!(RESUME_SESSIONS)),
         Check::Eq("resume.lanes_started", json!(RESUME_SESSIONS)),
-        Check::Eq("resume.alternates", json!(true)),
+        Check::Eq("resume.paired", json!(true)),
         Check::Eq("resume.failed", json!(0)),
         Check::Eq("resume.suspended", json!(0)),
+        Check::AtMost(
+            "resume.user_launch_blocked_ms",
+            RESUME_USER_LAUNCH_BLOCKED_MAX_MS,
+        ),
     ];
     checks.extend(server_checks());
     Suite::new(
@@ -1345,7 +1357,6 @@ fn scale_home_resume() -> Suite {
         &n,
     ]))
     .opt_in()
-    .never_baselined()
     .timeout(RESUME_TIMEOUT_S)
 }
 
@@ -2479,12 +2490,48 @@ mod tests {
             r.prepare.as_deref().unwrap(),
             ["perf", "resume", "--phase", "seed", "--sessions", "12"]
         );
-        assert!(gated(&r).is_empty(), "resume is information only");
+        assert_eq!(
+            gated(&r),
+            vec!["resume.all_resumed_ms", "resume.per_lane_ms.p50"]
+        );
+        // Pairing is checked; the alternating check is gone; overlap is reported, not checked.
+        let checked: Vec<String> = r.checks.iter().map(|c| format!("{c:?}")).collect();
+        assert!(
+            checked.iter().any(|c| c.contains("resume.paired")),
+            "{checked:?}"
+        );
+        assert!(
+            checked.iter().all(|c| !c.contains("alternates")),
+            "{checked:?}"
+        );
+        assert!(
+            checked.iter().all(|c| !c.contains("max_overlap")),
+            "{checked:?}"
+        );
+        for path in [
+            "resume.paired",
+            "resume.max_overlap",
+            "resume.user_launch_ms",
+            "resume.herdr_spawns_per_s",
+            "resume.final_cap",
+        ] {
+            let in_metrics = r.metrics.iter().any(|m| m.path == path);
+            assert_eq!(in_metrics, path != "resume.paired", "{path}");
+        }
+        assert!(r.metrics.iter().all(|m| !m.path.contains("alternates")));
+        assert_eq!(metric(&r, "resume.herdr_spawns_per_s").unit, Unit::PerSec);
+        assert_eq!(metric(&r, "resume.final_cap").unit, Unit::Count);
+        // Opt-in, baselined, gated on the run's total and its per-lane median.
+        assert!(r.opt_in && r.baselined);
+        assert_eq!(
+            gated(&r),
+            vec!["resume.all_resumed_ms", "resume.per_lane_ms.p50"]
+        );
         assert!(r.timeout_s.unwrap() > ss.timeout_s.unwrap());
         let resumed = json!({
             "run": "resume", "scenario": "home", "ok": true,
-            "resume": {"sessions": 12, "lanes_started": 12, "alternates": true,
-                       "failed": 0, "suspended": 0},
+            "resume": {"sessions": 12, "lanes_started": 12, "paired": true,
+                       "failed": 0, "suspended": 0, "user_launch_blocked_ms": 71.0},
             "home_server_stop": {"pid_gone": true, "job_empty": true},
         });
         assert!(
@@ -2492,10 +2539,16 @@ mod tests {
             "{:?}",
             r.failures(&resumed)
         );
+        let mut blocked = resumed.clone();
+        blocked["resume"]["user_launch_blocked_ms"] = json!(600.0);
+        assert!(
+            !r.failures(&blocked).is_empty(),
+            "a launch kept waiting past the limit fails the run"
+        );
         let suspended = json!({
             "run": "resume", "scenario": "home", "ok": true,
-            "resume": {"sessions": 12, "lanes_started": 12, "alternates": true,
-                       "failed": 0, "suspended": 1},
+            "resume": {"sessions": 12, "lanes_started": 12, "paired": true,
+                       "failed": 0, "suspended": 1, "user_launch_blocked_ms": 71.0},
             "home_server_stop": {"pid_gone": true, "job_empty": true},
         });
         assert!(!r.failures(&suspended).is_empty());

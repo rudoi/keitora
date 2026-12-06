@@ -1066,6 +1066,56 @@
         "value": 0.0,
         "source": "keitora-perf 694e875e-dirty, median of 10 runs"
       }
+    },
+    "scale-home-resume": {
+      "resume.all_resumed_ms": {
+        "value": 5205.994,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "resume.per_lane_ms.p50": {
+        "value": 2538.007,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "resume.per_lane_ms.p95": {
+        "value": 2612.911,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "resume.user_launch_blocked_ms": {
+        "value": 74.507,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "resume.user_launch_ms": {
+        "value": 2671.23,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "resume.user_pane_running_ms": {
+        "value": 2924.483,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "resume.headroom_wait_ms": {
+        "value": 30.363,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "resume.max_overlap": {
+        "value": 6.0,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "resume.herdr_spawns_per_s": {
+        "value": 17.227,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "resume.final_cap": {
+        "value": 6.0,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "counters.herdr_spawns": {
+        "value": 102.0,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      },
+      "counters.hist.worker_queue_wait_us.p95": {
+        "value": 32767.0,
+        "source": "keitora-perf 55ab5113, median of 10 runs"
+      }
     }
   },
   "machine": {

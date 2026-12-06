@@ -1202,11 +1202,13 @@ mod on_the_home {
             None,
         );
         wait_until("never held", WAIT, POLL, || b.state().holds.held(&key()));
+        let map = b.session_map().unwrap();
+        let old = map.get("proj", "alpha").unwrap().gen;
         host.clear();
         block_on(b.daemon_restart()).unwrap();
-        let map = b.session_map().unwrap();
+        // The restart may return before recovery clears the old binding: wait for the new.
         wait_until("alpha never resumed", WAIT, POLL, || {
-            map.get("proj", "alpha").is_some()
+            map.get("proj", "alpha").is_some_and(|b| b.gen > old)
         });
         let creates: Vec<String> = host
             .calls()

@@ -134,6 +134,7 @@ pub fn apply_hooks_at(
     if !allowed {
         return Ok(false);
     }
+    let _files = crate::locks::lock(&super::fill::AGY_FILES);
     let Some(existing) = super::json::read_json_or_skip(file, "antigravity hooks") else {
         return Ok(false);
     };
