@@ -5,7 +5,7 @@ use keitora_surfaces::tasks::{
     BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Priority, Task, TaskDetail,
     TaskUpdatePatch,
 };
-use keitora_surfaces::{ActiveTask, BackendError, BackendFuture, Tasks};
+use keitora_surfaces::{ActiveTask, BackendFuture, Tasks};
 
 use crate::mock::{Action, Demo};
 
@@ -24,24 +24,7 @@ impl Tasks for Demo {
     }
 
     fn task_get(&self, id: i64) -> BackendFuture<Option<TaskDetail>> {
-        let (hold, v) = {
-            let mut st = self.inner.lock();
-            let (fail, hold) = st.task_gets.begin();
-            let v = if fail {
-                Err(BackendError::Failed("injected failure: TaskGet".into()))
-            } else {
-                st.detail(id)
-            };
-            (hold, v)
-        };
-        match hold {
-            None => future::ready(v).boxed(),
-            Some(rx) => async move {
-                let _ = rx.await;
-                v
-            }
-            .boxed(),
-        }
+        self.gated_read(|st| &mut st.task_gets, "TaskGet", |st| st.detail(id))
     }
 
     fn task_new(

@@ -622,6 +622,8 @@ struct State {
     task_gets: ReadKnobs,
     /// `get_settings`'s knobs, as `task_gets`.
     settings_reads: ReadKnobs,
+    /// `worktree_activity`'s knobs, as `task_gets`.
+    activity_reads: ReadKnobs,
     update_status: UpdateStatus,
     update_phase: UpdatePhase,
     update_progress: Option<UpdateProgress>,
@@ -855,6 +857,7 @@ impl State {
             legacy: None,
             task_gets: ReadKnobs::default(),
             settings_reads: ReadKnobs::default(),
+            activity_reads: ReadKnobs::default(),
             update_status: UpdateStatus::Unchecked,
             update_phase: UpdatePhase::Idle,
             update_progress: None,
@@ -3392,6 +3395,41 @@ impl Demo {
         self.inner.lock().settings_reads.reads
     }
 
+    /// Hold every later `worktree_activity` read: each is answered from the state at the
+    /// call but delivered only on [`release_activity_reads`](Self::release_activity_reads),
+    /// in call order.
+    pub fn hold_activity_reads(&self) {
+        self.inner.lock().activity_reads.holding = true;
+    }
+
+    /// Deliver the held `worktree_activity` reads and stop holding.
+    pub fn release_activity_reads(&self) {
+        let held = {
+            let mut st = self.inner.lock();
+            st.activity_reads.holding = false;
+            std::mem::take(&mut st.activity_reads.held)
+        };
+        for tx in held {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Make the next `worktree_activity` read fail.
+    pub fn fail_next_activity_read(&self) {
+        self.inner.lock().activity_reads.fail += 1;
+    }
+
+    /// How many `worktree_activity` reads were made.
+    pub fn activity_reads(&self) -> u32 {
+        self.inner.lock().activity_reads.reads
+    }
+
+    /// Announce that a worktree's workflow selection changed, as the real backend does
+    /// when a background discovery finds a different `WORKFLOW_STATE.json`.
+    pub fn announce_activity_changed(&self) {
+        self.inner.emit(vec![Event::ActivityChanged]);
+    }
+
     /// Make the next `kind` call fail (stackable: each call arms one more failure).
     pub fn fail_next(&self, kind: ActionKind) {
         *self.inner.lock().fail_next.entry(kind).or_insert(0) += 1;
@@ -3918,6 +3956,35 @@ impl Demo {
     fn read<T: Send + 'static>(&self, f: impl FnOnce(&State) -> T) -> BackendFuture<T> {
         let v = f(&self.inner.lock());
         future::ready(Ok(v)).boxed()
+    }
+
+    /// A read gated by the [`ReadKnobs`] `knobs` picks out: counted, failed with an
+    /// injected `what` error when a failure is armed, else answered by `f` from the state
+    /// at the call; delivered at once, or on release while the knobs are holding.
+    fn gated_read<T: Send + 'static>(
+        &self,
+        knobs: impl FnOnce(&mut State) -> &mut ReadKnobs,
+        what: &str,
+        f: impl FnOnce(&State) -> BackendResult<T>,
+    ) -> BackendFuture<T> {
+        let (hold, v) = {
+            let mut st = self.inner.lock();
+            let (fail, hold) = knobs(&mut st).begin();
+            let v = if fail {
+                Err(BackendError::Failed(format!("injected failure: {what}")))
+            } else {
+                f(&st)
+            };
+            (hold, v)
+        };
+        match hold {
+            None => future::ready(v).boxed(),
+            Some(rx) => async move {
+                let _ = rx.await;
+                v
+            }
+            .boxed(),
+        }
     }
 
     fn try_read<T: Send + 'static>(

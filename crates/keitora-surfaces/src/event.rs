@@ -64,6 +64,9 @@ pub enum Event {
     DepsProgress(DepsProgressEvent),
     /// `perf://snapshot`: a new sample is ready; re-read `perf_snapshot`.
     PerfSnapshot,
+    /// A background discovery changed a worktree's workflow selection: re-read
+    /// `worktree_activity`.
+    ActivityChanged,
     /// `transfer://progress`: advisory; every subscriber filters by project and worktree.
     TransferProgress(TransferProgress),
     /// `agent-updates://prompt`: a launch found the CLI on its own update screen.

@@ -140,6 +140,10 @@ fn info(path: &str, unit: Unit) -> Metric {
 /// The plan's budgets (first frame, memory with surfaces loaded, idle CPU without
 /// pulses, the UI's share of a keystroke).
 const FIRST_FRAME_BUDGET_MS: f64 = 300.0;
+/// The scale-home rail view's first frame, now that the rail shows before activity is read.
+const SCALE_HOME_RAIL_FIRST_FRAME_BUDGET_MS: f64 = 500.0;
+/// The scale-home focus view's first frame relative to the live backend opening.
+const SCALE_HOME_FOCUS_FIRST_FRAME_AFTER_LIVE_OPEN_BUDGET_MS: f64 = 150.0;
 const MEMORY_BUDGET_MIB: f64 = 60.0;
 const IDLE_CPU_BUDGET_PCT: f64 = 1.0;
 const KEYSTROKE_UI_BUDGET_MS: f64 = 3.0;
@@ -1108,7 +1112,7 @@ pub const SCALE_HOME_SUITES: [&str; 4] = [
 pub const SCALE_HOME_RESUME: &str = "scale-home-resume";
 
 /// The startup phases a run on a home stamps (Windows only), reported for information.
-pub const SCALE_HOME_PHASES: [&str; 26] = [
+pub const SCALE_HOME_PHASES: [&str; 28] = [
     "home_open",
     "live_open",
     "status_publisher_open_start",
@@ -1135,7 +1139,43 @@ pub const SCALE_HOME_PHASES: [&str; 26] = [
     "first_rail_apply",
     "activity_compute_start",
     "activity_compute_done",
+    "first_activity_apply",
+    "discovery_first_pass_done",
 ];
+
+/// A scale-home startup view's first-frame gate: the metric it gates and its budget, and
+/// the first-frame metrics it reports for information.
+struct ScaleHomeStartupGate {
+    view: &'static str,
+    gated: &'static str,
+    budget_ms: f64,
+    info: &'static [&'static str],
+}
+
+/// The rail view gates the first frame itself. The focus view's first frame waits on the
+/// live backend, so it is judged from the moment that backend opened and reported as is.
+const SCALE_HOME_STARTUP_GATES: [ScaleHomeStartupGate; 2] = [
+    ScaleHomeStartupGate {
+        view: "rail",
+        gated: "startup.first_frame_ms",
+        budget_ms: SCALE_HOME_RAIL_FIRST_FRAME_BUDGET_MS,
+        info: &[],
+    },
+    ScaleHomeStartupGate {
+        view: "focus",
+        gated: "startup.first_frame_after_live_open_ms",
+        budget_ms: SCALE_HOME_FOCUS_FIRST_FRAME_AFTER_LIVE_OPEN_BUDGET_MS,
+        info: &["startup.first_frame_ms"],
+    },
+];
+
+/// `view`'s entry in [`SCALE_HOME_STARTUP_GATES`].
+fn scale_home_startup_gate(view: &str) -> &'static ScaleHomeStartupGate {
+    SCALE_HOME_STARTUP_GATES
+        .iter()
+        .find(|g| g.view == view)
+        .unwrap_or_else(|| panic!("no scale-home startup gate for view {view:?}"))
+}
 
 /// The session-start suite's launches (the first cold, four warm).
 const SESSION_LAUNCHES: u64 = 5;
@@ -1158,11 +1198,13 @@ fn scale_home_checks(view: &'static str) -> Vec<Check> {
 
 fn scale_home_startup(name: &'static str, view: &'static str) -> Suite {
     let all = all_groups(SCALE);
-    let mut metrics = vec![
-        m("startup.first_frame_ms", Unit::StartupMs),
+    let gate = scale_home_startup_gate(view);
+    let mut metrics = vec![m(gate.gated, Unit::StartupMs).budget(gate.budget_ms)];
+    metrics.extend(gate.info.iter().map(|p| info(p, Unit::StartupMs)));
+    metrics.extend([
         m("startup.loaded_ms", Unit::StartupMs),
         m("memory_after_load.memory_mib", Unit::Mib).os_optional(),
-    ];
+    ]);
     metrics.extend(
         SCALE_HOME_PHASES
             .iter()
@@ -2342,14 +2384,32 @@ mod tests {
             let s = scale_home(name);
             assert_eq!(&s.args[..4], ["perf", "startup", "--view", view]);
             assert_eq!(s.args[5], all_groups(SCALE));
+            let (first, budget) = if view == "focus" {
+                (
+                    "startup.first_frame_after_live_open_ms",
+                    SCALE_HOME_FOCUS_FIRST_FRAME_AFTER_LIVE_OPEN_BUDGET_MS,
+                )
+            } else {
+                (
+                    "startup.first_frame_ms",
+                    SCALE_HOME_RAIL_FIRST_FRAME_BUDGET_MS,
+                )
+            };
             assert_eq!(
                 gated(&s),
-                vec![
-                    "startup.first_frame_ms",
-                    "startup.loaded_ms",
-                    "memory_after_load.memory_mib"
-                ]
+                vec![first, "startup.loaded_ms", "memory_after_load.memory_mib"]
             );
+            let first_metric = s.metrics.iter().find(|m| m.path == first).unwrap();
+            assert_eq!(first_metric.budget, Some(budget), "{name}");
+            assert_eq!(first_metric.unit, Unit::StartupMs, "{name}");
+            if view == "focus" {
+                assert!(
+                    s.metrics
+                        .iter()
+                        .any(|m| m.path == "startup.first_frame_ms" && !m.gated),
+                    "focus reports the raw first frame"
+                );
+            }
             for p in SCALE_HOME_PHASES {
                 let path = format!("startup.phases.{p}");
                 assert!(

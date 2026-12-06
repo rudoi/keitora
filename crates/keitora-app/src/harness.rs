@@ -126,7 +126,9 @@ pub mod settings {
 /// The startup phases.
 #[cfg(feature = "perf")]
 pub mod startup_phases {
-    pub use crate::startup_phases::{json, stamp_at, status_publisher_open_ms};
+    pub use crate::startup_phases::{
+        first_frame_after_live_open_ms, json, stamp_at, status_publisher_open_ms,
+    };
 }
 
 /// The named-moment sink the lower crates stamp through (the harness installs its own for a

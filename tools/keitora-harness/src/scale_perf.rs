@@ -380,7 +380,7 @@ impl ScaleKind for RailScroll {
     fn start(run: &RailScrollRun, ctx: ScenarioCtx, cx: &mut App) {
         let (handle, rail, reduced) = (ctx.window, ctx.rail, ctx.reduced_motion);
         let run = run.clone();
-        RailView::when_loaded(&rail.clone(), cx, move |cx| {
+        RailView::when_settled(&rail.clone(), cx, move |cx| {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(SCROLL_SETTLE).await;
                 let _ = cx.update_window(handle, move |_, window, cx| {

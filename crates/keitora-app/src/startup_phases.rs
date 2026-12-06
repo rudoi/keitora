@@ -92,12 +92,25 @@ mod imp {
     /// start stamp in `phases` (a `startup.phases` object), in milliseconds. `None` unless
     /// both stamps are there.
     pub fn status_publisher_open_ms(phases: &Value) -> Option<f64> {
-        let at = |k: &str| phases.get(k).and_then(Value::as_f64);
-        let (start, end) = (
-            at("status_publisher_open_start")?,
-            at("status_publisher_open")?,
-        );
-        Some(((end - start) * 1000.0).round() / 1000.0)
+        let start = at(phases, "status_publisher_open_start")?;
+        let end = at(phases, "status_publisher_open")?;
+        Some(span_ms(start, end))
+    }
+
+    /// How long after the live backend opened the first frame was drawn: `first_frame_ms`
+    /// minus the `live_open` stamp in `phases`, in milliseconds. `None` without `live_open`.
+    pub fn first_frame_after_live_open_ms(first_frame_ms: f64, phases: &Value) -> Option<f64> {
+        Some(span_ms(at(phases, "live_open")?, first_frame_ms))
+    }
+
+    /// The stamp `key` in `phases` (a `startup.phases` object), if present.
+    fn at(phases: &Value, key: &str) -> Option<f64> {
+        phases.get(key).and_then(Value::as_f64)
+    }
+
+    /// `end - start` in milliseconds, rounded to three decimals.
+    fn span_ms(start: f64, end: f64) -> f64 {
+        ((end - start) * 1000.0).round() / 1000.0
     }
 
     /// Every stamp so far, as `startup.phases` reports them.
@@ -168,6 +181,16 @@ mod tests {
         let end_only = serde_json::json!({ "status_publisher_open": 40.0 });
         assert_eq!(status_publisher_open_ms(&end_only), None);
         assert_eq!(status_publisher_open_ms(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn first_frame_after_live_open_needs_the_live_open_stamp() {
+        let phases = serde_json::json!({ "live_open": 100.25 });
+        assert_eq!(first_frame_after_live_open_ms(350.5, &phases), Some(250.25));
+        assert_eq!(
+            first_frame_after_live_open_ms(350.5, &serde_json::json!({ "main": 1.0 })),
+            None
+        );
     }
 
     #[test]

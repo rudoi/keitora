@@ -469,6 +469,8 @@ fn the_activity_poll_feeds_the_store(cx: &mut TestAppContext) {
     let store = opts.store(clock);
     let rail = cx.new(|cx| RailView::new(keitora, store, opts, cx));
     cx.run_until_parked();
+    // The follow-up read has landed: the poll is the only source of the change below.
+    assert!(cx.read(|cx| rail.read(cx).activity_settled()));
     let before = cx.read(|cx| rail.read(cx).store().snap.activity.clone());
     // A tick moves the mock's builds; only the poll brings them to the rail.
     mock.tick();
@@ -483,6 +485,168 @@ fn the_activity_poll_feeds_the_store(cx: &mut TestAppContext) {
         cx.read(|cx| rail.read(cx).store().snap.activity.clone()),
         before
     );
+}
+
+// ── Activity after the first batch ──────────────────────────────────────────
+
+/// A rail over `scenario` whose activity reads are held from the start.
+fn open_held(cx: &mut TestAppContext, scenario: &str) -> Rig {
+    init(cx);
+    let mock = Demo::named(scenario, Arc::new(ManualTimer::new())).unwrap();
+    mock.hold_activity_reads();
+    open_on(cx, mock, RailOptions::in_memory(false))
+}
+
+#[gpui::test]
+fn the_rail_loads_before_activity_and_settles_when_it_lands(cx: &mut TestAppContext) {
+    let r = open_held(cx, "normal");
+    assert!(r.read(cx, |v| v.loaded()));
+    assert!(!r.read(cx, |v| v.activity_settled()));
+    assert!(r.read(cx, |v| v.store().snap.activity.is_empty()));
+    assert!(
+        r.props(cx).iter().any(|p| !p.group.lanes.is_empty()),
+        "lanes show before activity"
+    );
+    assert!(r.exists(cx, ids::lane("my-game", "alpha")));
+    assert_eq!(
+        r.mock.activity_reads(),
+        1,
+        "one follow-up read, after the batch"
+    );
+
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let seen = calls.clone();
+    cx.update(|cx| RailView::when_settled(&r.rail, cx, move |_| seen.set(seen.get() + 1)));
+    cx.run_until_parked();
+    assert_eq!(calls.get(), 0);
+
+    r.mock.release_activity_reads();
+    cx.run_until_parked();
+    assert!(r.read(cx, |v| v.activity_settled()));
+    assert!(!r.read(cx, |v| v.store().snap.activity.is_empty()));
+    assert_eq!(calls.get(), 1);
+    r.rail.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(calls.get(), 1);
+}
+
+#[gpui::test]
+fn a_failed_follow_up_read_still_settles(cx: &mut TestAppContext) {
+    init(cx);
+    let mock = Demo::named("normal", Arc::new(ManualTimer::new())).unwrap();
+    mock.fail_next_activity_read();
+    let r = open_on(cx, mock, RailOptions::in_memory(false));
+    assert!(r.read(cx, |v| v.loaded() && v.activity_settled()));
+    assert!(r.read(cx, |v| v.store().snap.activity.is_empty()));
+}
+
+#[gpui::test]
+fn events_keep_flowing_while_the_follow_up_read_is_held(cx: &mut TestAppContext) {
+    let r = open_held(cx, "normal");
+    assert_eq!(
+        r.read(cx, |v| v.store().active_resolved().map(str::to_string)),
+        Some("my-game".into())
+    );
+    // Switched behind the rail's back: only the event loop brings it in.
+    block_on(keitora_surfaces::Projects::set_active_project(
+        &r.mock, "proj",
+    ))
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        r.read(cx, |v| v.store().active_resolved().map(str::to_string)),
+        Some("proj-core".into())
+    );
+    assert!(!r.read(cx, |v| v.activity_settled()));
+    r.mock.release_activity_reads();
+    cx.run_until_parked();
+    assert!(r.read(cx, |v| v.activity_settled()));
+}
+
+#[gpui::test]
+fn an_activity_change_announcement_reads_activity_again(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    assert!(r.read(cx, |v| v.activity_settled()));
+    let reads = r.mock.activity_reads();
+    // A tick moves the builds; the announcement is what brings them in (no poll here).
+    let before = r.read(cx, |v| v.store().snap.activity.clone());
+    r.mock.tick();
+    cx.run_until_parked();
+    assert_eq!(r.read(cx, |v| v.store().snap.activity.clone()), before);
+    r.mock.announce_activity_changed();
+    cx.run_until_parked();
+    assert_eq!(r.mock.activity_reads(), reads + 1);
+    assert_ne!(r.read(cx, |v| v.store().snap.activity.clone()), before);
+}
+
+#[gpui::test]
+fn an_announcement_before_the_follow_up_lands_settles_the_rail(cx: &mut TestAppContext) {
+    let r = open_held(cx, "normal");
+    r.mock.announce_activity_changed();
+    cx.run_until_parked();
+    // Queued behind the held follow-up rather than read alongside it.
+    assert_eq!(r.mock.activity_reads(), 1);
+    assert!(!r.read(cx, |v| v.activity_settled()));
+    r.mock.release_activity_reads();
+    cx.run_until_parked();
+    assert_eq!(
+        r.mock.activity_reads(),
+        2,
+        "the announcement read once after"
+    );
+    assert!(r.read(cx, |v| v.activity_settled()));
+    assert!(!r.read(cx, |v| v.store().snap.activity.is_empty()));
+}
+
+#[gpui::test]
+fn announcements_during_a_held_read_coalesce_and_never_block_events(cx: &mut TestAppContext) {
+    let r = open_held(cx, "normal");
+    for _ in 0..3 {
+        r.mock.announce_activity_changed();
+    }
+    cx.run_until_parked();
+    assert_eq!(
+        r.mock.activity_reads(),
+        1,
+        "only the held follow-up is in flight"
+    );
+    // Events behind the announcements are applied while the read is still held.
+    block_on(keitora_surfaces::Projects::set_active_project(
+        &r.mock, "proj",
+    ))
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        r.read(cx, |v| v.store().active_resolved().map(str::to_string)),
+        Some("proj-core".into())
+    );
+    r.mock.release_activity_reads();
+    cx.run_until_parked();
+    assert_eq!(
+        r.mock.activity_reads(),
+        2,
+        "three announcements cost one more read"
+    );
+    assert!(r.read(cx, |v| v.activity_settled()));
+}
+
+#[gpui::test]
+fn the_first_activity_apply_from_any_source_is_stamped(cx: &mut TestAppContext) {
+    use keitora_probe_counters::stamps::with_recorder;
+    let (r, held) = with_recorder(|| open_held(cx, "normal"));
+    assert!(!held.contains(&"first_activity_apply"), "{held:?}");
+    // Held reads stamp nothing; the first answer after the release does, once.
+    let (_, seen) = with_recorder(|| {
+        r.mock.announce_activity_changed();
+        cx.run_until_parked();
+    });
+    assert_eq!(r.mock.activity_reads(), 1);
+    r.mock.release_activity_reads();
+    let (_, later) = with_recorder(|| cx.run_until_parked());
+    let count = |v: &[&str]| v.iter().filter(|n| **n == "first_activity_apply").count();
+    assert_eq!(count(&seen), 0, "{seen:?}");
+    assert_eq!(count(&later), 1, "{later:?}");
+    assert!(r.read(cx, |v| v.activity_settled()));
 }
 
 // ── Live ticks and pulses: what re-renders ──────────────────────────────────
@@ -2162,6 +2326,36 @@ fn when_loaded_runs_once_after_the_initial_load(cx: &mut TestAppContext) {
     assert_eq!(calls.get(), 2);
 }
 
+#[gpui::test]
+fn when_settled_runs_once_after_the_first_activity_apply(cx: &mut TestAppContext) {
+    init(cx);
+    let mock = Demo::named("normal", Arc::new(ManualTimer::new())).unwrap();
+    let clock = Arc::new(FixedClock::new(mock.now_ms()));
+    let keitora = mock.keitora();
+    let opts = RailOptions::in_memory(false);
+    let store = opts.store(clock);
+    let rail = cx.new(|cx| RailView::new(keitora, store, opts, cx));
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (seen, r) = (calls.clone(), rail.clone());
+    cx.update(|cx| {
+        RailView::when_settled(&rail, cx, move |cx| {
+            let v = r.read(cx);
+            assert!(v.loaded() && v.activity_settled());
+            seen.set(seen.get() + 1);
+        })
+    });
+    assert_eq!(calls.get(), 0);
+    cx.run_until_parked();
+    assert_eq!(calls.get(), 1);
+    // Later notifications don't call it again; a late registration runs at once.
+    rail.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(calls.get(), 1);
+    let seen = calls.clone();
+    cx.update(|cx| RailView::when_settled(&rail, cx, move |_| seen.set(seen.get() + 1)));
+    assert_eq!(calls.get(), 2);
+}
+
 // ── Dock ─────────────────────────────────────────────────────────────────────
 
 #[gpui::test]
@@ -2836,6 +3030,42 @@ fn holding_a_drag_near_the_bottom_edge_scrolls_the_list(cx: &mut TestAppContext)
         f32::from(r.read(cx, |v| v.scroll_handle().offset().y)),
         held
     );
+    r.press(cx, "escape");
+    assert!(r.read(cx, |v| v.store().drag().is_none()));
+}
+
+#[gpui::test]
+fn scroll_and_drag_survive_an_activity_apply_that_changes_lane_heights(cx: &mut TestAppContext) {
+    init(cx);
+    let mock = Demo::named("large", Arc::new(ManualTimer::new())).unwrap();
+    mock.hold_activity_reads();
+    let r = open_sized(cx, mock, 500.);
+    assert!(!r.read(cx, |v| v.activity_settled()));
+    let height =
+        |cx: &mut TestAppContext| r.read(cx, |v| v.store().layout().cards.last().map(|c| c.bottom));
+    let tall_before = height(cx);
+    let first = r.keys(cx)[0].clone();
+    r.lift(cx, &first);
+    assert_eq!(r.dragging(cx), std::slice::from_ref(&first));
+    r.read(cx, |v| {
+        v.scroll_handle().set_offset(point(px(0.), px(-60.)))
+    });
+    r.win(cx, |_, _| ());
+    let offset = r.read(cx, |v| v.scroll_handle().offset());
+    let slot = r.read(cx, |v| v.store().drag().map(|d| d.slot));
+
+    r.mock.release_activity_reads();
+    cx.run_until_parked();
+    r.win(cx, |_, _| ());
+    assert!(r.read(cx, |v| v.activity_settled()));
+    assert_ne!(
+        height(cx),
+        tall_before,
+        "activity rows change the lane heights"
+    );
+    assert_eq!(r.read(cx, |v| v.scroll_handle().offset()), offset);
+    assert_eq!(r.dragging(cx), [first]);
+    assert_eq!(r.read(cx, |v| v.store().drag().map(|d| d.slot)), slot);
     r.press(cx, "escape");
     assert!(r.read(cx, |v| v.store().drag().is_none()));
 }

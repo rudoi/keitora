@@ -123,6 +123,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+# Observes the startup stamps a rail test takes.
+keitora-probe-counters = { path = "../keitora-probe-counters", features = ["record"] }
 # Binds sessions on the real backend's session map, for the session pane source's tests.
 keitora-live = { path = "../keitora-live", features = ["test-support"] }
 # Temporary folders for the Unix single-instance tests.
