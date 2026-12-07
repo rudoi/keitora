@@ -9,8 +9,9 @@
 //!
 //! Also here: which updater a run gets ([`pick`]), the background checks
 //! ([`schedule_checks`]), what quitting for an update does besides closing the windows
-//! ([`UpdateQuit`]: stop the app's managed server, commit the staged install), and the close
-//! hold ([`close_hold`]: a close cancels a download, and waits out an apply).
+//! ([`UpdateQuit`]: stop the app's managed server unless the update keeps its build, commit the
+//! staged install), and the close hold ([`close_hold`]: a close cancels a download, and waits
+//! out an apply).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +21,10 @@ use crate::banners::update::{
 };
 use futures::StreamExt;
 use gpui_kit::{App, AppContext, Context, Entity, Global, Task};
+use keitora_core::herdr_build;
 use keitora_surfaces::updates::{UpdatePhase, UpdateStatus};
 use keitora_surfaces::{UpdateEvent, Updates};
+use keitora_updater::bundle::HERDR_DIR;
 use keitora_updater::install::{self, InstallerRunner, Pending};
 use keitora_updater::latest;
 use keitora_updater::manifest::{self, Platform};
@@ -111,12 +114,42 @@ pub fn pick(
     }
 }
 
-/// The home's terminal server, whose bundled herdr an update replaces with the app: it outlives
-/// the app, so it must be stopped before the installer runs, or its locked files can't be
-/// replaced.
+/// The keitora-herdr build a staged update carries, as far as the app can tell before it quits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StagedHerdr {
+    /// Windows: an installer program runs, and it decides about the server (it compares the
+    /// installed build with its own and stops the server only when they differ).
+    Installer,
+    /// macOS: the staged bundle has no readable `build-fingerprint` (an older or a
+    /// development bundle).
+    Unknown,
+    /// macOS: the staged bundle's build fingerprint.
+    Build(String),
+}
+
+impl StagedHerdr {
+    /// What `pending` stages: a bundle (macOS) is read for its bundled herdr's fingerprint;
+    /// anything else is an installer. Only reads.
+    pub fn of(pending: &Pending) -> StagedHerdr {
+        let Some(bundle) = pending.staged_bundle() else {
+            return StagedHerdr::Installer;
+        };
+        match herdr_build::read_beside(&bundle.join(HERDR_DIR), |f| std::fs::read_to_string(f)) {
+            Some(build) => StagedHerdr::Build(build.fingerprint),
+            None => StagedHerdr::Unknown,
+        }
+    }
+}
+
+/// The home's terminal server, whose bundled herdr an update may replace with the app. It
+/// outlives the app, so when the update replaces its build it must be stopped before the swap,
+/// or the swapped-in app would find a server of another build. A Windows installer decides on
+/// its own (it stops the server only for a changed build), and a macOS bundle that carries the
+/// build the server runs leaves it running, to be adopted by the new app.
 pub trait ManagedServer {
-    /// Stop the server and wait for it to exit; an error stops the update.
-    fn stop_for_update(&self) -> Result<(), String>;
+    /// Stop the server for an update, or leave it when the staged build is the one it runs;
+    /// a stop waits for it to exit, and an error stops the update.
+    fn stop_for_update(&self, staged: &StagedHerdr) -> Result<(), String>;
 }
 
 /// An app that runs no managed server (the tests' quit).
@@ -125,15 +158,15 @@ pub struct NoManagedServer;
 
 #[cfg(test)]
 impl ManagedServer for NoManagedServer {
-    fn stop_for_update(&self) -> Result<(), String> {
+    fn stop_for_update(&self, _: &StagedHerdr) -> Result<(), String> {
         Ok(())
     }
 }
 
-/// What a quit for an update does before the windows close: stop the managed server, then
-/// commit the staged install. `main` runs it once the app has quit; on macOS, whose app loop
-/// never returns, the quit runs it once the windows have closed. Set only for the release
-/// updater.
+/// What a quit for an update does before the windows close: stop the managed server unless the
+/// staged update keeps its build ([`ManagedServer::stop_for_update`]), then commit the staged
+/// install. `main` runs it once the app has quit; on macOS, whose app loop never returns, the
+/// quit runs it once the windows have closed. Set only for the release updater.
 pub struct UpdateQuit {
     pub pending: Pending,
     pub server: Box<dyn ManagedServer>,
@@ -143,12 +176,13 @@ pub struct UpdateQuit {
 impl Global for UpdateQuit {}
 
 impl UpdateQuit {
-    /// Stop the server and commit the install.
+    /// Stop the server, unless the staged update keeps its build, and commit the install.
     pub fn commit(&self) -> Result<(), String> {
         if !self.pending.is_staged() {
             return Err("No update is staged.".into());
         }
-        self.server.stop_for_update()?;
+        let staged = StagedHerdr::of(&self.pending);
+        self.server.stop_for_update(&staged)?;
         self.pending.commit();
         Ok(())
     }
@@ -340,8 +374,9 @@ impl UpdatesStore {
         .detach();
     }
 
-    /// Installing restarts the terminals (the home's server, which outlives the app, is
-    /// stopped for it): the banner says so.
+    /// Installing may restart the terminals (the home's server, which outlives the app, is
+    /// stopped for it unless the update carries the build it runs, which can't be told before
+    /// the update is downloaded): the banner says so.
     pub fn set_restarts_terminals(&mut self, cx: &mut Context<Self>) {
         if !self.state.restarts_terminals {
             self.state.restarts_terminals = true;
@@ -369,6 +404,87 @@ impl UpdatesStore {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::Path;
+
+    use keitora_updater::install::InstallCommand;
+
+    use super::*;
+    use crate::state_file::tests::TempDir;
+
+    const FP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A macOS update staged at `<dir>/.Keitora.app.update`, its bundled herdr's
+    /// `build-fingerprint` holding `fingerprint` (none: no file). Nothing is swapped.
+    pub(crate) fn mac_staged(dir: &Path, fingerprint: Option<&str>) -> Pending {
+        let staged = dir.join(".Keitora.app.update");
+        let herdr = staged.join(HERDR_DIR);
+        std::fs::create_dir_all(&herdr).unwrap();
+        if let Some(text) = fingerprint {
+            std::fs::write(herdr.join(herdr_build::FILE), text).unwrap();
+        }
+        let pending = Pending::default();
+        pending.stage(InstallCommand::reopen_after_swap(
+            &dir.join("Keitora.app"),
+            &staged,
+        ));
+        pending
+    }
+
+    #[test]
+    fn an_installer_stages_installer() {
+        let pending = Pending::default();
+        pending.stage(InstallCommand::nsis(Path::new(
+            "C:/x/updates/Keitora_0.2.0_x64-setup.exe",
+        )));
+        assert_eq!(StagedHerdr::of(&pending), StagedHerdr::Installer);
+        // Nothing staged reads the same; the quit refuses it before any stop.
+        assert_eq!(StagedHerdr::of(&Pending::default()), StagedHerdr::Installer);
+    }
+
+    #[test]
+    fn a_staged_bundle_with_a_fingerprint_file_is_a_build() {
+        let tmp = TempDir::new("staged-build");
+        let pending = mac_staged(&tmp.0, Some(&format!("{FP}\n0.9.5-keitora.0123456789ab\n")));
+        assert_eq!(StagedHerdr::of(&pending), StagedHerdr::Build(FP.into()));
+        // Read only: still staged, uncommitted, the bundle where it was.
+        assert!(pending.is_staged());
+        assert_eq!(pending.take_committed(), None);
+        assert!(tmp.0.join(".Keitora.app.update").join(HERDR_DIR).exists());
+    }
+
+    #[test]
+    fn a_staged_bundle_without_one_is_unknown() {
+        let tmp = TempDir::new("staged-unknown");
+        assert_eq!(
+            StagedHerdr::of(&mac_staged(&tmp.0, None)),
+            StagedHerdr::Unknown
+        );
+        // A file that isn't a fingerprint (one line, upper case, not hex) is no better.
+        for bad in [
+            FP.to_string(),
+            format!("{}\n0.9.5", FP.to_uppercase()),
+            "not a fingerprint\n0.9.5".to_string(),
+            String::new(),
+        ] {
+            let tmp = TempDir::new("staged-bad");
+            assert_eq!(
+                StagedHerdr::of(&mac_staged(&tmp.0, Some(&bad))),
+                StagedHerdr::Unknown,
+                "{bad:?}"
+            );
+        }
+        // A staged path that is gone reads as unknown too.
+        let pending = Pending::default();
+        pending.stage(InstallCommand::reopen_after_swap(
+            &tmp.0.join("Keitora.app"),
+            &tmp.0.join("gone.app"),
+        ));
+        assert_eq!(StagedHerdr::of(&pending), StagedHerdr::Unknown);
     }
 }
 

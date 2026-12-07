@@ -210,6 +210,8 @@ mod tests {
         let herdr = Sidecar {
             dir: Default::default(),
             version: HERDR.into(),
+            info: Default::default(),
+            fingerprint: String::new(),
         };
         // Signed with the app (a copy of it is): nothing more to say about it.
         let s = summary(

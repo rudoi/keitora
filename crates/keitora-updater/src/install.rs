@@ -127,6 +127,18 @@ impl Pending {
         self.0.lock().expect("pending install").is_some()
     }
 
+    /// The bundle a staged macOS swap would put in place (it is already extracted and checked
+    /// there); `None` when nothing is staged or the staged install is a program of its own (a
+    /// Windows installer).
+    pub fn staged_bundle(&self) -> Option<PathBuf> {
+        self.0
+            .lock()
+            .expect("pending install")
+            .as_ref()
+            .and_then(|s| s.command.swap.as_ref())
+            .map(|swap| swap.staged.clone())
+    }
+
     /// Commit the staged install (the app is quitting for it). False when nothing is staged.
     pub fn commit(&self) -> bool {
         match self.0.lock().expect("pending install").as_mut() {
@@ -461,6 +473,43 @@ mod tests {
         DryRun.run(&c).unwrap();
         // Nothing was swapped: neither path exists.
         assert!(!Path::new("/Applications/.Keitora.app.update").exists());
+    }
+
+    #[test]
+    fn the_staged_bundle_is_the_swap_s_staged_path_and_an_installer_has_none() {
+        let pending = Pending::default();
+        let staged = Path::new("/Applications/.Keitora.app.update");
+        pending.stage(InstallCommand::reopen_after_swap(
+            Path::new("/Applications/Keitora.app"),
+            staged,
+        ));
+        assert_eq!(pending.staged_bundle().as_deref(), Some(staged));
+        // Reading it changes nothing: still staged, uncommitted.
+        assert!(pending.is_staged());
+        assert_eq!(pending.take_committed(), None);
+        assert_eq!(pending.staged_bundle().as_deref(), Some(staged));
+        // Committed, it is still the same bundle.
+        assert!(pending.commit());
+        assert_eq!(pending.staged_bundle().as_deref(), Some(staged));
+        // A Windows installer, or a plain reopen, stages no bundle.
+        pending.stage(cmd("C:/x/updates/Keitora_0.2.0_x64-setup.exe"));
+        assert_eq!(pending.staged_bundle(), None);
+        pending.stage(InstallCommand::reopen(Path::new(
+            "/Applications/Keitora.app",
+        )));
+        assert_eq!(pending.staged_bundle(), None);
+    }
+
+    #[test]
+    fn nothing_staged_has_no_staged_bundle() {
+        let pending = Pending::default();
+        assert_eq!(pending.staged_bundle(), None);
+        pending.stage(InstallCommand::reopen_after_swap(
+            Path::new("/Applications/Keitora.app"),
+            Path::new("/Applications/.Keitora.app.update"),
+        ));
+        pending.clear();
+        assert_eq!(pending.staged_bundle(), None);
     }
 
     #[test]

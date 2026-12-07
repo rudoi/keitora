@@ -25,9 +25,10 @@ fn rig() -> Rig {
     let mock = Demo::named("normal", Arc::new(ManualTimer::new())).expect("scenario");
     let ctl = BannerController::new(mock.keitora());
     let mut store = BannerStore::default();
-    let (recovery, agent) = ctl.seeds();
+    let (recovery, agent, daemon) = ctl.seeds();
     store.seed_recovery(block_on(recovery).unwrap());
     store.seed_agent(block_on(agent).unwrap());
+    store.seed_daemon(block_on(daemon).unwrap());
     mock.clear_log();
     Rig { mock, ctl, store }
 }
@@ -279,4 +280,68 @@ fn events_number_the_runs_and_later_needs_an_available_release() {
     r.available(CliKind::Claude);
     assert!(r.store.later(CliKind::Claude));
     assert_eq!(r.store.later.get(CliKind::Claude).as_deref(), Some("2.1.0"));
+}
+
+// ---- the restart advice ---------------------------------------------------------------
+
+fn daemon(state: DaemonState, restart_advised: bool) -> Event {
+    Event::DaemonStatus(DaemonInfo {
+        state,
+        restart_advised,
+        ..DaemonInfo::never_started()
+    })
+}
+
+#[test]
+fn the_restart_advice_shows_only_while_advised_and_connected() {
+    let mut r = rig();
+    assert!(r.store.daemon_connected, "seeded from the normal scenario");
+    assert!(!r.store.restart_shown());
+    assert!(BannerStore::hears(&daemon(DaemonState::Connected, true)));
+    assert!(r.store.apply_event(&daemon(DaemonState::Connected, true)));
+    assert!(r.store.restart_shown());
+    // The same status again changes nothing (no redraw).
+    assert!(!r.store.apply_event(&daemon(DaemonState::Connected, true)));
+    for state in [DaemonState::Disconnected, DaemonState::NeverStarted] {
+        let mut s = BannerStore::default();
+        assert!(!s.apply_event(&daemon(state, true)));
+        assert!(!s.restart_shown(), "{state:?}");
+    }
+    assert!(r.store.apply_event(&daemon(DaemonState::Connected, false)));
+    assert!(!r.store.restart_shown());
+}
+
+#[test]
+fn a_dismissal_lasts_until_the_advice_goes() {
+    let mut s = BannerStore::default();
+    s.apply_event(&daemon(DaemonState::Connected, true));
+    assert!(s.dismiss_restart());
+    assert!(!s.restart_shown());
+    assert!(!s.dismiss_restart(), "already hidden");
+    // The same advice told again stays dismissed, also across a disconnect while advised.
+    assert!(!s.apply_event(&daemon(DaemonState::Connected, true)));
+    assert!(!s.apply_event(&daemon(DaemonState::Disconnected, true)));
+    assert!(!s.apply_event(&daemon(DaemonState::Connected, true)));
+    assert!(!s.restart_shown());
+    // A status without the advice clears the dismissal: advice raised again shows.
+    assert!(!s.apply_event(&daemon(DaemonState::Connected, false)));
+    assert!(!s.restart_dismissed);
+    assert!(s.apply_event(&daemon(DaemonState::Connected, true)));
+    assert!(s.restart_shown());
+}
+
+#[test]
+fn the_daemon_seed_applies_only_before_any_status_event() {
+    let mut s = BannerStore::default();
+    let advised = DaemonInfo {
+        state: DaemonState::Connected,
+        restart_advised: true,
+        ..DaemonInfo::never_started()
+    };
+    assert!(s.seed_daemon(advised.clone()));
+    assert!(s.restart_shown());
+    let mut s = BannerStore::default();
+    s.apply_event(&daemon(DaemonState::Connected, false));
+    assert!(!s.seed_daemon(advised), "an event already told the stack");
+    assert!(!s.restart_shown());
 }

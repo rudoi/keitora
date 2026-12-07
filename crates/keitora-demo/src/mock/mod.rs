@@ -1304,6 +1304,8 @@ impl State {
             p.busy_for.clear();
         }
         self.daemon.state = DaemonState::Disconnected;
+        // A server that stopped has nothing left to apply a restart to.
+        self.daemon.restart_advised = false;
         self.daemon.pid = None;
         self.daemon.started_at = None;
         self.daemon.session_count = 0;
@@ -1553,6 +1555,8 @@ impl State {
             p.busy_for.clear();
         }
         self.daemon.state = DaemonState::Disconnected;
+        // A server that stopped has nothing left to apply a restart to.
+        self.daemon.restart_advised = false;
         self.daemon.pid = None;
         self.daemon.started_at = None;
         self.daemon.session_count = 0;
@@ -3927,6 +3931,16 @@ impl Demo {
             .conversations
             .get(&(resolved.to_string(), worktree.to_string()))
             .copied()
+    }
+
+    /// Say whether the running server was adopted with other start inputs than the app's (a
+    /// restart would apply them), and emit the status. Only a connected server is told so;
+    /// any stop clears it.
+    pub fn set_restart_advised(&self, advised: bool) {
+        self.inner.mutate(|st| {
+            st.daemon.restart_advised = advised && st.connected();
+            st.events.push(Event::DaemonStatus(st.daemon.clone()));
+        });
     }
 
     /// Store `r` as the recovery state, its `seq` moved past the previous one, and emit it.

@@ -55,7 +55,9 @@ struct Guarded(RefCell<Vec<(AnyWindowHandle, Weak<CloseGuard>)>>);
 impl Global for Guarded {}
 
 /// Quit so a staged update can install. The release updater's [`UpdateQuit`] first stops the
-/// app's managed server and commits the install (an error stops here, and nothing installs);
+/// app's managed server where the update needs it (on macOS, unless the staged bundle carries
+/// the build it runs; never on Windows, whose installer decides) and commits the install (an
+/// error stops here, and nothing installs);
 /// then, through the `quitting` latch (no prompt), every guarded window closes the way its
 /// close button does, saving its placement. The app quits with its last window and `main`
 /// starts the installer.

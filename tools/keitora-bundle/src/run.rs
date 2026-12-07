@@ -19,8 +19,11 @@ pub struct Options {
     /// Bundle the release build that's already there.
     pub skip_build: bool,
     /// The keitora-herdr sidecar folder `scripts/herdr-fork-build.py` wrote, to ship in the
-    /// install's `herdr\` folder. A macOS bundle needs one.
+    /// install's `herdr\` folder. Every bundle needs one, unless `no_sidecar`.
     pub sidecar_dir: Option<PathBuf>,
+    /// Bundle a Windows installer without keitora-herdr (a dry run): it never stops the
+    /// installed server or touches `herdr\`. Refused with a sidecar, and on macOS.
+    pub no_sidecar: bool,
     /// Check the updater signatures against this public key instead of the app's embedded
     /// one (a dry run signing with a throwaway key; a release never passes it).
     pub updater_pubkey: Option<String>,
@@ -78,6 +81,49 @@ fn check_installer_template(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Render the vendored installer template for this bundle's `sidecar` (the staged copy, or
+/// none) to [`Paths::nsis_template`], and check the script installs exactly the staged `herdr/`.
+fn write_installer_template(paths: &Paths, sidecar: Option<&plan::Sidecar>) -> Result<(), String> {
+    let vendored = paths.repo.join(plan::NSIS_TEMPLATE);
+    let template = std::fs::read_to_string(&vendored)
+        .map_err(|e| format!("read {}: {e}", vendored.display()))?;
+    let rendered = render_installer_for(&template, sidecar)?;
+    let to = paths.nsis_template();
+    std::fs::write(&to, rendered).map_err(|e| format!("write {}: {e}", to.display()))?;
+    step(format!(
+        "rendered the installer template to {}",
+        to.display()
+    ));
+    Ok(())
+}
+
+/// The installer `template` rendered for `sidecar`, checked against the files the staged
+/// `herdr/` holds (listed again from disk, not from the block it was rendered from).
+pub(crate) fn render_installer_for(
+    template: &str,
+    sidecar: Option<&plan::Sidecar>,
+) -> Result<String, String> {
+    let block = sidecar.map(plan::HerdrBlock::of_staged);
+    let rendered = plan::render_installer(template, block.as_ref())?;
+    let staged = sidecar.map_or_else(Vec::new, |s| plan::staged_herdr_files(&s.dir));
+    plan::check_rendered_installer(&rendered, &staged)?;
+    Ok(rendered)
+}
+
+/// A fresh copy of the checked sidecar `s` at `to`, with the build's fingerprint written into
+/// its `herdr/` folder. It runs before anything is signed: the fingerprint names the build and
+/// whether the bundle signs its `keitora-herdr.exe` (`signed`), not the signed bytes. The
+/// build's own folder is never written.
+pub(crate) fn stage_sidecar(
+    s: &plan::Sidecar,
+    to: &Path,
+    signed: bool,
+) -> Result<plan::Sidecar, String> {
+    let staged = plan::stage_sidecar(s, to, signed)?;
+    crate::fingerprint::write_into(&staged.dir, &staged.info, signed)?;
+    Ok(staged)
+}
+
 /// Empty `dir`, then make it.
 fn fresh_dir(dir: &Path) -> Result<(), String> {
     if dir.exists() {
@@ -111,7 +157,7 @@ pub fn run(o: &Options) -> Result<Summary, String> {
         }
         None => None,
     };
-    let sidecar = plan::require_sidecar(host, sidecar)?;
+    let sidecar = plan::require_sidecar(host, sidecar, o.no_sidecar)?;
 
     if !o.skip_build {
         step("building the release app");
@@ -167,11 +213,13 @@ pub fn run(o: &Options) -> Result<Summary, String> {
     }
 
     // The bundled keitora-herdr ships from a copy, signed with the app's own settings
-    // (cargo-packager signs only the app, the installer and the uninstaller).
+    // (cargo-packager signs only the app, the installer and the uninstaller). The copy gets its
+    // fingerprint file before it is signed, and the fingerprint says whether it will be.
     let sidecar = match sidecar {
         Some(s) => {
-            let staged = plan::stage_sidecar(&s, &paths.bin_dir().join("sidecar"))?;
-            if let Some(auth) = &signing.authenticode {
+            let signs = signing.authenticode.as_ref();
+            let staged = stage_sidecar(&s, &paths.bin_dir().join("sidecar"), signs.is_some())?;
+            if let Some(auth) = signs {
                 step("signing the bundled keitora-herdr");
                 crate::authenticode::sign_file(
                     auth,
@@ -185,6 +233,7 @@ pub fn run(o: &Options) -> Result<Summary, String> {
     };
     if host == Host::Windows {
         check_installer_template(&paths.repo)?;
+        write_installer_template(&paths, sidecar.as_ref())?;
     }
 
     // The packager reads its own Apple variables; only the plan's choices may reach it.

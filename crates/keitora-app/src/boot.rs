@@ -401,6 +401,16 @@ pub fn run_app(
     }
     // The development build's pin for the home's terminal server (`--herdr-bin`).
     let pin = settings.homes.as_ref().and_then(|h| h.herdr.bin.clone());
+    // Whether an update's installer finds this home's server by itself: its bare
+    // `--stop-managed-server` resolves the installed app's settings over the environment it
+    // inherits from this run.
+    let installer_stops_it = keitora_live::server::installed::installer_names_server(
+        &settings,
+        pin.as_deref(),
+        resolve_settings(RunArgs::default(), true, &env)
+            .ok()
+            .as_ref(),
+    );
 
     // Before the app starts: a later launch of the app hands off to the first and exits.
     // Real projects with no lane yet run no terminal server.
@@ -636,12 +646,14 @@ pub fn run_app(
             if release.is_some() {
                 cx.set_global(updates::UpdateQuit {
                     pending: quit_pending.clone(),
-                    // The update replaces the bundled herdr the server runs: stop it first,
-                    // whoever started it (it outlives the app).
+                    // The update may replace the bundled herdr the server runs: stop it first,
+                    // whoever started it (it outlives the app), unless the staged build is the
+                    // one it runs (Windows: the installer decides).
                     server: Box::new(managed_stop::HomeServer {
                         host: server_host.as_ref().and_then(|h| h.as_ref().ok().cloned()),
                         settings: (*settings).clone(),
                         pin: pin.clone(),
+                        installer_stops_it,
                     }),
                     runner: Arc::clone(&quit_runner),
                 });
@@ -807,8 +819,8 @@ pub fn run_app(
                             // The app's perf lease and the updater's one store, read by the
                             // shell's overlays and banners.
                             let update_store = updates::init(Arc::clone(&keitora.updates), cx);
-                            // An install stops the home's server, which outlives the app: its
-                            // terminals restart, and the banner says so.
+                            // An install may stop the home's server, which outlives the app: its
+                            // terminals may restart, and the banner says so.
                             if detached_server {
                                 update_store.update(cx, |u, cx| u.set_restarts_terminals(cx));
                             }

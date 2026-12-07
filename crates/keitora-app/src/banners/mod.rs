@@ -11,6 +11,11 @@
 //! and recovery events, reading nothing from the rail. Release notes open through the run's
 //! link opener, drained as the pane drains it.
 //!
+//! Under the recovery strip, the restart strip offers a terminal server restart when the
+//! server this run adopted was started with other settings ([`restart`]). Its Restart asks
+//! the shell ([`BannerStackEvent::RestartServer`]), which restarts through the model, as the
+//! Settings drawer's Restart does (one confirm, the same toasts).
+//!
 //! The agent rows hide while the app update banner shows. Their `update` button asks the
 //! shell for the AgentUpdate dialog ([`BannerStackEvent::AgentUpdate`]), and the outcome
 //! row's restart is a recorded action with no pane effect until the panes restart
@@ -36,6 +41,7 @@ use crate::banners::agent_update::{
 };
 use crate::banners::recovery::{
     banner_busy, banner_count, banner_resume_label, banner_resume_shown, banner_visible,
+    can_restart_now,
 };
 use crate::banners::update::{BannerTone, UpdateBanner};
 use futures::StreamExt;
@@ -73,6 +79,9 @@ pub enum BannerStackEvent {
     Resized,
     /// An agent row's `update`: open the AgentUpdate dialog for this CLI.
     AgentUpdate(CliKind),
+    /// The restart strip's Restart: restart the terminal server through the model (its
+    /// confirm, then the watched restart's toasts).
+    RestartServer,
 }
 
 impl EventEmitter<BannerStackEvent> for BannerStack {}
@@ -103,11 +112,21 @@ impl BannerStack {
         // only if no event of its kind arrived first.
         let controller = BannerController::new(keitora);
         let mut events = controller.subscribe();
-        let (recovery_seed, agent_seed) = controller.seeds();
+        let (recovery_seed, agent_seed, daemon_seed) = controller.seeds();
         cx.spawn(async move |this, cx| {
             if let Ok(r) = recovery_seed.await {
                 let _ = this.update(cx, |s, cx| {
                     if s.store.seed_recovery(r) {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            if let Ok(d) = daemon_seed.await {
+                let _ = this.update(cx, |s, cx| {
+                    if s.store.seed_daemon(d) {
                         cx.notify();
                     }
                 });
@@ -173,12 +192,21 @@ impl BannerStack {
     }
 
     /// The first enabled button's id, in the order the strips draw them: recovery's resume,
-    /// then the update banner's notes, else the outcome row's restart (or its dismiss), else
-    /// the first agent row's copy, its update when enabled, or its skip.
+    /// then the restart strip's Restart (or its dismiss), then the update banner's notes,
+    /// else the outcome row's restart (or its dismiss), else the first agent row's copy, its
+    /// update when enabled, or its skip.
     fn landing_id(&self, cx: &App) -> Option<SharedString> {
         let r = &self.store.recovery;
         if banner_visible(r) && banner_resume_shown(r) {
             return Some(ids::RECOVERY_RESUME.into());
+        }
+        if self.store.restart_shown() {
+            let id = if can_restart_now(r.phase, false) {
+                ids::RESTART_ADVISED
+            } else {
+                ids::RESTART_ADVISED_DISMISS
+            };
+            return Some(id.into());
         }
         if self.updates.read(cx).banner().is_some() {
             return Some(ids::UPDATE_NOTES.into());
@@ -343,6 +371,27 @@ impl BannerStack {
     /// Resume suspended and waiting sessions now, ignoring the memory check.
     fn resume(&mut self, cx: &mut Context<Self>) {
         self.dispatch(BannerIntent::ResumeNow, cx);
+    }
+
+    /// The restart strip's Restart: the shell restarts the server, unless recovery is busy
+    /// (the button is disabled then; this holds for a click that raced the change).
+    fn restart_server(&mut self, cx: &mut Context<Self>) {
+        if self.store.restart_shown() && can_restart_now(self.store.recovery.phase, false) {
+            cx.emit(BannerStackEvent::RestartServer);
+        }
+    }
+
+    /// Hide the restart strip for this run.
+    fn dismiss_restart(&mut self, cx: &mut Context<Self>) {
+        if self.store.dismiss_restart() {
+            cx.notify();
+        }
+    }
+
+    /// Whether the restart strip shows (tests read what render draws).
+    #[cfg(test)]
+    pub fn restart_shown(&self) -> bool {
+        self.store.restart_shown()
     }
 
     /// The recovery strip's style, when it shows (tests read what render draws).
@@ -633,6 +682,56 @@ impl BannerStack {
         )
     }
 
+    /// The restart strip, while the restart is advised, the server connected and the strip
+    /// not dismissed: the text, Restart (disabled, with its reason, while recovery is busy)
+    /// and a dismiss.
+    ///
+    /// The terminal server this run adopted was started with other settings than this app
+    /// would start it with (its `config.toml` or Keitora's own server environment rules
+    /// changed), so a restart would apply them. It is an offer, never forced: dismissed, it
+    /// stays hidden for the run. Its Restart is the Settings drawer's (the same confirm and
+    /// toasts) and follows the drawer's rule ([`can_restart_now`]).
+    fn restart_strip(&mut self, t: &RailTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.store.restart_shown() {
+            return None;
+        }
+        let enabled = can_restart_now(self.store.recovery.phase, false);
+        let tint = hsla(t.accent);
+        let mut restart_button = self
+            .button(ids::RESTART_ADVISED, "Restart", tint, cx)
+            .enabled(enabled);
+        if !enabled {
+            restart_button = restart_button.tooltip("Wait for session recovery to finish");
+        }
+        let restart_button =
+            restart_button.render(t, cx.listener(|s, _, _, cx| s.restart_server(cx)));
+        let dismiss = self
+            .button(ids::RESTART_ADVISED_DISMISS, "×", hsla(t.line), cx)
+            .aria_label("Dismiss")
+            .render(t, cx.listener(|s, _, _, cx| s.dismiss_restart(cx)));
+        Some(
+            strip(
+                ids::RESTART_ADVISED_BANNER,
+                tint.opacity(0.14),
+                tint.opacity(0.4),
+                t,
+            )
+            .child(
+                strip_text(
+                    ids::RESTART_ADVISED_TEXT,
+                    "The terminal server can restart to apply new settings. Agent sessions \
+                     resume; other terminal programs end."
+                        .to_string(),
+                )
+                .test_support(),
+            )
+            .child(restart_button)
+            .child(dismiss)
+            .test_support()
+            .into_any_element(),
+        )
+    }
+
     fn update_strip(
         &mut self,
         b: UpdateBanner,
@@ -810,6 +909,7 @@ impl Render for BannerStack {
         let t = *RailTheme::of(cx);
         let mut strips: Vec<AnyElement> = Vec::new();
         strips.extend(self.recovery_strip(&t, cx));
+        strips.extend(self.restart_strip(&t, cx));
         match self.updates.read(cx).banner() {
             Some(b) => strips.push(self.update_strip(b, &t, cx)),
             // The agent rows hide entirely while the app update banner shows.

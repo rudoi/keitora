@@ -47,6 +47,16 @@ pub trait ServerOps: Send + Sync {
         let _ = (id, image);
         Err(io::Error::other("no process can be ended here"))
     }
+    /// End the process `id`, a server adopted because its launch record named it with the
+    /// bundled build's fingerprint rather than because it runs the file at the bundled path
+    /// (an update replaced or moved that file). Checked again right before: it is this user's,
+    /// started then, and the system still reports exactly `image` for it, as it did at the
+    /// adoption (empty: no path could be read then, nor now). The file at `image` is not
+    /// checked: it is no longer the one the process runs. Refused by an OS seam that can't.
+    fn kill_recorded(&self, id: ProcessId, image: &Path) -> io::Result<()> {
+        let _ = (id, image);
+        Err(io::Error::other("no process can be ended here"))
+    }
     /// A waiter that blocks until the process `id` exits (its exit code, when readable), for
     /// a detached server. Refused by an OS seam that can't wait on a process.
     fn exit_waiter(&self, id: ProcessId) -> io::Result<ExitWaiter> {

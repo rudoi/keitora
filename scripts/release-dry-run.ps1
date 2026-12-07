@@ -76,6 +76,7 @@ try {
         $id = (Get-Content scripts/herdr-fork.json -Raw | ConvertFrom-Json).build_id
         $bundleArgs.SidecarDir = Join-Path $root "target/keitora-herdr/$id/sidecar"
     }
+    if ($NoSidecar) { $bundleArgs.NoSidecar = $true }
 
     $env:TAURI_SIGNING_PRIVATE_KEY = Join-Path $keyDir 'updater.key'
     $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = 'dry-run'

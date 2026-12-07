@@ -473,19 +473,11 @@ Section Install
   SetOutPath $INSTDIR
 
   !insertmacro CheckIfAppIsRunning
-  ; keitora: stop this install's managed terminal server (the bundled keitora-herdr holds
-  ; herdr\ locked while it runs) and clear herdr\, so no stale file is left beside it.
-  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-    nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --stop-managed-server'
-    Pop $R0
-    ; 1: it runs and could not be stopped (2 is an older build without the flag: none runs).
-    ${If} $R0 == 1
-      Abort "${PRODUCTNAME}'s terminal server is still running and could not be stopped. Close ${PRODUCTNAME} and try again."
-    ${EndIf}
-  ${EndIf}
-  RMDir /r "$INSTDIR\herdr"
-  ; A session hook may be running the bundled keitora-cli.exe: Windows lets a running exe
-  ; be renamed, so move it aside and the new copy lands; the old one goes next time.
+  ; keitora: herdr stop and files (keitora-bundle replaces the next line with the generated block)
+  ;@keitora-herdr-block@
+  ; keitora: end
+  ; keitora: a session hook may be running the bundled keitora-cli.exe: Windows lets a running
+  ; exe be renamed, so move it aside and the new copy lands; the old one goes next time.
   Delete "$INSTDIR\keitora-cli.exe.old"
   ; A previous aside copy still running keeps its name: use a second one.
   ${If} ${FileExists} "$INSTDIR\keitora-cli.exe.old"

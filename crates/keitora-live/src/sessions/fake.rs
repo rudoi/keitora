@@ -131,6 +131,8 @@ pub struct FakeHost {
     /// The next start adopts the server an earlier run left (once): its panes stay, its pid
     /// is the last one's, and it answers [`HostStart::Adopted`].
     pub(crate) adopt_next_start: AtomicBool,
+    /// The next adoption finds the server started with other inputs (one use).
+    pub(crate) adopt_drifted: AtomicBool,
     /// A pane list read fails.
     pub(crate) fail_list: AtomicBool,
     /// Run (once) by the next create, before it makes its pane.
@@ -381,6 +383,7 @@ impl FakeHost {
             pid: Some(self.pid.load(Ordering::SeqCst)),
             version: Some("0.9.5".into()),
             how: HostStart::Started,
+            restart_advised: false,
         }
     }
 
@@ -442,6 +445,7 @@ impl SessionHost for FakeHost {
             self.running.store(true, Ordering::SeqCst);
             return Ok(HostStatus {
                 how: HostStart::Adopted,
+                restart_advised: self.adopt_drifted.swap(false, Ordering::SeqCst),
                 ..self.up()
             });
         }

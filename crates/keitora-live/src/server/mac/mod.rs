@@ -84,6 +84,10 @@ impl ServerOps for MacServerOps {
         spawn::end(id, process::Expect::Program(image))
     }
 
+    fn kill_recorded(&self, id: ProcessId, image: &Path) -> io::Result<()> {
+        spawn::end(id, process::Expect::Reported(image))
+    }
+
     fn exit_waiter(&self, id: ProcessId) -> io::Result<ExitWaiter> {
         process::exit_waiter(id)
     }

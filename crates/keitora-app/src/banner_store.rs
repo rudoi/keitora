@@ -1,6 +1,7 @@
 //! The banner stack's state and its controller. `BannerStore` holds what the strips draw
-//! from (the recovery snapshot, the agent update snapshot, the `later` choices, the update
-//! runs heard so far) and folds both the backend's events and the stack's own intents;
+//! from (the recovery snapshot, whether the server's restart is advised, the agent update
+//! snapshot, the `later` choices, the update runs heard so far) and folds both the backend's
+//! events and the stack's own intents;
 //! `BannerController` is the one place a banner intent becomes a Surface call.
 
 use futures::future::BoxFuture;
@@ -10,7 +11,8 @@ use keitora_surfaces::agent_updates::{
 };
 use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::{
-    BackendError, BackendFuture, CliKind, DaemonRecovery, Event, EventReceiver, Keitora,
+    BackendError, BackendFuture, CliKind, DaemonInfo, DaemonRecovery, DaemonState, Event,
+    EventReceiver, Keitora,
 };
 
 use crate::banners::agent_update::LaterMap;
@@ -56,6 +58,15 @@ pub struct BannerStore {
     /// The settings section's manual check is in flight.
     pub checking: bool,
     pub outcome_dismissed: bool,
+    /// The running server was adopted with other start inputs than this app's: a restart
+    /// would apply them.
+    pub restart_advised: bool,
+    /// The restart strip was dismissed for this run; cleared once the advice goes.
+    pub restart_dismissed: bool,
+    /// The server is connected (the strip shows only then).
+    pub daemon_connected: bool,
+    /// A daemon status event arrived, so the seed is stale.
+    pub daemon_seen: bool,
 }
 
 impl Default for BannerStore {
@@ -69,18 +80,26 @@ impl Default for BannerStore {
             runs: ByCli::default(),
             checking: false,
             outcome_dismissed: false,
+            restart_advised: false,
+            restart_dismissed: false,
+            daemon_connected: false,
+            daemon_seen: false,
         }
     }
 }
 
 impl BannerStore {
-    /// Fold a backend event; true when the strips changed. Only recovery and agent update
-    /// events reach the stack.
+    /// Fold a backend event; true when the strips changed. Only recovery, daemon status
+    /// and agent update events reach the stack.
     pub fn apply_event(&mut self, ev: &Event) -> bool {
         match ev {
             Event::DaemonRecovery(r) => {
                 self.recovery_seen = true;
                 self.set_recovery(r.clone())
+            }
+            Event::DaemonStatus(d) => {
+                self.daemon_seen = true;
+                self.set_daemon(d)
             }
             Event::AgentUpdatesStatus(s) => {
                 self.agent = Some(s.clone());
@@ -100,8 +119,42 @@ impl BannerStore {
     pub fn hears(ev: &Event) -> bool {
         matches!(
             ev,
-            Event::DaemonRecovery(_) | Event::AgentUpdatesStatus(_) | Event::AgentUpdateRun(_)
+            Event::DaemonRecovery(_)
+                | Event::DaemonStatus(_)
+                | Event::AgentUpdatesStatus(_)
+                | Event::AgentUpdateRun(_)
         )
+    }
+
+    /// The daemon status seed, unless an event already told the stack; true when the strips
+    /// changed.
+    pub fn seed_daemon(&mut self, d: DaemonInfo) -> bool {
+        !self.daemon_seen && self.set_daemon(&d)
+    }
+
+    /// Whether the restart strip shows: the restart is advised, connected, and not
+    /// dismissed this run.
+    pub fn restart_shown(&self) -> bool {
+        self.restart_advised && self.daemon_connected && !self.restart_dismissed
+    }
+
+    /// Hide the restart strip for this run; true when it hid.
+    pub fn dismiss_restart(&mut self) -> bool {
+        let shown = self.restart_shown();
+        self.restart_dismissed = true;
+        shown
+    }
+
+    /// Take the server's status; true when the restart strip changed. Once the advice goes
+    /// (a restart, a stop), a dismissal goes with it: advice raised again shows again.
+    fn set_daemon(&mut self, d: &DaemonInfo) -> bool {
+        let shown = self.restart_shown();
+        self.restart_advised = d.restart_advised;
+        self.daemon_connected = d.state == DaemonState::Connected;
+        if !self.restart_advised {
+            self.restart_dismissed = false;
+        }
+        shown != self.restart_shown()
     }
 
     /// The recovery seed, unless an event already told the stack; true when it changed.
@@ -215,16 +268,18 @@ impl BannerController {
         self.keitora.subscribe()
     }
 
-    /// The recovery and agent update snapshots the stack starts from.
+    /// The recovery, agent update and daemon status snapshots the stack starts from.
     pub fn seeds(
         &self,
     ) -> (
         BackendFuture<DaemonRecovery>,
         BackendFuture<AgentUpdatesSnapshot>,
+        BackendFuture<DaemonInfo>,
     ) {
         (
             self.keitora.sessions.daemon_recovery(),
             self.keitora.agent_updates.agent_updates_status(),
+            self.keitora.sessions.daemon_status(),
         )
     }
 

@@ -1,8 +1,8 @@
 //! The generated installer script, without building or running an
-//! installer: the vendored template is rendered as cargo-packager renders it (its handlebars, its
-//! escape function and helpers, and the data it builds from our [`Config`]), then the defines,
-//! the registry keys, the install folder and the uninstall keep-list are read back from the
-//! script.
+//! installer: the vendored template is rendered for a bundle ([`render_installer`]), then as
+//! cargo-packager renders it (its handlebars, its escape function and helpers, and the data it
+//! builds from our [`Config`]), then the defines, the registry keys, the install folder, the herdr
+//! block and the uninstall keep-list are read back from the script.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -26,6 +26,30 @@ fn paths() -> Paths {
 /// The packager config at the app's version.
 fn config_of() -> Config {
     config(Host::Windows, "0.6.0", &paths(), &Signing::default(), None)
+}
+
+const FP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A sidecar's herdr block: the build, its ConPTY set and its fingerprint file.
+fn block() -> HerdrBlock {
+    let mut files: Vec<String> = ["herdr/keitora-herdr.exe", "herdr/build-fingerprint"]
+        .iter()
+        .map(|f| f.to_string())
+        .chain(CONPTY_SET.iter().map(|f| format!("herdr/{f}")))
+        .collect();
+    files.sort();
+    HerdrBlock {
+        fingerprint: FP.into(),
+        files,
+        source: repo().join("target/keitora-bundle/bin/sidecar"),
+    }
+}
+
+/// The installer script for a bundle that ships `herdr` (or none): the vendored template
+/// rendered by the bundle, then by the packager.
+fn rendered(herdr: Option<&HerdrBlock>) -> String {
+    let vendored = std::fs::read_to_string(repo().join(NSIS_TEMPLATE)).unwrap();
+    render(&config_of(), &render_installer(&vendored, herdr).unwrap())
 }
 
 fn helper_param(h: &handlebars::Helper<'_>, i: usize) -> String {
@@ -67,8 +91,9 @@ fn unescape_dollar_sign(
 }
 
 /// cargo-packager's `build_nsis_app_installer`, up to the rendered script: the same data keys
-/// from the same config fields, and the same escape function and helpers.
-fn render(c: &Config) -> String {
+/// from the same config fields, and the same escape function and helpers, over `template` (the
+/// text at the config's `nsis.template`).
+fn render(c: &Config, template: &str) -> String {
     let nsis = c.nsis.as_ref().expect("an NSIS config");
     let identifier = c.identifier.clone().unwrap_or_default();
     let manufacturer = c.publisher.clone().unwrap_or_else(|| {
@@ -160,8 +185,8 @@ fn render(c: &Config) -> String {
         }
         o
     });
-    let template = nsis.template.as_ref().expect("the vendored template");
-    hb.register_template_string("installer.nsi", std::fs::read_to_string(template).unwrap())
+    assert!(nsis.template.is_some(), "a template");
+    hb.register_template_string("installer.nsi", template)
         .expect("the template parses");
     hb.render("installer.nsi", &Value::Object(data))
         .expect("the template renders")
@@ -209,7 +234,7 @@ const TAURI_MANUPRODUCTKEY: &str = r"Software\keitora\Keitora";
 
 #[test]
 fn the_main_installer_is_the_tauri_install_s_names_keys_and_folder() {
-    let script = render(&config_of());
+    let script = rendered(Some(&block()));
     let d = defines(&script);
     assert_eq!(d["PRODUCTNAME"], "Keitora");
     assert_eq!(d["IDENTIFIER"], "com.keitora.dispatch");
@@ -261,7 +286,7 @@ fn the_main_installer_is_the_tauri_install_s_names_keys_and_folder() {
 #[test]
 fn the_installer_names_its_exe_and_defines_nothing_up_front() {
     assert_eq!(config_of().nsis.unwrap().preinstall_section, None);
-    let script = render(&config_of());
+    let script = rendered(Some(&block()));
     assert!(!script.contains("KEITORA_REPLACES"));
     let install = section(&script, "Section Install");
     assert!(install.iter().any(|l| l.trim()
@@ -274,7 +299,7 @@ fn the_installer_names_its_exe_and_defines_nothing_up_front() {
 #[test]
 fn the_uninstaller_keeps_bin_and_the_keitora_home() {
     {
-        let script = render(&config_of());
+        let script = rendered(Some(&block()));
         let d = defines(&script);
         let un = section(&script, "Section Uninstall");
         assert!(!un.is_empty());
@@ -333,7 +358,161 @@ fn the_config_carries_the_keitora_identity() {
         nsis.install_mode,
         cargo_packager::config::NSISInstallerMode::CurrentUser
     );
-    assert_eq!(nsis.template, Some(repo().join(NSIS_TEMPLATE)));
+    assert_eq!(nsis.template, Some(paths().nsis_template()));
+}
+
+/// Where `needle` first appears among `lines` (trimmed, exact).
+fn index_of(lines: &[&str], needle: &str) -> usize {
+    lines
+        .iter()
+        .position(|l| l.trim() == needle)
+        .unwrap_or_else(|| panic!("no {needle:?} in {lines:#?}"))
+}
+
+#[test]
+fn a_sidecar_installer_compares_the_fingerprint_before_any_clear_and_stop() {
+    let script = rendered(Some(&block()));
+    assert_eq!(defines(&script)["HERDR_FP"], FP);
+    let install = section(&script, "Section Install");
+    let first_check = install
+        .iter()
+        .position(|l| l.contains("${FileExists} \"$INSTDIR\\herdr\\"))
+        .expect("a herdr check");
+    let last_check = install
+        .iter()
+        .rposition(|l| {
+            l.trim()
+                .starts_with("${IfNot} ${FileExists} \"$INSTDIR\\herdr\\")
+        })
+        .expect("the file checks");
+    let same = index_of(&install, r#"${AndIf} $R7 == "${HERDR_FP}""#);
+    let stop = install
+        .iter()
+        .position(|l| l.contains("--stop-managed-server"))
+        .expect("a stop");
+    let clear = index_of(&install, r#"RMDir /r "$INSTDIR\herdr""#);
+    let app_check = index_of(&install, "!insertmacro CheckIfAppIsRunning");
+    let cli = install
+        .iter()
+        .position(|l| l.contains("keitora-cli.exe.old"))
+        .expect("the CLI rename");
+    let packager_files = index_of(&install, r#"File "${MAINBINARYSRCPATH}""#);
+    assert!(app_check < first_check, "the app is closed first");
+    assert!(first_check < last_check && last_check < same && same < stop && stop < clear);
+    assert!(clear < cli && cli < packager_files);
+    // The same build skips the stop and the clear: both sit in the `${Else}` arm.
+    let else_arm = install[same..]
+        .iter()
+        .position(|l| l.trim() == "${Else}")
+        .map(|i| i + same)
+        .unwrap();
+    assert!(else_arm < stop);
+    assert_eq!(
+        install
+            .iter()
+            .filter(|l| l.contains("--stop-managed-server"))
+            .count(),
+        1
+    );
+    // The stop and its abort are the ones the template always had.
+    assert!(install.iter().any(|l| l.trim()
+        == r#"Abort "${PRODUCTNAME}'s terminal server is still running and could not be stopped. Close ${PRODUCTNAME} and try again.""#));
+    assert!(!script.contains("HERDR_KEEP"));
+}
+
+#[test]
+fn a_sidecar_installer_checks_every_herdr_file_and_installs_every_herdr_file() {
+    let b = block();
+    let script = rendered(Some(&b));
+    let install = section(&script, "Section Install");
+    let source = b.source.to_string_lossy().replace('/', "\\");
+    for f in &b.files {
+        let win = f.replace('/', "\\");
+        let checks = install
+            .iter()
+            .filter(|l| l.trim() == format!(r#"${{IfNot}} ${{FileExists}} "$INSTDIR\{win}""#))
+            .count();
+        assert_eq!(checks, 1, "{f}");
+        let files = install
+            .iter()
+            .filter(|l| l.trim() == format!(r#"File /a "/oname={win}" "{source}\{win}""#))
+            .count();
+        assert_eq!(files, 1, "{f}");
+    }
+    // Folders are made parents first.
+    let dirs: Vec<&str> = install
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| l.starts_with(r#"CreateDirectory "$INSTDIR\herdr"#))
+        .collect();
+    assert_eq!(
+        dirs,
+        [
+            r#"CreateDirectory "$INSTDIR\herdr""#,
+            r#"CreateDirectory "$INSTDIR\herdr\conpty""#,
+            r#"CreateDirectory "$INSTDIR\herdr\conpty\arm64""#,
+            r#"CreateDirectory "$INSTDIR\herdr\conpty\x64""#,
+        ]
+    );
+    assert_eq!(check_rendered_installer(&script, &b.files), Ok(()));
+}
+
+/// The fingerprint file is written after every other herdr file, so an install that stops
+/// partway never leaves a matching fingerprint beside a missing or truncated file.
+#[test]
+fn a_sidecar_installer_writes_the_fingerprint_file_last() {
+    let b = block();
+    // Sorted, the fingerprint file is not the last one listed.
+    assert_ne!(
+        b.files.last().map(String::as_str),
+        Some("herdr/build-fingerprint")
+    );
+    let script = rendered(Some(&b));
+    let install = section(&script, "Section Install");
+    let written: Vec<&str> = install
+        .iter()
+        .map(|l| l.trim())
+        .filter_map(|l| l.strip_prefix(r#"File /a "/oname="#))
+        .filter_map(|rest| rest.split_once('"').map(|(name, _)| name))
+        .filter(|name| name.starts_with(r"herdr\"))
+        .collect();
+    assert_eq!(written.len(), b.files.len(), "{written:?}");
+    assert_eq!(written.last(), Some(&r"herdr\build-fingerprint"));
+    assert_eq!(
+        written
+            .iter()
+            .filter(|n| **n == r"herdr\build-fingerprint")
+            .count(),
+        1
+    );
+    assert_eq!(check_rendered_installer(&script, &b.files), Ok(()));
+}
+
+#[test]
+fn a_sidecar_less_installer_never_stops_the_server_or_clears_herdr_in_the_install_section() {
+    let script = rendered(None);
+    let install = section(&script, "Section Install");
+    assert!(install.iter().any(|l| l.trim() == "!define HERDR_KEEP"));
+    assert!(!script.contains("HERDR_FP"));
+    assert!(!install.is_empty());
+    for l in &install {
+        assert!(!l.contains("--stop-managed-server"), "{l}");
+        assert!(
+            !l.to_ascii_lowercase()
+                .contains(r#"rmdir /r "$instdir\herdr"#),
+            "{l}"
+        );
+        assert!(!l.contains(r"\herdr\"), "{l}");
+    }
+    // The CLI is still moved aside.
+    assert!(install.iter().any(|l| l.contains("keitora-cli.exe.old")));
+    // The uninstaller still stops it and clears herdr\.
+    let un = section(&script, "Section Uninstall");
+    assert!(un.iter().any(|l| l.contains("--stop-managed-server")));
+    assert!(un
+        .iter()
+        .any(|l| l.trim() == r#"RMDir /r "$INSTDIR\herdr""#));
+    assert_eq!(check_rendered_installer(&script, &[]), Ok(()));
 }
 
 #[test]
@@ -368,7 +547,7 @@ fn published_names_are_the_tauri_release_s() {
 /// the identity's names (comments aside, which it never shows).
 #[test]
 fn the_installer_never_says_preview() {
-    let main = render(&config_of());
+    let main = rendered(Some(&block()));
     for line in main.lines() {
         let shown = line.split(" ;").next().unwrap_or("").trim();
         if shown.starts_with(';') {

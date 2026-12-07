@@ -89,8 +89,12 @@ You need:
 ```sh
 git clone https://github.com/rudoi/keitora.git
 cd keitora
-pwsh scripts/bundle.ps1
+python scripts/herdr-fork-build.py     # builds keitora-herdr (see packaging/README.md)
+pwsh scripts/bundle.ps1 -SidecarDir target\keitora-herdr\<build id>\sidecar
 ```
+
+On Windows, a bundle without keitora-herdr is refused. `-NoSidecar` skips it for development only:
+that installer has no terminal server and leaves an installed one alone.
 
 The first build compiles a lot of Rust and can take several minutes. When it finishes:
 

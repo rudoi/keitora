@@ -5,6 +5,7 @@
 pub mod authenticode;
 pub mod cmd;
 pub mod dmg;
+pub mod fingerprint;
 pub mod mac;
 pub mod plan;
 pub mod release;

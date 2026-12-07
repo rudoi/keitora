@@ -206,8 +206,9 @@ A home has one herdr server: `keitora_live::server` (`lifecycle.rs`). By default
 (`ServerLife::Detached`): it outlives the app, and the next run adopts it after checking it owns
 it (the process at its endpoint runs the bundled build; on Windows its markers name it too). A
 server that fails a check is never adopted. A test launcher can ask for `KillOnClose` instead, which never adopts and ends
-with the run. The installer stops the home's server before it replaces the bundled herdr
-(`server/installed.rs`, the app's `--stop-managed-server`).
+with the run. The installer stops the home's server only when it replaces the bundled herdr with
+a different build (`server/installed.rs`, the app's `--stop-managed-server`); a build with the same
+fingerprint is left running and the next start adopts it.
 
 On a Mac the endpoints are two sockets in the server's private home (`server/mac/`). A server is
 the home's own only when both sockets lead to one process of this user that runs the bundled build,
@@ -277,7 +278,8 @@ the uninstall key carry over.
   in `tools/keitora-bundle/tests/tauri_updater.rs` (ADR 0002).
 - Linux CI compiles and runs the unit tests; there is no Linux release.
 
-`pwsh scripts/bundle.ps1` builds the installer locally (into `target/keitora-bundle/<version>/`);
+`pwsh scripts/bundle.ps1 -SidecarDir <sidecar>` builds the installer locally (into
+`target/keitora-bundle/<version>/`; on Windows it is refused without the sidecar or `-NoSidecar`);
 [packaging/README.md](../packaging/README.md) has the details.
 
 ## 9. Decisions

@@ -1,9 +1,11 @@
-//! `keitora-bundle [--jobs N] [--skip-build] [--sidecar-dir DIR] [--updater-pubkey KEY]`: bundle
-//! the app for release on this machine (the NSIS installer on Windows; the app and DMG on
-//! macOS) as the installed Keitora (its names, folder, version and channel), signed as far as
-//! the environment's signing settings allow, into `target/keitora-bundle/<version>/`. See
-//! `packaging/README.md`. `scripts/bundle.ps1`
-//! runs it. The release's other steps:
+//! `keitora-bundle [--jobs N] [--skip-build] [--sidecar-dir DIR | --no-sidecar]
+//! [--updater-pubkey KEY]`: bundle the app for release on this machine (the NSIS installer on
+//! Windows; the app and DMG on macOS) as the installed Keitora (its names, folder, version and
+//! channel), signed as far as the environment's signing settings allow, into
+//! `target/keitora-bundle/<version>/`. A bundle ships keitora-herdr from `--sidecar-dir` (or
+//! `KEITORA_SIDECAR_DIR`); `--no-sidecar` makes a Windows installer without it, for a dry run
+//! (it leaves the installed `herdr\` and its server alone). See `packaging/README.md`.
+//! `scripts/bundle.ps1` runs it. The release's other steps:
 //!
 //! - `keitora-bundle check-release <dir> <version> [--platform windows|macos|all]
 //!   [--updater-pubkey KEY]`: check a release folder with the updater's own code: the Windows
@@ -34,6 +36,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--skip-build" => o.skip_build = true,
             "--sidecar-dir" => o.sidecar_dir = Some(PathBuf::from(value()?)),
+            "--no-sidecar" => o.no_sidecar = true,
             "--updater-pubkey" => o.updater_pubkey = Some(key_arg(value()?)),
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -170,7 +173,22 @@ mod tests {
     #[test]
     fn the_defaults_build_at_four_jobs_without_a_sidecar() {
         let o = parse(&[]).unwrap();
-        assert_eq!((o.jobs, o.skip_build, o.sidecar_dir), (4, false, None));
+        assert_eq!(
+            (o.jobs, o.skip_build, o.sidecar_dir, o.no_sidecar),
+            (4, false, None, false)
+        );
+    }
+
+    #[test]
+    fn the_no_sidecar_flag_is_read() {
+        let o = parse(&args(&["--no-sidecar", "--skip-build"])).unwrap();
+        assert!(o.no_sidecar);
+        assert!(o.skip_build, "it takes no value");
+        assert_eq!(o.sidecar_dir, None);
+        // Both are parsed; the bundle refuses the pair before it builds anything.
+        let o = parse(&args(&["--sidecar-dir", "D:/sc", "--no-sidecar"])).unwrap();
+        assert!(o.no_sidecar && o.sidecar_dir.is_some());
+        assert!(parse(&args(&["--no-sidecars"])).is_err());
     }
 
     #[test]
