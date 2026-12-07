@@ -9,7 +9,7 @@ use crate::focus::View;
 
 impl Rig {
     pub(super) fn view(&self, cx: &mut TestAppContext) -> View {
-        cx.read(|cx| self.shell.read(cx).view())
+        cx.read(|cx| self.shell.read(cx).view(cx))
     }
 
     fn opened_diff(&self, cx: &mut TestAppContext) -> Option<(String, String)> {

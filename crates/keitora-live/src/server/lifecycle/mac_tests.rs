@@ -1,5 +1,6 @@
 //! The lifecycle with a Mac's rules: what may be adopted, called, stopped and ended. Every
 //! condition has a test in which it alone fails, and nothing is then sent, ended or deleted.
+//! The system is a fake, so these run on every Unix, not only on a Mac.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -8,6 +9,7 @@ use keitora_core::run::DataLayout;
 
 use super::*;
 use crate::server::isolation::{CpuSample, ExitWaiter, Peer};
+use crate::server::platform::{MacRules, WindowsRules};
 
 mod live_agents;
 
@@ -68,6 +70,7 @@ fn spec<'a>(
     life: ServerLife,
 ) -> LiveShellSpec<'a> {
     LiveShellSpec {
+        rules: &MacRules,
         server: settings(data, life),
         data_dir: data,
         allowed: vec!["/t/repos/proj".into()],
@@ -616,7 +619,12 @@ fn a_lane_is_a_plain_absolute_folder_and_a_home_needs_a_usable_shell() {
         v.push(("SHELL".into(), shell.into()));
         assert!(home_with(&v, DATA).is_err(), "{shell}");
         // A home only to stop its server has no use for one.
-        let h = ServerHome::to_stop(settings(Path::new(DATA), ServerLife::Detached), &v).unwrap();
+        let h = ServerHome::to_stop(
+            &MacRules,
+            settings(Path::new(DATA), ServerLife::Detached),
+            &v,
+        )
+        .unwrap();
         assert_eq!(h.shell(), Path::new("/bin/zsh"));
     }
 }
@@ -643,6 +651,7 @@ fn each_rule_set_names_its_own_endpoints_and_shell() {
                 allowed: Vec::new(),
                 gate: quiet_gate().unwrap(),
                 agents: LiveAgents {
+                    flavor: rules.flavor(),
                     forbidden: Vec::new(),
                     server_path: None,
                     update_home: None,
@@ -650,13 +659,13 @@ fn each_rule_set_names_its_own_endpoints_and_shell() {
             })
         })
     };
-    let mac = build(&platform::MacRules, "/t/h", &vars()).unwrap();
+    let mac = build(&MacRules, "/t/h", &vars()).unwrap();
     assert!(mac.by_peers());
     assert_eq!(mac.endpoints()[1], "/t/h/k-client.sock");
     let sys = os(&[("SystemRoot", r"C:\Windows")]);
     // A Windows home is no absolute path here, and a Mac one none there.
-    assert!(build(&platform::MacRules, r"C:\t\h", &vars()).is_err());
-    assert!(build(&platform::WindowsRules, "/t/h", &sys).is_err());
+    assert!(build(&MacRules, r"C:\t\h", &vars()).is_err());
+    assert!(build(&WindowsRules, "/t/h", &sys).is_err());
 }
 
 // ---- starting -------------------------------------------------------------------
@@ -1550,8 +1559,15 @@ fn a_started_server_is_logged_with_its_pid_home_and_socket() {
 
 #[test]
 fn the_allowlist_reads_its_shapes_and_nothing_else() {
-    assert_eq!(classify_call(&["server", "stop"]), Ok(ServerCall::Stop));
-    assert!(classify_call(&["workspace", "create", "--cwd", "/t/repos/proj"]).is_ok());
+    assert_eq!(
+        classify_call(&MacRules, &["server", "stop"]),
+        Ok(ServerCall::Stop)
+    );
+    assert!(classify_call(
+        &MacRules,
+        &["workspace", "create", "--cwd", "/t/repos/proj"]
+    )
+    .is_ok());
     for bad in [
         &["server"][..],
         &["server", "live-handoff"],
@@ -1563,6 +1579,6 @@ fn the_allowlist_reads_its_shapes_and_nothing_else() {
         &["pane", "run", "p1", "exec '/b/claude'; ls"],
         &["pane", "run", "-p1", "exec '/b/claude'"],
     ] {
-        assert!(classify_call(bad).is_err(), "{bad:?}");
+        assert!(classify_call(&MacRules, bad).is_err(), "{bad:?}");
     }
 }

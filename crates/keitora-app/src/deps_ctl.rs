@@ -2,11 +2,11 @@
 //! `DepsSection.tsx`, `DepsUpgradeDialog.tsx` and `DepsStep.tsx`), owned by the focus shell
 //! so it outlives the settings drawer.
 //!
-//! **One source.** The snapshot and the install progress are the rail's store's (it folds
-//! `deps://status` and `deps://progress`); the controller reads them from there and
+//! **One source.** The snapshot and the install progress are the App model's store's (it
+//! folds `deps://status` and `deps://progress`); the controller reads them from there and
 //! writes what its own calls return back through [`Update::Deps`], never subscribing to
-//! the backend's events itself. It follows the store through [`RailEvent::Deps`] and takes
-//! the deps line's buttons through [`RailEvent::DepsAction`].
+//! the backend's events itself. It follows the model's deps slice; the shell hands it the
+//! deps line's buttons (`card_action`).
 //!
 //! **What it does.** The doctor rows (read once the settings section asks, again when the
 //! run type, the pin or the floor type changes, until the section goes), an install with its questions (an
@@ -32,17 +32,15 @@ use keitora_surfaces::{
 };
 use keitora_term::links::Opener;
 
+use crate::deps_intents::{run, settle, DepsFolded, DepsIntent};
 use crate::dialog::confirm::{self, Choice, ConfirmOptions};
 use crate::dialog::deps_upgrade::{self, DepsUpgrade};
 use crate::dialog::path_picker::PathPicker;
 use crate::dialog::{Host, Token};
 use crate::focus::links::{LinkOpeners, PaneLinkOpener, Request};
-use crate::rail::{RailEvent, RailView};
+use crate::model::{AppModel, ModelEvent};
 use crate::store::Update;
-use crate::toast::{self, Toast};
 
-/// Copy details' toast.
-pub const DETAILS_COPIED: &str = "Details copied";
 /// Browse…'s file prompt title.
 pub const BROWSE_TITLE: &str = "Choose the herdr program";
 
@@ -95,7 +93,8 @@ fn overwrite_choice(c: Choice) -> OverwriteChoice {
 }
 
 pub struct DepsController {
-    rail: Entity<RailView>,
+    model: Entity<AppModel>,
+    /// Runs the deps intents; `deps_intents::settle` folds their answers.
     settings: Arc<dyn Settings>,
     /// The window's dialogs; without one nothing that asks first runs.
     host: Option<Host>,
@@ -134,19 +133,19 @@ struct View {
 
 impl DepsController {
     pub fn new(
-        rail: Entity<RailView>,
+        model: Entity<AppModel>,
         settings: Arc<dyn Settings>,
         host: Option<Host>,
         links: LinkOpeners,
         cx: &mut Context<Self>,
     ) -> Self {
-        let sub = cx.subscribe(&rail, |c, _, ev: &RailEvent, cx| match ev {
-            RailEvent::Deps => c.sync(cx),
-            RailEvent::DepsAction(kind) => c.card_action(*kind, cx),
-            _ => {}
+        let sub = cx.subscribe(&model, |c, _, ev: &ModelEvent, cx| {
+            if matches!(ev, ModelEvent::Changed { slices, .. } if slices.deps) {
+                c.sync(cx);
+            }
         });
         let mut c = DepsController {
-            rail,
+            model,
             settings,
             host,
             links,
@@ -173,12 +172,12 @@ impl DepsController {
 
     /// The store's snapshot.
     pub fn snapshot<'a>(&self, cx: &'a App) -> Option<&'a DepsStatus> {
-        self.rail.read(cx).store().deps()
+        self.model.read(cx).store().deps()
     }
 
     /// The store's latest install progress.
     pub fn progress<'a>(&self, cx: &'a App) -> Option<&'a DepsProgressEvent> {
-        self.rail.read(cx).store().deps_progress()
+        self.model.read(cx).store().deps_progress()
     }
 
     /// The upgrade dialog's content, or `None` when it has nothing to show.
@@ -285,23 +284,42 @@ impl DepsController {
 
     fn load_rows(&mut self, cx: &mut Context<Self>) {
         self.rows_for = rows_key(self.snapshot(cx));
-        let rows = self.settings.deps_doctor();
+        self.run(DepsIntent::Doctor, cx);
+    }
+
+    /// Run a deps intent and apply its fold (while the controller lives).
+    fn run(&mut self, intent: DepsIntent, cx: &mut Context<Self>) {
+        let call = run(self.settings.as_ref(), &intent);
         cx.spawn(async move |this, cx| {
-            if let Ok(rows) = rows.await {
-                let _ = this.update(cx, |c, cx| {
-                    c.rows = rows;
-                    c.rebuild(cx);
-                });
-            }
+            let done = call.await;
+            let _ = this.update(cx, |c, cx| c.apply(settle(&intent, done), cx));
         })
         .detach();
     }
 
+    /// What a settled intent asks: the snapshot written back, the rows shown, the
+    /// clipboard filled, then the toasts.
+    fn apply(&mut self, f: DepsFolded, cx: &mut Context<Self>) {
+        if let Some(s) = f.write_back {
+            self.write_back(s, cx);
+        }
+        if let Some(rows) = f.rows {
+            self.rows = rows;
+            self.rebuild(cx);
+        }
+        if let Some(text) = f.clipboard {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        for n in f.notices {
+            n.show(cx);
+        }
+    }
+
     /// A snapshot one of the controller's calls returned: into the store, which tells
-    /// every reader (and this controller, through `RailEvent::Deps`).
+    /// every reader (and this controller, through the deps slice).
     fn write_back(&self, s: DepsStatus, cx: &mut App) {
-        self.rail
-            .update(cx, |r, cx| r.apply(vec![Update::Deps(s)], cx));
+        self.model
+            .update(cx, |m, cx| m.apply(vec![Update::Deps(s)], cx));
     }
 
     // ── Actions ──────────────────────────────────────────────────────────────
@@ -366,13 +384,11 @@ impl DepsController {
     /// Start an install whose questions are answered; a refusal to start toasts. How the
     /// run goes arrives in the store.
     pub fn start_install(&mut self, req: InstallRequest, cx: &mut Context<Self>) {
-        let started = self.settings.deps_install(req.tier, req.confirm_overwrite);
-        cx.spawn(async move |_, cx| {
-            if let Err(e) = started.await {
-                cx.update(|cx| toast::failure(cx, Some("Could not start the install"), &e));
-            }
-        })
-        .detach();
+        let intent = DepsIntent::Install {
+            tier: req.tier,
+            confirm_overwrite: req.confirm_overwrite,
+        };
+        self.run(intent, cx);
     }
 
     /// `Re-check`: re-read herdr, then the rows. `quiet` (the dialog's) drops a failure.
@@ -382,17 +398,12 @@ impl DepsController {
         }
         self.checking = true;
         cx.notify();
-        let checked = self.settings.deps_recheck();
+        let intent = DepsIntent::Recheck { quiet };
+        let checked = run(self.settings.as_ref(), &intent);
         cx.spawn(async move |this, cx| {
-            let result = checked.await;
+            let done = checked.await;
             let _ = this.update(cx, |c, cx| {
-                match result {
-                    Ok(s) => c.write_back(s, cx),
-                    Err(e) if !quiet => {
-                        toast::failure(cx, Some("Re-check failed"), &e);
-                    }
-                    Err(_) => {}
-                }
+                c.apply(settle(&intent, done), cx);
                 c.checking = false;
                 if c.rows_wanted > 0 {
                     c.load_rows(cx);
@@ -405,7 +416,7 @@ impl DepsController {
 
     /// `Clear (use discovery)`: drop the pinned herdr.
     pub fn clear_pin(&mut self, cx: &mut Context<Self>) {
-        self.set_herdr_bin(None, "Could not clear the herdr path", cx);
+        self.run(DepsIntent::SetHerdrBin { path: None }, cx);
     }
 
     /// `Browse…`: pick the herdr program and pin it.
@@ -417,26 +428,7 @@ impl DepsController {
             };
             let path = path.to_string_lossy().into_owned();
             let _ = this.update(cx, |c, cx| {
-                c.set_herdr_bin(Some(path), "Could not use that herdr", cx)
-            });
-        })
-        .detach();
-    }
-
-    fn set_herdr_bin(
-        &mut self,
-        path: Option<String>,
-        prefix: &'static str,
-        cx: &mut Context<Self>,
-    ) {
-        let set = self.settings.deps_set_herdr_bin(path);
-        cx.spawn(async move |this, cx| {
-            let result = set.await;
-            let _ = this.update(cx, |c, cx| match result {
-                Ok(s) => c.write_back(s, cx),
-                Err(e) => {
-                    toast::failure(cx, Some(prefix), &e);
-                }
+                c.run(DepsIntent::SetHerdrBin { path: Some(path) }, cx)
             });
         })
         .detach();
@@ -445,27 +437,14 @@ impl DepsController {
     /// `Restart to finish`: the rail's one restart path (its confirm when sessions run,
     /// its pending state and its toasts).
     pub fn restart_to_finish(&mut self, cx: &mut Context<Self>) {
-        if let Some(t) = self.rail.update(cx, |r, cx| r.restart_to_finish(cx)) {
+        if let Some(t) = self.model.update(cx, |m, cx| m.restart_to_finish(cx)) {
             t.detach();
         }
     }
 
     /// `Copy details`: the backend's report onto the clipboard.
     pub fn copy_details(&mut self, cx: &mut Context<Self>) {
-        let details = self.settings.deps_details();
-        cx.spawn(async move |_, cx| {
-            let result = details.await;
-            cx.update(|cx| match result {
-                Ok(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    toast::show(cx, Toast::success(DETAILS_COPIED));
-                }
-                Err(e) => {
-                    toast::failure(cx, Some("Could not copy details"), &e);
-                }
-            });
-        })
-        .detach();
+        self.run(DepsIntent::Details, cx);
     }
 
     /// The manual route's `Install guide`, through the run's link opener.
@@ -494,11 +473,7 @@ impl DepsController {
             if m.hard || m.running.is_some() {
                 self.hidden = Some(prompt_key(&m));
             } else {
-                let snooze = self.settings.deps_snooze_upgrade();
-                cx.spawn(async move |_, _| {
-                    let _ = snooze.await;
-                })
-                .detach();
+                self.run(DepsIntent::SnoozeUpgrade, cx);
             }
         }
         self.rebuild(cx);

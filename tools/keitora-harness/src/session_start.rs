@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use keitora_app::boot::{Scenario, ScenarioCtx};
 use keitora_app::harness::focus::probe::Wake;
 use keitora_app::harness::focus::FocusShell;
-use keitora_app::harness::rail::RailView;
+use keitora_app::harness::model::AppModel;
 use keitora_core::run::RunSettings;
 use keitora_live::ServerLanes;
 
@@ -307,11 +307,11 @@ impl Scenario for SessionStart {
 
     fn start(&self, ctx: ScenarioCtx, cx: &mut App) {
         let place = self.place.borrow_mut().take();
-        let rail = ctx.rail.clone();
+        let model = ctx.model.clone();
         match session_smoke::run_parts(ctx, place, self.lane.clone(), self.out.clone()) {
             Some((shell, run)) => {
                 let launches = self.launches;
-                RailView::when_loaded(&rail, cx, move |cx| start(shell, run, launches, cx));
+                AppModel::when_loaded(&model, cx, move |cx| start(shell, run, launches, cx));
             }
             None => {
                 eprintln!(

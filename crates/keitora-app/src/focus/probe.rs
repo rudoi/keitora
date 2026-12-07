@@ -131,8 +131,8 @@ pub async fn show_lane(
     (project, worktree): (&str, &str),
     cx: &mut AsyncApp,
 ) -> bool {
-    let rail = shell.read_with(cx, |s, _| s.rail().clone());
-    rail.update(cx, |r, cx| r.select_lane(project, worktree, cx));
+    let model = shell.read_with(cx, |s, _| s.model().clone());
+    model.update(cx, |m, cx| m.select_lane(project, worktree, cx));
     let want = format!("{project}/{worktree}");
     wait_for(cx, wake, SWITCH_TIMEOUT, |cx| {
         shell.read_with(cx, |s, _| {
@@ -422,7 +422,9 @@ pub fn has_row(pane: &Entity<TerminalPane>, cx: &mut AsyncApp, marker: &str) -> 
 pub fn eligible_lanes(shell: &Entity<FocusShell>, cx: &mut AsyncApp) -> Vec<(String, String)> {
     let rail = shell.read_with(cx, |s, _| s.rail().clone());
     let shown = shell.read_with(cx, |s, _| s.target().lane.as_ref().map(|l| l.key.clone()));
-    rail.read_with(cx, |r, _| eligible_in(r.store().props(), shown.as_deref()))
+    rail.read_with(cx, |r, cx| {
+        eligible_in(r.model().read(cx).store().props(), shown.as_deref())
+    })
 }
 
 /// [`eligible_lanes`] over given groups, `shown` being the shown lane's key.

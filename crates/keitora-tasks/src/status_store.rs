@@ -106,11 +106,6 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 ";
 
-/// `<KEITORA_HOME>/status.db`.
-pub fn status_db_path() -> PathBuf {
-    crate::keitora_home().join("status.db")
-}
-
 /// The current time as unix epoch milliseconds.
 pub fn now_ms() -> i64 {
     SystemTime::now()

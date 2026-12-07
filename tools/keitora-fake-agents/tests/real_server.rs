@@ -150,6 +150,7 @@ fn home_with(bin: PathBuf, life: ServerLife) -> Rig {
     ];
     let data = th.data();
     let spec = LiveShellSpec {
+        rules: &keitora_live::server::platform::WindowsRules,
         server: ServerSettings {
             life,
             ..ServerSettings::for_tests(bin, th.herdr_home())

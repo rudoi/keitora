@@ -755,13 +755,6 @@ fn now_ms_is_unix_millis() {
     assert!(t > 1_700_000_000_000, "{t}");
 }
 
-#[test]
-fn status_db_path_is_under_keitora_home() {
-    let mut env = crate::test_env::EnvOverride::lock();
-    let home = env.temp_dir_for(crate::KEITORA_HOME_ENV);
-    assert_eq!(status_db_path(), home.join("status.db"));
-}
-
 // ── overlay_sessions ─────────────────────────────────────────────────────────
 
 fn row(worktree: &str, state: &str) -> WorktreeSession {

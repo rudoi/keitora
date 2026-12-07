@@ -39,6 +39,7 @@ use keitora_app::harness::focus::probe::{
     SWITCH_TIMEOUT,
 };
 use keitora_app::harness::focus::FocusShell;
+use keitora_app::harness::model::AppModel;
 use keitora_app::harness::rail::RailView;
 
 /// Set when a run could not do its job; the process exits non-zero.
@@ -186,7 +187,7 @@ impl ScaleKind for Switch {
 
 /// The rail's group facts every report carries: groups, open groups and the lanes shown.
 fn rail_facts(rail: &Entity<RailView>, cx: &App) -> Map<String, Value> {
-    let props = rail.read(cx).store().props();
+    let props = rail.read(cx).model().read(cx).store().props();
     let mut m = Map::new();
     m.insert("groups".into(), json!(props.len()));
     m.insert(
@@ -307,7 +308,8 @@ impl FocusMeasure for Switch {
             }
             // Stamp 1, right before the click handler's body.
             probe.arm(Instant::now(), held);
-            rail.update(cx, |r, cx| r.select_lane(&target.0, &target.1, cx));
+            let model = rail.read_with(cx, |r, _| r.model().clone());
+            model.update(cx, |m, cx| m.select_lane(&target.0, &target.1, cx));
             let done = wait_for(cx, &wake, SWITCH_TIMEOUT, |cx| {
                 let shown = shell.read_with(cx, |s, _| {
                     s.target().lane.as_ref().is_some_and(|l| l.key == want)
@@ -380,7 +382,7 @@ impl ScaleKind for RailScroll {
     fn start(run: &RailScrollRun, ctx: ScenarioCtx, cx: &mut App) {
         let (handle, rail, reduced) = (ctx.window, ctx.rail, ctx.reduced_motion);
         let run = run.clone();
-        RailView::when_settled(&rail.clone(), cx, move |cx| {
+        AppModel::when_settled(&ctx.model, cx, move |cx| {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(SCROLL_SETTLE).await;
                 let _ = cx.update_window(handle, move |_, window, cx| {

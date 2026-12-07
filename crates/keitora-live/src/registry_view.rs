@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::Arc;
 
-use keitora_tasks::{ProjectConfig, ProjectRef, UserConfig};
+use keitora_tasks::{PathRoots, ProjectConfig, ProjectRef, UserConfig};
 
 /// One home's registry.
 #[derive(Clone)]
 pub(crate) struct RegistryView {
     path: PathBuf,
+    /// The roots its projects' `~` paths resolve under (the home's Keitora home, config
+    /// home and user profile).
+    roots: PathRoots,
     /// How many times the registry file was read, shared by clones (tests count re-reads).
     #[cfg(test)]
     reads: Arc<std::sync::atomic::AtomicUsize>,
@@ -44,14 +47,49 @@ pub(crate) fn file_less_registry(dir: &Path, extra: &[(&str, PathBuf)]) -> PathB
     registry
 }
 
+/// The roots for a home given only its registry (a test's, or one built without Run
+/// settings), so its projects' `~` paths stay beside the registry and never reach the
+/// user's profile. A registry laid out as [`PathRoots::under`] lays one out
+/// (`<base>/config/keitora/keitora.toml`, a Test home's) gets those very roots; any other
+/// at `<base>/<dir>/keitora.toml` gets `<base>/home`, `<base>/config` and `<base>/user`.
+pub(crate) fn roots_beside(registry: &Path) -> PathRoots {
+    fn named<'a>(p: Option<&'a Path>, name: &str) -> Option<&'a Path> {
+        p.filter(|p| p.file_name() == Some(name.as_ref()))
+    }
+    let dir = registry.parent();
+    let file = named(Some(registry), "keitora.toml");
+    let config = named(
+        named(file.and(dir), "keitora").and_then(Path::parent),
+        "config",
+    );
+    match config.and_then(Path::parent) {
+        Some(base) => PathRoots::under(base),
+        None => PathRoots::under(dir.and_then(Path::parent).unwrap_or_else(|| Path::new("."))),
+    }
+}
+
 impl RegistryView {
-    /// The registry at `path`, whole.
-    pub(crate) fn at(path: PathBuf) -> RegistryView {
+    /// The registry at `path`, whole, its projects resolved under `roots`.
+    pub(crate) fn new(path: PathBuf, roots: PathRoots) -> RegistryView {
         RegistryView {
             path,
+            roots,
             #[cfg(test)]
             reads: Arc::default(),
         }
+    }
+
+    /// The registry at `path`, its projects resolved under roots beside it
+    /// ([`roots_beside`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn at(path: PathBuf) -> RegistryView {
+        let roots = roots_beside(&path);
+        RegistryView::new(path, roots)
+    }
+
+    /// The roots its projects resolve under.
+    pub(crate) fn roots(&self) -> &PathRoots {
+        &self.roots
     }
 
     /// The registry file.
@@ -81,7 +119,7 @@ impl RegistryView {
         &self,
         pref: &keitora_tasks::ProjectRef,
     ) -> Result<ProjectConfig, keitora_tasks::ResolveError> {
-        keitora_tasks::effective_config(pref)
+        keitora_tasks::effective_config(pref, &self.roots)
     }
 
     /// The registry file, read.
@@ -122,6 +160,56 @@ mod tests {
         let worktrees = config.worktrees();
         assert!(worktrees.iter().any(|w| w == "proj"), "{worktrees:?}");
         assert!(worktrees.iter().any(|w| w == "alpha"), "{worktrees:?}");
+    }
+
+    /// A view given its roots resolves a file-less project's data under that Keitora home,
+    /// whatever the environment names.
+    #[test]
+    fn a_file_less_project_resolves_under_the_view_s_roots_not_the_environment() {
+        let mut env = keitora_tasks::test_env::EnvOverride::lock();
+        let elsewhere = env.temp_dir_for(keitora_tasks::KEITORA_HOME_ENV);
+        env.temp_dir_for(keitora_tasks::CONFIG_HOME_ENV);
+        env.temp_dir_for(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let registry = file_less_registry(tmp.path(), &[]);
+        let roots = PathRoots::for_test(&tmp.path().join("roots"));
+        let view = RegistryView::new(registry, roots.clone());
+        let config = view.project_config("proj").unwrap();
+        let home = roots.keitora_home().join("proj");
+        assert!(
+            config.tasks.db_path.starts_with(&home),
+            "{}",
+            config.tasks.db_path.display()
+        );
+        assert!(config.worktrees_root().starts_with(&home));
+        assert!(!config.tasks.db_path.starts_with(&elsewhere));
+    }
+
+    #[test]
+    fn roots_beside_a_registry_sit_next_to_its_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let roots = roots_beside(&tmp.path().join("cfg").join("keitora.toml"));
+        assert_eq!(roots.keitora_home(), tmp.path().join("home"));
+        assert_eq!(roots.config_home(), tmp.path().join("config"));
+        assert_eq!(roots.user_profile(), tmp.path().join("user"));
+    }
+
+    /// A registry where [`PathRoots::under`] puts one (a Test home's) resolves under those
+    /// very roots: a file-less `~/.keitora/proj` lands where the home's own roots put it.
+    #[test]
+    fn roots_beside_a_test_home_s_registry_are_the_home_s_own() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = PathRoots::under(tmp.path());
+        let roots = roots_beside(&home.registry_path());
+        assert_eq!(roots, home);
+        assert_eq!(
+            roots.expand_tilde("~/.keitora/proj"),
+            home.expand_tilde("~/.keitora/proj")
+        );
+        assert_eq!(
+            roots.expand_tilde("~/.keitora/proj"),
+            tmp.path().join("home").join("proj")
+        );
     }
 
     /// A registry with `proj` (active) and `other-proj`, both projects under `root`, plus

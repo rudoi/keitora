@@ -104,9 +104,15 @@ pub mod process_metrics {
     pub use crate::process_metrics::*;
 }
 
+/// The App model.
+pub mod model {
+    pub use crate::model::{AppModel, ModelEvent};
+}
+
 /// The rail view, its drop geometry, menus and attention.
 pub mod rail {
-    pub use crate::rail::{remove_confirm, RailView};
+    pub use crate::model::remove_confirm;
+    pub use crate::rail::RailView;
     pub mod attention {
         pub use crate::rail::attention::notification_tag;
     }

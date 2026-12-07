@@ -16,6 +16,7 @@ pub mod host_fakes;
 pub mod manifest;
 pub mod manual;
 pub mod preflight;
+pub mod releases;
 pub mod service;
 #[cfg(test)]
 mod service_host_tests;

@@ -244,7 +244,8 @@ impl UpdatePane for AgentUpdatePane {
         type_and_submit(&*self.io, &pane, line, SUBMIT_DELAY).map_err(|e| e.to_string())?;
         if !held.replaces_itself {
             // A program that already exited is fine: the wait only bounds the hold.
-            wait_runs(&*self.io, &pane, held.exe.path(), SEEN_CAP);
+            let flavor = self.host.rules().flavor();
+            wait_runs(flavor, &*self.io, &pane, held.exe.path(), SEEN_CAP);
         }
         drop(held);
         Ok(())

@@ -628,12 +628,15 @@ impl Drop for DiscoveryWorker {
     }
 }
 
-/// Enumerate every project in the registry `cfg`'s available worktrees. Best-effort: a
-/// project whose config fails to resolve is skipped, not fatal.
-pub fn enumerate_worktrees_in(cfg: &keitora_tasks::UserConfig) -> Vec<WtRef> {
+/// Enumerate every project in the registry `cfg`'s available worktrees, resolved under
+/// `roots`. Best-effort: a project whose config fails to resolve is skipped, not fatal.
+pub fn enumerate_worktrees_in(
+    cfg: &keitora_tasks::UserConfig,
+    roots: &keitora_tasks::PathRoots,
+) -> Vec<WtRef> {
     let mut out = Vec::new();
     for pref in cfg.projects.values() {
-        let Ok(pc) = keitora_tasks::effective_config(pref) else {
+        let Ok(pc) = keitora_tasks::effective_config(pref, roots) else {
             continue;
         };
         // Key by the project's resolved name (`[project].name`), NOT the registry map key:
@@ -1026,13 +1029,14 @@ mod tests {
 
     #[test]
     fn an_empty_registry_or_a_missing_folder_enumerates_no_worktree() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = keitora_tasks::UserConfig::default();
-        assert!(enumerate_worktrees_in(&cfg).is_empty());
+        assert!(enumerate_worktrees_in(&cfg, &roots).is_empty());
         // A registered folder that is gone has no available worktree.
         cfg.register("proj", tmp.path().join("gone"));
-        assert!(enumerate_worktrees_in(&cfg).is_empty());
+        assert!(enumerate_worktrees_in(&cfg, &roots).is_empty());
     }
 
     #[test]

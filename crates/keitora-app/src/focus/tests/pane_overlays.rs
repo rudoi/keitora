@@ -47,7 +47,7 @@ impl Rig {
 
     /// The rail's activity poll (the rig runs none): read the mock's activity rows now.
     fn poll_activity(&self, cx: &mut TestAppContext) {
-        cx.update(|cx| self.rail.update(cx, |v, cx| v.poll_activity_now(cx)));
+        cx.update(|cx| self.model.update(cx, |v, cx| v.read_activity(cx)));
         self.settle(cx);
     }
 

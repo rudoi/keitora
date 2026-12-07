@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use keitora_app::boot::{Scenario, ScenarioCtx};
 use keitora_app::harness::focus::probe::Wake;
 use keitora_app::harness::focus::FocusShell;
-use keitora_app::harness::rail::RailView;
+use keitora_app::harness::model::AppModel;
 use keitora_core::run::RunSettings;
 use keitora_live::ServerLanes;
 use keitora_surfaces::{ProjectOverview, RecoveryItemState, RecoveryPhase, WorktreeStatus};
@@ -348,11 +348,11 @@ impl Scenario for ResumeRun {
 
     fn start(&self, ctx: ScenarioCtx, cx: &mut App) {
         let place = self.place.borrow_mut().take();
-        let rail = ctx.rail.clone();
+        let model = ctx.model.clone();
         match session_smoke::run_parts(ctx, place, None, self.out.clone()) {
             Some((shell, run)) => {
                 let (phase, n) = (self.phase, self.sessions);
-                RailView::when_loaded(&rail, cx, move |cx| start(shell, run, phase, n, cx));
+                AppModel::when_loaded(&model, cx, move |cx| start(shell, run, phase, n, cx));
             }
             None => {
                 eprintln!("keitora-harness: resume: the home's terminal server is not set up");

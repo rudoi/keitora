@@ -103,6 +103,14 @@ _Avoid_: backend (for the whole), API, service
 The one value the views hold: it bundles every Surface and the single event stream, and is built over a Test home, the user's home or the Demo world. Cheap to clone.
 _Avoid_: backend, service locator, context
 
+**App model**:
+The one entity holding the app's shared state, which views subscribe to and act on through Intents. It holds no rules. Inside it sits `RailStore`, the plain store whose folds are tested without a window.
+_Avoid_: global state, app state, view model
+
+**Intent**:
+One user action as a value (remove a project, claim a task, save settings), run by a controller through a Surface and folded once into the App model, or into the view that asked, by plain code.
+_Avoid_: command, message, action (an Action is the Demo world's record of a Surface call)
+
 **Demo world**:
 An in-memory stand-in for every Surface, used for demos, screenshots, perf baselines and UI tests; it holds state, not rules.
 _Avoid_: mock backend, fake backend

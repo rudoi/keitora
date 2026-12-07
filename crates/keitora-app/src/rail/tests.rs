@@ -7,7 +7,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::*;
+use crate::dialog::copy::SessionKill;
+use crate::model::{
+    kill_confirm, restart_toast, transfer_confirm, AppModel, ModelEvent, View, RESTARTED,
+    RESTART_SLOW,
+};
 use crate::rail::menus::MenuRow;
+use crate::rail_controller::RailIntent;
+use crate::store::{Changes, Read, Slices, Update};
 use futures::executor::block_on;
 use gpui::{
     size, AnyWindowHandle, Bounds, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
@@ -19,7 +26,9 @@ use gpui_kit::Subscription;
 use keitora_demo::{Action, ActionKind, Demo, LoggedAction};
 use keitora_surfaces::clock::FixedClock;
 use keitora_surfaces::CliKind;
+use keitora_surfaces::Keitora;
 use keitora_surfaces::ManualTimer;
+use keitora_surfaces::ACTIVITY_POLL;
 
 use crate::state_file::tests::TempDir;
 use crate::store::{load_all, DaemonView, GroupProps};
@@ -27,6 +36,7 @@ use crate::toast::ToastKind;
 
 struct Rig {
     handle: AnyWindowHandle,
+    model: Entity<AppModel>,
     rail: Entity<RailView>,
     mock: Demo,
 }
@@ -50,20 +60,42 @@ fn open_with(cx: &mut TestAppContext, scenario: &str, opts: RailOptions) -> Rig 
 fn open_on(cx: &mut TestAppContext, mock: Demo, opts: RailOptions) -> Rig {
     let clock = Arc::new(FixedClock::new(mock.now_ms()));
     let keitora = mock.keitora();
+    let (handle, model, rail) = rail_window(cx, keitora, opts, clock, 1400.);
+    cx.run_until_parked();
+    Rig {
+        handle,
+        model,
+        rail,
+        mock,
+    }
+}
+
+/// The App model over `keitora`, and a rail window over it.
+fn rail_window(
+    cx: &mut TestAppContext,
+    keitora: Keitora,
+    opts: RailOptions,
+    clock: Arc<dyn Clock>,
+    height: f32,
+) -> (AnyWindowHandle, Entity<AppModel>, Entity<RailView>) {
+    let model = cx.update(|cx| {
+        let store = opts.store(clock);
+        cx.new(|cx| AppModel::new(keitora, store, &opts, cx))
+    });
+    let rail_model = model.clone();
     let (handle, rail) = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
-                    size: size(px(304.), px(1400.)),
+                    size: size(px(304.), px(height)),
                 })),
                 ..Default::default()
             },
             cx,
             |window, cx| {
                 cx.new(|cx| {
-                    let store = opts.store(clock);
-                    let mut rail = RailView::new(keitora, store, opts, cx);
+                    let mut rail = RailView::new(rail_model, cx);
                     rail.attach(window, cx);
                     rail
                 })
@@ -71,8 +103,7 @@ fn open_on(cx: &mut TestAppContext, mock: Demo, opts: RailOptions) -> Rig {
         )
         .unwrap()
     });
-    cx.run_until_parked();
-    Rig { handle, rail, mock }
+    (handle, model, rail)
 }
 
 fn open(cx: &mut TestAppContext, scenario: &str) -> Rig {
@@ -119,8 +150,18 @@ impl Rig {
         cx.read(|cx| f(self.rail.read(cx)))
     }
 
+    /// Read the rail with the app at hand (for the reads that go through the model).
+    fn rv<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&RailView, &App) -> R) -> R {
+        cx.read(|cx| f(self.rail.read(cx), cx))
+    }
+
+    /// Read the App model.
+    fn m<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&AppModel) -> R) -> R {
+        cx.read(|cx| f(self.model.read(cx)))
+    }
+
     fn props(&self, cx: &mut TestAppContext) -> Vec<GroupProps> {
-        self.read(cx, |r| r.store().props().to_vec())
+        self.m(cx, |r| r.store().props().to_vec())
     }
 
     fn props_of(&self, cx: &mut TestAppContext, key: &str) -> GroupProps {
@@ -131,11 +172,11 @@ impl Rig {
     }
 
     fn selected(&self, cx: &mut TestAppContext) -> Option<String> {
-        self.read(cx, |r| r.store().ui.selected.clone())
+        self.m(cx, |r| r.store().ui.selected.clone())
     }
 
     fn expanded(&self, cx: &mut TestAppContext) -> Vec<String> {
-        self.read(cx, |r| r.store().ui.expanded.iter().cloned().collect())
+        self.m(cx, |r| r.store().ui.expanded.iter().cloned().collect())
     }
 
     fn actions(&self) -> Vec<Action> {
@@ -199,7 +240,7 @@ fn s(v: &[(&str, bool)]) -> Vec<(String, bool)> {
 fn the_rail_renders_its_groups_lanes_and_dock(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     let props = r.props(cx);
-    assert!(r.read(cx, |v| v.loaded()));
+    assert!(r.m(cx, |v| v.is_loaded()));
     r.win(cx, |window, _| {
         for p in &props {
             let card = window.find(ids::group(&p.group.key));
@@ -254,9 +295,9 @@ fn only_changed_groups_are_notified(cx: &mut TestAppContext) {
             })
             .collect()
     });
-    let mut findings = r.read(cx, |v| v.store().snap.health.clone());
+    let mut findings = r.m(cx, |v| v.store().snap.health.clone());
     findings.push(finding);
-    r.rail
+    r.model
         .update(cx, |v, cx| v.apply(vec![Update::Health(findings)], cx));
     cx.run_until_parked();
     assert_eq!(*notified.borrow(), vec!["other-proj".to_string()]);
@@ -273,13 +314,13 @@ impl Rig {
 
     /// A daemon stats update with a new reading.
     fn new_stats(&self, cx: &mut TestAppContext) -> Update {
-        let mut stats = self.read(cx, |v| v.store().snap.stats.clone()).unwrap();
+        let mut stats = self.m(cx, |v| v.store().snap.stats.clone()).unwrap();
         stats.cpu_percent = Some(stats.cpu_percent.unwrap_or(0.0) + 1.0);
         Update::Stats(stats)
     }
 
     fn apply(&self, cx: &mut TestAppContext, ups: Vec<Update>) {
-        self.rail.update(cx, |v, cx| v.apply(ups, cx));
+        self.model.update(cx, |v, cx| v.apply(ups, cx));
         cx.run_until_parked();
     }
 }
@@ -322,7 +363,7 @@ fn a_stats_update_re_renders_the_dock_and_no_group(cx: &mut TestAppContext) {
         "a reading keeps the dock's height"
     );
     // A group change re-renders its group and not the dock.
-    let mut findings = r.read(cx, |v| v.store().snap.health.clone());
+    let mut findings = r.m(cx, |v| v.store().snap.health.clone());
     findings.push(finding("other-proj", "main"));
     r.apply(cx, vec![Update::Health(findings)]);
     r.frame(cx);
@@ -397,31 +438,33 @@ fn only_a_real_dock_height_change_lays_it_out_again() {
     assert_eq!(measured(Some(40.0), 52.0), Measured::Relayout);
 }
 
-/// The events stay what they were: neither `Focus` nor `Board` for an unrelated update
-/// (a health change is only `Health`), `Board` for new sessions. Which updates rebuild the
-/// focus target and the board inputs at all is the store's dirty flags, tested with the
-/// store.
+/// A fold reports only the slices it changed: neither `focus` nor `board` for an unrelated
+/// update (a health change is only `health`), `board` for new sessions. Which updates
+/// rebuild the focus target and the board inputs at all is the store's dirty flags, tested
+/// with the store.
 #[gpui::test]
-fn unrelated_updates_emit_no_focus_or_board_event(cx: &mut TestAppContext) {
+fn unrelated_updates_report_no_focus_or_board_slice(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<RailEvent>::new()));
-    let seen = events.clone();
-    let _sub = cx.update(|cx| {
-        cx.subscribe(&r.rail, move |_, e: &RailEvent, _| {
-            seen.borrow_mut().push(e.clone())
-        })
-    });
-    let mut findings = r.read(cx, |v| v.store().snap.health.clone());
+    let (seen, _sub) = r.record_slices(cx);
+    let mut findings = r.m(cx, |v| v.store().snap.health.clone());
     findings.push(finding("my-game", "alpha"));
     let ups = vec![r.new_stats(cx), Update::Health(findings)];
     r.apply(cx, ups);
-    assert_eq!(*events.borrow(), vec![RailEvent::Health]);
-    events.borrow_mut().clear();
+    let health = Slices {
+        health: true,
+        ..Slices::default()
+    };
+    assert_eq!(*seen.borrow(), vec![health]);
+    seen.borrow_mut().clear();
     // New sessions: the board hears them, the focus view doesn't.
-    let mut sessions = r.read(cx, |v| v.store().snap.sessions.clone());
+    let mut sessions = r.m(cx, |v| v.store().snap.sessions.clone());
     sessions.pop().expect("a session");
     r.apply(cx, vec![Update::Sessions(sessions)]);
-    assert_eq!(*events.borrow(), vec![RailEvent::Board]);
+    let board = Slices {
+        board: true,
+        ..Slices::default()
+    };
+    assert_eq!(*seen.borrow(), vec![board]);
 }
 
 fn finding(project: &str, worktree: &str) -> keitora_surfaces::HealthFinding {
@@ -467,22 +510,22 @@ fn the_activity_poll_feeds_the_store(cx: &mut TestAppContext) {
     let keitora = mock.keitora();
     let opts = RailOptions::in_memory(true);
     let store = opts.store(clock);
-    let rail = cx.new(|cx| RailView::new(keitora, store, opts, cx));
+    let model = cx.new(|cx| AppModel::new(keitora, store, &opts, cx));
     cx.run_until_parked();
     // The follow-up read has landed: the poll is the only source of the change below.
-    assert!(cx.read(|cx| rail.read(cx).activity_settled()));
-    let before = cx.read(|cx| rail.read(cx).store().snap.activity.clone());
+    assert!(cx.read(|cx| model.read(cx).activity_settled()));
+    let before = cx.read(|cx| model.read(cx).store().snap.activity.clone());
     // A tick moves the mock's builds; only the poll brings them to the rail.
     mock.tick();
     cx.run_until_parked();
     assert_eq!(
-        cx.read(|cx| rail.read(cx).store().snap.activity.clone()),
+        cx.read(|cx| model.read(cx).store().snap.activity.clone()),
         before
     );
     cx.executor().advance_clock(ACTIVITY_POLL);
     cx.run_until_parked();
     assert_ne!(
-        cx.read(|cx| rail.read(cx).store().snap.activity.clone()),
+        cx.read(|cx| model.read(cx).store().snap.activity.clone()),
         before
     );
 }
@@ -500,9 +543,9 @@ fn open_held(cx: &mut TestAppContext, scenario: &str) -> Rig {
 #[gpui::test]
 fn the_rail_loads_before_activity_and_settles_when_it_lands(cx: &mut TestAppContext) {
     let r = open_held(cx, "normal");
-    assert!(r.read(cx, |v| v.loaded()));
-    assert!(!r.read(cx, |v| v.activity_settled()));
-    assert!(r.read(cx, |v| v.store().snap.activity.is_empty()));
+    assert!(r.m(cx, |v| v.is_loaded()));
+    assert!(!r.m(cx, |v| v.activity_settled()));
+    assert!(r.m(cx, |v| v.store().snap.activity.is_empty()));
     assert!(
         r.props(cx).iter().any(|p| !p.group.lanes.is_empty()),
         "lanes show before activity"
@@ -516,14 +559,14 @@ fn the_rail_loads_before_activity_and_settles_when_it_lands(cx: &mut TestAppCont
 
     let calls = Rc::new(std::cell::Cell::new(0));
     let seen = calls.clone();
-    cx.update(|cx| RailView::when_settled(&r.rail, cx, move |_| seen.set(seen.get() + 1)));
+    cx.update(|cx| AppModel::when_settled(&r.model, cx, move |_| seen.set(seen.get() + 1)));
     cx.run_until_parked();
     assert_eq!(calls.get(), 0);
 
     r.mock.release_activity_reads();
     cx.run_until_parked();
-    assert!(r.read(cx, |v| v.activity_settled()));
-    assert!(!r.read(cx, |v| v.store().snap.activity.is_empty()));
+    assert!(r.m(cx, |v| v.activity_settled()));
+    assert!(!r.m(cx, |v| v.store().snap.activity.is_empty()));
     assert_eq!(calls.get(), 1);
     r.rail.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
@@ -536,15 +579,15 @@ fn a_failed_follow_up_read_still_settles(cx: &mut TestAppContext) {
     let mock = Demo::named("normal", Arc::new(ManualTimer::new())).unwrap();
     mock.fail_next_activity_read();
     let r = open_on(cx, mock, RailOptions::in_memory(false));
-    assert!(r.read(cx, |v| v.loaded() && v.activity_settled()));
-    assert!(r.read(cx, |v| v.store().snap.activity.is_empty()));
+    assert!(r.m(cx, |v| v.is_loaded() && v.activity_settled()));
+    assert!(r.m(cx, |v| v.store().snap.activity.is_empty()));
 }
 
 #[gpui::test]
 fn events_keep_flowing_while_the_follow_up_read_is_held(cx: &mut TestAppContext) {
     let r = open_held(cx, "normal");
     assert_eq!(
-        r.read(cx, |v| v.store().active_resolved().map(str::to_string)),
+        r.m(cx, |v| v.store().active_resolved().map(str::to_string)),
         Some("my-game".into())
     );
     // Switched behind the rail's back: only the event loop brings it in.
@@ -554,29 +597,29 @@ fn events_keep_flowing_while_the_follow_up_read_is_held(cx: &mut TestAppContext)
     .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        r.read(cx, |v| v.store().active_resolved().map(str::to_string)),
+        r.m(cx, |v| v.store().active_resolved().map(str::to_string)),
         Some("proj-core".into())
     );
-    assert!(!r.read(cx, |v| v.activity_settled()));
+    assert!(!r.m(cx, |v| v.activity_settled()));
     r.mock.release_activity_reads();
     cx.run_until_parked();
-    assert!(r.read(cx, |v| v.activity_settled()));
+    assert!(r.m(cx, |v| v.activity_settled()));
 }
 
 #[gpui::test]
 fn an_activity_change_announcement_reads_activity_again(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    assert!(r.read(cx, |v| v.activity_settled()));
+    assert!(r.m(cx, |v| v.activity_settled()));
     let reads = r.mock.activity_reads();
     // A tick moves the builds; the announcement is what brings them in (no poll here).
-    let before = r.read(cx, |v| v.store().snap.activity.clone());
+    let before = r.m(cx, |v| v.store().snap.activity.clone());
     r.mock.tick();
     cx.run_until_parked();
-    assert_eq!(r.read(cx, |v| v.store().snap.activity.clone()), before);
+    assert_eq!(r.m(cx, |v| v.store().snap.activity.clone()), before);
     r.mock.announce_activity_changed();
     cx.run_until_parked();
     assert_eq!(r.mock.activity_reads(), reads + 1);
-    assert_ne!(r.read(cx, |v| v.store().snap.activity.clone()), before);
+    assert_ne!(r.m(cx, |v| v.store().snap.activity.clone()), before);
 }
 
 #[gpui::test]
@@ -586,7 +629,7 @@ fn an_announcement_before_the_follow_up_lands_settles_the_rail(cx: &mut TestAppC
     cx.run_until_parked();
     // Queued behind the held follow-up rather than read alongside it.
     assert_eq!(r.mock.activity_reads(), 1);
-    assert!(!r.read(cx, |v| v.activity_settled()));
+    assert!(!r.m(cx, |v| v.activity_settled()));
     r.mock.release_activity_reads();
     cx.run_until_parked();
     assert_eq!(
@@ -594,8 +637,8 @@ fn an_announcement_before_the_follow_up_lands_settles_the_rail(cx: &mut TestAppC
         2,
         "the announcement read once after"
     );
-    assert!(r.read(cx, |v| v.activity_settled()));
-    assert!(!r.read(cx, |v| v.store().snap.activity.is_empty()));
+    assert!(r.m(cx, |v| v.activity_settled()));
+    assert!(!r.m(cx, |v| v.store().snap.activity.is_empty()));
 }
 
 #[gpui::test]
@@ -617,7 +660,7 @@ fn announcements_during_a_held_read_coalesce_and_never_block_events(cx: &mut Tes
     .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        r.read(cx, |v| v.store().active_resolved().map(str::to_string)),
+        r.m(cx, |v| v.store().active_resolved().map(str::to_string)),
         Some("proj-core".into())
     );
     r.mock.release_activity_reads();
@@ -627,7 +670,7 @@ fn announcements_during_a_held_read_coalesce_and_never_block_events(cx: &mut Tes
         2,
         "three announcements cost one more read"
     );
-    assert!(r.read(cx, |v| v.activity_settled()));
+    assert!(r.m(cx, |v| v.activity_settled()));
 }
 
 #[gpui::test]
@@ -646,7 +689,7 @@ fn the_first_activity_apply_from_any_source_is_stamped(cx: &mut TestAppContext) 
     let count = |v: &[&str]| v.iter().filter(|n| **n == "first_activity_apply").count();
     assert_eq!(count(&seen), 0, "{seen:?}");
     assert_eq!(count(&later), 1, "{later:?}");
-    assert!(r.read(cx, |v| v.activity_settled()));
+    assert!(r.m(cx, |v| v.activity_settled()));
 }
 
 // ── Live ticks and pulses: what re-renders ──────────────────────────────────
@@ -673,29 +716,14 @@ fn open_live(
         expanded,
         ..RailOptions::in_memory(true)
     };
-    let (handle, rail) = cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(304.), px(1400.)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                cx.new(|cx| {
-                    let store = opts.store(clock);
-                    let mut rail = RailView::new(keitora, store, opts, cx);
-                    rail.attach(window, cx);
-                    rail
-                })
-            },
-        )
-        .unwrap()
-    });
+    let (handle, model, rail) = rail_window(cx, keitora, opts, clock, 1400.);
     cx.run_until_parked();
-    let r = Rig { handle, rail, mock };
+    let r = Rig {
+        handle,
+        model,
+        rail,
+        mock,
+    };
     r.frame(cx);
     r
 }
@@ -712,7 +740,9 @@ impl Rig {
     fn renders(&self, cx: &mut TestAppContext) -> HashMap<String, u64> {
         cx.read(|cx| {
             let rail = self.rail.read(cx);
-            rail.store()
+            rail.model()
+                .read(cx)
+                .store()
                 .props()
                 .iter()
                 .map(|p| {
@@ -739,11 +769,11 @@ struct TickRecord {
 impl Rig {
     /// Each group's card top, as last laid out.
     fn tops(&self, cx: &mut TestAppContext) -> HashMap<String, f32> {
-        self.read(cx, |r| {
-            r.store()
+        self.m(cx, |m| {
+            m.store()
                 .props()
                 .iter()
-                .zip(&r.store().layout().cards)
+                .zip(&m.store().layout().cards)
                 .map(|(p, c)| (p.group.key.clone(), c.top))
                 .collect()
         })
@@ -1108,7 +1138,7 @@ fn an_active_project_change_opens_its_group(cx: &mut TestAppContext) {
     r.click(cx, ids::group_head("my-game"));
     assert!(r.expanded(cx).is_empty());
     r.mock.clear_log();
-    r.rail.update(cx, |v, cx| {
+    r.model.update(cx, |v, cx| {
         v.lane_action("other-proj", None, PendingAction::NewWorktree, cx)
     });
     cx.run_until_parked();
@@ -1678,7 +1708,7 @@ fn killing_a_running_session_asks_first_and_an_ended_one_does_not(cx: &mut TestA
 
     // An offline session has nothing to kill: the restart runs without asking.
     r.mock.clear_log();
-    r.rail.update(cx, |v, cx| {
+    r.model.update(cx, |v, cx| {
         v.lane_action(
             "my-game",
             Some("charlie"),
@@ -1722,7 +1752,7 @@ fn the_kill_confirm_says_reacts_copy_on_an_urgent_button() {
 
 impl Rig {
     fn recovery_start_fresh(&self, cx: &mut TestAppContext, worktree: &str) {
-        self.rail.update(cx, |v, cx| {
+        self.model.update(cx, |v, cx| {
             v.recovery_start_fresh("my-game".into(), worktree.into(), cx)
         });
         cx.run_until_parked();
@@ -2100,8 +2130,8 @@ fn lane_clicks_select_and_lane_buttons_reach_the_mock(cx: &mut TestAppContext) {
     let opened = Rc::new(RefCell::new(Vec::new()));
     let sink = opened.clone();
     let _sub = cx.update(|cx| {
-        cx.subscribe(&r.rail, move |_, ev: &RailEvent, _| {
-            if let RailEvent::OpenDiff { key, worktree } = ev {
+        cx.subscribe(&r.model, move |_, ev: &ModelEvent, _| {
+            if let ModelEvent::OpenDiff { key, worktree } = ev {
                 sink.borrow_mut().push((key.clone(), worktree.clone()));
             }
         })
@@ -2116,9 +2146,9 @@ fn lane_clicks_select_and_lane_buttons_reach_the_mock(cx: &mut TestAppContext) {
     );
 
     // The health glyph is a button on a lane.
-    let mut findings = r.read(cx, |v| v.store().snap.health.clone());
+    let mut findings = r.m(cx, |v| v.store().snap.health.clone());
     findings.push(finding("my-game", "main"));
-    r.rail
+    r.model
         .update(cx, |v, cx| v.apply(vec![Update::Health(findings)], cx));
     cx.run_until_parked();
     r.click(cx, ids::lane_health("my-game", "main"));
@@ -2154,7 +2184,7 @@ fn selecting_another_projects_lane_switches_then_selects_once_ready(cx: &mut Tes
     );
     // Cold: the project is active but not ready, so the focus waits.
     assert!(!r.mock.active_ready());
-    assert!(r.read(cx, |v| v.store().ui.pending.is_some()));
+    assert!(r.m(cx, |v| v.store().ui.pending.is_some()));
     assert_ne!(r.selected(cx).as_deref(), Some("alpha"));
 
     for _ in 0..2 {
@@ -2162,7 +2192,7 @@ fn selecting_another_projects_lane_switches_then_selects_once_ready(cx: &mut Tes
         cx.run_until_parked();
     }
     assert!(r.mock.active_ready());
-    assert!(r.read(cx, |v| v.store().ui.pending.is_none()));
+    assert!(r.m(cx, |v| v.store().ui.pending.is_none()));
     assert_eq!(r.selected(cx).as_deref(), Some("alpha"));
     let p = r.props_of(cx, "shared-tools");
     assert!(p.group.is_active && p.selected.as_deref() == Some("alpha"));
@@ -2210,7 +2240,7 @@ fn an_inactive_lanes_menu_action_runs_after_the_switch(cx: &mut TestAppContext) 
     r.mock.fail_next(keitora_demo::ActionKind::SetActiveProject);
     r.click(cx, ids::group_head("other-proj"));
     r.click(cx, ids::lane("other-proj", "main"));
-    assert!(r.read(cx, |v| v.store().ui.pending.is_none()));
+    assert!(r.m(cx, |v| v.store().ui.pending.is_none()));
     assert!(notice(cx).is_some_and(|t| t.kind == ToastKind::Error));
 }
 
@@ -2304,13 +2334,12 @@ fn when_loaded_runs_once_after_the_initial_load(cx: &mut TestAppContext) {
     let clock = Arc::new(FixedClock::new(mock.now_ms()));
     let keitora = mock.keitora();
     let opts = RailOptions::in_memory(false);
-    let store = opts.store(clock);
-    let rail = cx.new(|cx| RailView::new(keitora, store, opts, cx));
+    let model = cx.new(|cx| AppModel::new(keitora, opts.store(clock), &opts, cx));
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-    let (seen, r) = (calls.clone(), rail.clone());
+    let (seen, r) = (calls.clone(), model.clone());
     cx.update(|cx| {
-        RailView::when_loaded(&rail, cx, move |cx| {
-            assert!(r.read(cx).loaded());
+        AppModel::when_loaded(&model, cx, move |cx| {
+            assert!(r.read(cx).is_loaded());
             seen.set(seen.get() + 1);
         })
     });
@@ -2318,12 +2347,109 @@ fn when_loaded_runs_once_after_the_initial_load(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(calls.get(), 1);
     // Later notifications don't call it again; a late registration runs at once.
-    rail.update(cx, |_, cx| cx.notify());
+    model.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     assert_eq!(calls.get(), 1);
     let seen = calls.clone();
-    cx.update(|cx| RailView::when_loaded(&rail, cx, move |_| seen.set(seen.get() + 1)));
+    cx.update(|cx| AppModel::when_loaded(&model, cx, move |_| seen.set(seen.get() + 1)));
     assert_eq!(calls.get(), 2);
+}
+
+#[gpui::test]
+fn the_model_reports_a_fold_only_when_something_changed(cx: &mut TestAppContext) {
+    init(cx);
+    let mock = Demo::named("normal", Arc::new(ManualTimer::new())).unwrap();
+    let clock = Arc::new(FixedClock::new(mock.now_ms()));
+    let opts = RailOptions::in_memory(false);
+    let model = cx.new(|cx| AppModel::new(mock.keitora(), opts.store(clock), &opts, cx));
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&model, move |_, ev: &ModelEvent, _| {
+            if let ModelEvent::Changed { slices, .. } = ev {
+                log.borrow_mut().push(*slices);
+            }
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        seen.borrow().iter().any(|s| s.focus),
+        "the load reports the focus slice"
+    );
+    seen.borrow_mut().clear();
+    // A fold that changes nothing is not passed on.
+    model.update(cx, |m, cx| m.fold(|_| Changes::default(), cx));
+    cx.run_until_parked();
+    assert!(seen.borrow().is_empty(), "{:?}", seen.borrow());
+}
+
+/// What the user is viewing is held once, in the model: the view and the window's focus
+/// each have one setter, and setting what is already there changes nothing.
+#[gpui::test]
+fn the_model_holds_the_view_and_the_window_focus(cx: &mut TestAppContext) {
+    init(cx);
+    let mock = Demo::named("normal", Arc::new(ManualTimer::new())).unwrap();
+    let clock = Arc::new(FixedClock::new(mock.now_ms()));
+    let opts = RailOptions::in_memory(false);
+    let model = cx.new(|cx| AppModel::new(mock.keitora(), opts.store(clock), &opts, cx));
+    cx.run_until_parked();
+    let read = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let m = model.read(cx);
+            (m.view(), m.app_focused())
+        })
+    };
+    assert_eq!(
+        read(cx),
+        (View::Board, false),
+        "a root rail shows no terminal"
+    );
+    model.update(cx, |m, cx| m.set_view(View::Focus, cx));
+    assert_eq!(read(cx), (View::Focus, false));
+    model.update(cx, |m, cx| m.set_window_active(true, cx));
+    assert_eq!(read(cx), (View::Focus, true));
+    model.update(cx, |m, cx| m.set_view(View::Grid, cx));
+    assert_eq!(
+        read(cx),
+        (View::Grid, true),
+        "a view change keeps the focus"
+    );
+}
+
+/// Removing a project through its intent (the settings drawer's path) forgets its open
+/// group in the saved state, and says it succeeded; a refused removal (the active
+/// project) says it failed and keeps the saved groups as they were.
+#[gpui::test]
+fn removing_a_project_through_its_intent_forgets_its_saved_open_group(cx: &mut TestAppContext) {
+    init(cx);
+    let mock = Demo::named("normal", Arc::new(ManualTimer::new())).unwrap();
+    let clock = Arc::new(FixedClock::new(mock.now_ms()));
+    let dir = TempDir::new("remove-saved-group");
+    let opts = RailOptions {
+        state: StateFile::at(dir.file()),
+        ..RailOptions::in_memory(false)
+    };
+    let state = opts.state.clone();
+    let model = cx.new(|cx| AppModel::new(mock.keitora(), opts.store(clock), &opts, cx));
+    cx.run_until_parked();
+    model.update(cx, |m, cx| m.toggle_group("proj", cx));
+    let saved = state.load().expect("saved");
+    assert!(saved.contains(&"proj".to_string()), "{saved:?}");
+    let remove = |key: &str, cx: &mut TestAppContext| {
+        let intent = RailIntent::RemoveProject { key: key.into() };
+        let done = model.update(cx, |m, cx| m.run_intent(intent, cx));
+        cx.run_until_parked();
+        block_on(done).expect("answered")
+    };
+    assert!(remove("proj", cx), "the removal went through");
+    let saved = state.load().expect("saved");
+    assert!(!saved.contains(&"proj".to_string()), "{saved:?}");
+    assert!(!remove("my-game", cx), "the active project is refused");
+    assert_eq!(
+        state.load().expect("saved"),
+        saved,
+        "a refusal saves nothing"
+    );
 }
 
 #[gpui::test]
@@ -2333,14 +2459,13 @@ fn when_settled_runs_once_after_the_first_activity_apply(cx: &mut TestAppContext
     let clock = Arc::new(FixedClock::new(mock.now_ms()));
     let keitora = mock.keitora();
     let opts = RailOptions::in_memory(false);
-    let store = opts.store(clock);
-    let rail = cx.new(|cx| RailView::new(keitora, store, opts, cx));
+    let model = cx.new(|cx| AppModel::new(keitora, opts.store(clock), &opts, cx));
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-    let (seen, r) = (calls.clone(), rail.clone());
+    let (seen, r) = (calls.clone(), model.clone());
     cx.update(|cx| {
-        RailView::when_settled(&rail, cx, move |cx| {
+        AppModel::when_settled(&model, cx, move |cx| {
             let v = r.read(cx);
-            assert!(v.loaded() && v.activity_settled());
+            assert!(v.is_loaded() && v.activity_settled());
             seen.set(seen.get() + 1);
         })
     });
@@ -2348,11 +2473,11 @@ fn when_settled_runs_once_after_the_first_activity_apply(cx: &mut TestAppContext
     cx.run_until_parked();
     assert_eq!(calls.get(), 1);
     // Later notifications don't call it again; a late registration runs at once.
-    rail.update(cx, |_, cx| cx.notify());
+    model.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     assert_eq!(calls.get(), 1);
     let seen = calls.clone();
-    cx.update(|cx| RailView::when_settled(&rail, cx, move |_| seen.set(seen.get() + 1)));
+    cx.update(|cx| AppModel::when_settled(&model, cx, move |_| seen.set(seen.get() + 1)));
     assert_eq!(calls.get(), 2);
 }
 
@@ -2369,7 +2494,7 @@ fn the_dock_restart_flow_and_stubs(cx: &mut TestAppContext) {
     assert_eq!(r.mock.daemon_status_reads(), reads + 1);
 
     // Restart asks first; the button doesn't read "Restarting…" while it asks.
-    let dock = r.read(cx, |v| v.store().dock().clone());
+    let dock = r.m(cx, |v| v.store().dock().clone());
     assert!(matches!(
         dock.daemon,
         DaemonView::Offline {
@@ -2380,7 +2505,7 @@ fn the_dock_restart_flow_and_stubs(cx: &mut TestAppContext) {
     let sessions = dock.session_count;
     r.click(cx, ids::DAEMON_RESTART);
     assert_eq!(r.actions(), []);
-    assert!(!r.read(cx, |v| v.store().ui.restart_requesting));
+    assert!(!r.m(cx, |v| v.store().ui.restart_requesting));
     let copy = crate::dialog::copy::RestartCopy::daemon(sessions);
     let texts = r.painted_texts(cx);
     for t in [&copy.title, &copy.description, "Restart", "Cancel"] {
@@ -2389,7 +2514,7 @@ fn the_dock_restart_flow_and_stubs(cx: &mut TestAppContext) {
     // Confirmed: the restart runs and the button waits it out.
     r.click(cx, ids::CONFIRM_OK);
     assert_eq!(r.actions(), [Action::DaemonRestart]);
-    let dock = r.read(cx, |v| v.store().dock().clone());
+    let dock = r.m(cx, |v| v.store().dock().clone());
     assert!(
         matches!(
             dock.daemon,
@@ -2411,7 +2536,7 @@ fn the_dock_restart_flow_and_stubs(cx: &mut TestAppContext) {
     cx.run_until_parked();
     r.mock.tick();
     cx.run_until_parked();
-    let dock = r.read(cx, |v| v.store().dock().clone());
+    let dock = r.m(cx, |v| v.store().dock().clone());
     assert!(
         matches!(
             dock.daemon,
@@ -2448,6 +2573,20 @@ impl Rig {
         });
         (events, sub)
     }
+
+    /// Record the slices of every `Changed` the App model emits.
+    fn record_slices(&self, cx: &mut TestAppContext) -> (Rc<RefCell<Vec<Slices>>>, Subscription) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let sub = cx.update(|cx| {
+            cx.subscribe(&self.model, move |_, ev: &ModelEvent, _| {
+                if let ModelEvent::Changed { slices, .. } = ev {
+                    sink.borrow_mut().push(*slices);
+                }
+            })
+        });
+        (seen, sub)
+    }
 }
 
 /// The footer's perf and shortcuts buttons ask the shell for its overlays (the shell owns
@@ -2471,9 +2610,9 @@ fn the_footer_perf_and_shortcuts_buttons_emit_their_events(cx: &mut TestAppConte
 #[gpui::test]
 fn opening_a_settings_section_opens_the_drawer_on_it(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let mut findings = r.read(cx, |v| v.store().snap.health.clone());
+    let mut findings = r.m(cx, |v| v.store().snap.health.clone());
     findings.push(finding("my-game", "main"));
-    r.rail
+    r.model
         .update(cx, |v, cx| v.apply(vec![Update::Health(findings)], cx));
     cx.run_until_parked();
     let (events, _sub) = r.record_events(cx);
@@ -2492,21 +2631,17 @@ fn opening_a_settings_section_opens_the_drawer_on_it(cx: &mut TestAppContext) {
 
 /// A change of the health findings is told once, so the drawer's Health section follows.
 #[gpui::test]
-fn a_health_change_is_an_event(cx: &mut TestAppContext) {
+fn a_health_change_is_a_slice(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let (events, _sub) = r.record_events(cx);
+    let (slices, _sub) = r.record_slices(cx);
     let findings = vec![finding("my-game", "main")];
-    r.rail.update(cx, |v, cx| {
+    r.model.update(cx, |v, cx| {
         v.apply(vec![Update::Health(findings.clone())], cx)
     });
-    r.rail
+    r.model
         .update(cx, |v, cx| v.apply(vec![Update::Health(findings)], cx));
     cx.run_until_parked();
-    let health = events
-        .borrow()
-        .iter()
-        .filter(|e| **e == RailEvent::Health)
-        .count();
+    let health = slices.borrow().iter().filter(|s| s.health).count();
     assert_eq!(health, 1, "the unchanged second update says nothing");
 }
 
@@ -2534,9 +2669,9 @@ fn a_declined_restart_confirmation_restarts_nothing(cx: &mut TestAppContext) {
     // The restart never ran.
     assert_eq!(r.actions(), []);
     // The button is back, enabled: the request is no longer in flight.
-    let dock = r.read(cx, |v| v.store().dock().clone());
+    let dock = r.m(cx, |v| v.store().dock().clone());
     assert!(dock.can_restart);
-    assert!(!r.read(cx, |v| v.store().ui.restart_requesting));
+    assert!(!r.m(cx, |v| v.store().ui.restart_requesting));
     assert!(matches!(
         dock.daemon,
         DaemonView::Offline {
@@ -2546,7 +2681,7 @@ fn a_declined_restart_confirmation_restarts_nothing(cx: &mut TestAppContext) {
     ));
     // A second click while it asks queues no second confirm.
     r.click(cx, ids::DAEMON_RESTART);
-    r.rail.update(cx, |v, cx| v.restart_daemon(cx));
+    r.model.update(cx, |v, cx| v.restart_daemon(false, cx));
     cx.run_until_parked();
     r.click(cx, ids::CONFIRM_CANCEL);
     assert!(!r.exists(cx, ids::CONFIRM_OK), "one confirm only");
@@ -2568,12 +2703,12 @@ fn the_deps_line_restarts_to_finish(cx: &mut TestAppContext) {
     let r = open(cx, "offline");
     r.mock.clear_log();
     // The fixture's install finished; with nothing running, the line offers the restart.
-    let mut deps = r.read(cx, |v| v.store().snap.deps.clone()).unwrap();
+    let mut deps = r.m(cx, |v| v.store().snap.deps.clone()).unwrap();
     deps.run = keitora_surfaces::DepsRunState::Idle;
-    r.rail
+    r.model
         .update(cx, |v, cx| v.apply(vec![Update::Deps(deps)], cx));
     cx.run_until_parked();
-    assert!(r.read(cx, |v| v.store().dock().deps.is_some()));
+    assert!(r.m(cx, |v| v.store().dock().deps.is_some()));
     // No live sessions: no confirmation, straight to the restart.
     r.click(cx, ids::DEPS_ACTION);
     assert!(!r.exists(cx, ids::CONFIRM_OK));
@@ -2584,11 +2719,11 @@ fn the_deps_line_restarts_to_finish(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_deps_line_hands_its_buttons_up(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let mut deps = r.read(cx, |v| v.store().snap.deps.clone()).unwrap();
+    let mut deps = r.m(cx, |v| v.store().snap.deps.clone()).unwrap();
     deps.floor = keitora_surfaces::types::FloorState::TooOld {
         found: "0.9.2".into(),
     };
-    r.rail
+    r.model
         .update(cx, |v, cx| v.apply(vec![Update::Deps(deps)], cx));
     cx.run_until_parked();
     let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -2613,15 +2748,15 @@ fn the_deps_line_hands_its_buttons_up(cx: &mut TestAppContext) {
 fn restarting_to_finish_over_live_sessions_asks_first(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.clear_log();
-    let sessions = r.read(cx, |v| v.store().dock().session_count);
+    let sessions = r.m(cx, |v| v.store().dock().session_count);
     assert!(sessions > 0, "the fixture has live sessions");
-    let mut deps = r.read(cx, |v| v.store().snap.deps.clone()).unwrap();
+    let mut deps = r.m(cx, |v| v.store().snap.deps.clone()).unwrap();
     deps.floor = keitora_surfaces::types::FloorState::RestartToFinish {
         binary: "0.9.6".into(),
         server: "0.9.1".into(),
     };
     deps.run = keitora_surfaces::DepsRunState::Idle;
-    r.rail
+    r.model
         .update(cx, |v, cx| v.apply(vec![Update::Deps(deps)], cx));
     cx.run_until_parked();
     r.click(cx, ids::DEPS_ACTION);
@@ -2642,31 +2777,15 @@ const LIFT: f32 = 6.0;
 /// A rail window `height` px tall over `mock`.
 fn open_sized(cx: &mut TestAppContext, mock: Demo, height: f32) -> Rig {
     let clock = Arc::new(FixedClock::new(mock.now_ms()));
-    let keitora = mock.keitora();
-    let (handle, rail) = cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(304.), px(height)),
-                })),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                cx.new(|cx| {
-                    let opts = RailOptions::in_memory(false);
-                    let store = opts.store(clock);
-                    let mut rail = RailView::new(keitora, store, opts, cx);
-                    rail.attach(window, cx);
-                    rail
-                })
-            },
-        )
-        .unwrap()
-    });
+    let opts = RailOptions::in_memory(false);
+    let (handle, model, rail) = rail_window(cx, mock.keitora(), opts, clock, height);
     cx.run_until_parked();
-    Rig { handle, rail, mock }
+    Rig {
+        handle,
+        model,
+        rail,
+        mock,
+    }
 }
 
 impl Rig {
@@ -2737,7 +2856,7 @@ impl Rig {
 
     /// The pointer position that puts the lifted copy (grabbed by `lift`) on `slot`.
     fn slot_point(&self, cx: &mut TestAppContext, slot: usize) -> Point<Pixels> {
-        let heads = self.read(cx, |v| v.store().layout().heads.clone());
+        let heads = self.m(cx, |v| v.store().layout().heads.clone());
         let y = crate::rail::drop::slot_target_y(&heads, slot as i64).unwrap();
         point(px(150.), px(y + LIFT))
     }
@@ -2747,19 +2866,16 @@ impl Rig {
         self.lift(cx, key);
         let to = self.slot_point(cx, slot);
         self.mouse_drag_to(cx, to);
-        assert_eq!(
-            self.read(cx, |v| v.store().drag().map(|d| d.slot)),
-            Some(slot)
-        );
+        assert_eq!(self.m(cx, |v| v.store().drag().map(|d| d.slot)), Some(slot));
         self.mouse_up(cx, to);
     }
 
     fn keys(&self, cx: &mut TestAppContext) -> Vec<String> {
-        self.read(cx, |v| v.store().keys().map(str::to_string).collect())
+        self.m(cx, |v| v.store().keys().map(str::to_string).collect())
     }
 
     fn order_override(&self, cx: &mut TestAppContext) -> Option<Vec<String>> {
-        self.read(cx, |v| v.store().order_override().map(<[String]>::to_vec))
+        self.m(cx, |v| v.store().order_override().map(<[String]>::to_vec))
     }
 
     fn reorders(&self) -> Vec<Vec<String>> {
@@ -2803,13 +2919,13 @@ fn a_header_drag_shows_the_copy_the_dimmed_group_and_the_line(cx: &mut TestAppCo
 
     let to = r.slot_point(cx, 1);
     r.mouse_drag_to(cx, to);
-    let (slot, line) = r.read(cx, |v| {
-        let d = v.store().drag().unwrap();
+    let (slot, line) = r.rv(cx, |v, cx| {
+        let d = v.model().read(cx).store().drag().unwrap();
         (d.slot, d.line)
     });
     assert_eq!(slot, 1);
     // The line sits in the middle of the gap between the first two cards...
-    let cards = r.read(cx, |v| v.store().layout().cards.clone());
+    let cards = r.m(cx, |v| v.store().layout().cards.clone());
     let list_top = cards[0].top;
     let want = (cards[0].bottom + cards[1].top) / 2.0 - list_top;
     assert_eq!(line, Some(want));
@@ -2827,7 +2943,7 @@ fn a_header_drag_shows_the_copy_the_dimmed_group_and_the_line(cx: &mut TestAppCo
     // The copy has the header's height and keeps the grab point: its centre is the
     // slot's target.
     let copy = r.win(cx, |w, _| w.find(ids::DRAG_PREVIEW).bounds());
-    let head_h = r.read(cx, |v| v.store().head_height("other-proj").unwrap());
+    let head_h = r.m(cx, |v| v.store().head_height("other-proj").unwrap());
     assert!((f32::from(copy.size.height) - head_h).abs() < 0.51);
     let target = f32::from(to.y) - LIFT;
     assert!((f32::from(copy.center().y) - target).abs() < 0.51);
@@ -2884,7 +3000,7 @@ fn a_drop_where_the_group_already_is_saves_nothing(cx: &mut TestAppContext) {
         r.lift(cx, "shared-tools");
         let to = r.slot_point(cx, slot);
         r.mouse_drag_to(cx, to);
-        assert_eq!(r.read(cx, |v| v.store().drag().map(|d| d.slot)), Some(slot));
+        assert_eq!(r.m(cx, |v| v.store().drag().map(|d| d.slot)), Some(slot));
         assert!(!r.exists(cx, ids::DROP_LINE), "no line on a no-op slot");
         assert!(!r.exists(cx, ids::DROP_LINE_OVER));
         r.mouse_up(cx, to);
@@ -2960,7 +3076,7 @@ fn escape_cancels_a_drag(cx: &mut TestAppContext) {
     assert!(r.exists(cx, ids::DROP_LINE));
     r.press(cx, "escape");
     assert!(!r.has_active_drag(cx));
-    assert!(r.read(cx, |v| v.store().drag().is_none()));
+    assert!(r.m(cx, |v| v.store().drag().is_none()));
     assert!(!r.exists(cx, ids::DROP_LINE));
     assert!(!r.exists(cx, ids::DRAG_PREVIEW));
     assert!(r.dragging(cx).is_empty());
@@ -2986,7 +3102,7 @@ fn a_drag_that_ends_without_a_drop_clears_the_line(cx: &mut TestAppContext) {
         cx.stop_active_drag(w);
     });
     cx.run_until_parked();
-    assert!(r.read(cx, |v| v.store().drag().is_none()));
+    assert!(r.m(cx, |v| v.store().drag().is_none()));
     assert!(!r.exists(cx, ids::DROP_LINE));
     assert!(r.dragging(cx).is_empty());
     assert!(r.reorders().is_empty());
@@ -3003,7 +3119,7 @@ fn holding_a_drag_near_the_bottom_edge_scrolls_the_list(cx: &mut TestAppContext)
     assert!(f32::from(r.read(cx, |v| v.scroll_handle().max_offset().y)) > 0.0);
     let bottom = point(px(150.), view.bottom() - px(4.));
     r.mouse_drag_to(cx, bottom);
-    let slot_before = r.read(cx, |v| v.store().drag().unwrap().slot);
+    let slot_before = r.m(cx, |v| v.store().drag().unwrap().slot);
     // The open first group is tall: scroll well past it.
     for _ in 0..80 {
         cx.executor().advance_clock(crate::drag::AUTOSCROLL_TICK);
@@ -3013,7 +3129,7 @@ fn holding_a_drag_near_the_bottom_edge_scrolls_the_list(cx: &mut TestAppContext)
     let scrolled = f32::from(r.read(cx, |v| v.scroll_handle().offset().y));
     assert!(scrolled < -100.0, "scrolled {scrolled}");
     // The list moved under the still pointer: the copy now lands further down.
-    let slot_after = r.read(cx, |v| v.store().drag().unwrap().slot);
+    let slot_after = r.m(cx, |v| v.store().drag().unwrap().slot);
     assert!(slot_after > slot_before, "{slot_before} -> {slot_after}");
     // Back in the middle it stops.
     r.mouse_drag_to(cx, point(px(150.), view.center().y));
@@ -3031,7 +3147,7 @@ fn holding_a_drag_near_the_bottom_edge_scrolls_the_list(cx: &mut TestAppContext)
         held
     );
     r.press(cx, "escape");
-    assert!(r.read(cx, |v| v.store().drag().is_none()));
+    assert!(r.m(cx, |v| v.store().drag().is_none()));
 }
 
 #[gpui::test]
@@ -3040,9 +3156,9 @@ fn scroll_and_drag_survive_an_activity_apply_that_changes_lane_heights(cx: &mut 
     let mock = Demo::named("large", Arc::new(ManualTimer::new())).unwrap();
     mock.hold_activity_reads();
     let r = open_sized(cx, mock, 500.);
-    assert!(!r.read(cx, |v| v.activity_settled()));
+    assert!(!r.m(cx, |v| v.activity_settled()));
     let height =
-        |cx: &mut TestAppContext| r.read(cx, |v| v.store().layout().cards.last().map(|c| c.bottom));
+        |cx: &mut TestAppContext| r.m(cx, |v| v.store().layout().cards.last().map(|c| c.bottom));
     let tall_before = height(cx);
     let first = r.keys(cx)[0].clone();
     r.lift(cx, &first);
@@ -3052,12 +3168,12 @@ fn scroll_and_drag_survive_an_activity_apply_that_changes_lane_heights(cx: &mut 
     });
     r.win(cx, |_, _| ());
     let offset = r.read(cx, |v| v.scroll_handle().offset());
-    let slot = r.read(cx, |v| v.store().drag().map(|d| d.slot));
+    let slot = r.m(cx, |v| v.store().drag().map(|d| d.slot));
 
     r.mock.release_activity_reads();
     cx.run_until_parked();
     r.win(cx, |_, _| ());
-    assert!(r.read(cx, |v| v.activity_settled()));
+    assert!(r.m(cx, |v| v.activity_settled()));
     assert_ne!(
         height(cx),
         tall_before,
@@ -3065,9 +3181,9 @@ fn scroll_and_drag_survive_an_activity_apply_that_changes_lane_heights(cx: &mut 
     );
     assert_eq!(r.read(cx, |v| v.scroll_handle().offset()), offset);
     assert_eq!(r.dragging(cx), [first]);
-    assert_eq!(r.read(cx, |v| v.store().drag().map(|d| d.slot)), slot);
+    assert_eq!(r.m(cx, |v| v.store().drag().map(|d| d.slot)), slot);
     r.press(cx, "escape");
-    assert!(r.read(cx, |v| v.store().drag().is_none()));
+    assert!(r.m(cx, |v| v.store().drag().is_none()));
 }
 
 // ── Sticky headers ───────────────────────────────────────────────────────────
@@ -3119,10 +3235,10 @@ fn the_model_content_height_matches_the_laid_out_list(cx: &mut TestAppContext) {
     init(cx);
     let mock = Demo::named("large", Arc::new(ManualTimer::new())).unwrap();
     let r = open_sized(cx, mock, 500.);
-    let (content, view, max) = r.read(cx, |v| {
+    let (content, view, max) = r.rv(cx, |v, cx| {
         let h = v.scroll_handle();
         (
-            v.store().content_height().unwrap(),
+            v.model().read(cx).store().content_height().unwrap(),
             f32::from(h.bounds().size.height),
             f32::from(h.max_offset().y),
         )
@@ -3142,7 +3258,7 @@ fn scrolling_past_the_bottom_holds_a_pinned_header_still(cx: &mut TestAppContext
     let mock = Demo::named("large", Arc::new(ManualTimer::new())).unwrap();
     let r = open_sized(cx, mock, 500.);
     // Open every group, so the last one's header is pinned at the end with room to spare.
-    r.rail.update(cx, |v, cx| v.expand_all(cx));
+    r.model.update(cx, |v, cx| v.expand_all(cx));
     r.win(cx, |_, _| ());
     let max = f32::from(r.read(cx, |v| v.scroll_handle().max_offset().y));
     assert!(max > 0.0);
@@ -3153,8 +3269,14 @@ fn scrolling_past_the_bottom_holds_a_pinned_header_still(cx: &mut TestAppContext
         .rev()
         .find_map(|k| r.pin(cx, &k).map(|p| (k, p)))
         .expect("a header pinned at the end");
-    let room = r.read(cx, |v| {
-        let group = v.store().props().iter().find(|p| p.group.key == key);
+    let room = r.rv(cx, |v, cx| {
+        let group = v
+            .model()
+            .read(cx)
+            .store()
+            .props()
+            .iter()
+            .find(|p| p.group.key == key);
         group.unwrap().height
     });
     assert!(
@@ -3208,7 +3330,7 @@ fn selecting_a_lane_below_the_fold_scrolls_it_into_view(cx: &mut TestAppContext)
         row(cx).top() > view.bottom(),
         "the last lane starts below the fold"
     );
-    cx.update(|cx| r.rail.update(cx, |v, cx| v.select_lane(&first, &last, cx)));
+    cx.update(|cx| r.model.update(cx, |v, cx| v.select_lane(&first, &last, cx)));
     for _ in 0..40 {
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(16));
@@ -3257,18 +3379,18 @@ fn space_down_down_space_moves_a_group_and_saves_it(cx: &mut TestAppContext) {
     r.focus_grip(cx, &first);
     r.press(cx, "space");
     let d = r
-        .read(cx, |v| v.store().drag().cloned())
+        .rv(cx, |v, cx| v.model().read(cx).store().drag().cloned())
         .expect("picked up");
     assert!(d.keyboard && d.slot == 0);
     // The held drag survives frames (no GPUI drag backs it).
     r.frame(cx);
     r.frame(cx);
-    assert!(r.read(cx, |v| v.store().drag().is_some()));
+    assert!(r.m(cx, |v| v.store().drag().is_some()));
     r.press(cx, "down");
     r.press(cx, "down");
     assert!(r.exists(cx, ids::DROP_LINE));
     r.press(cx, "space");
-    assert!(r.read(cx, |v| v.store().drag().is_none()));
+    assert!(r.m(cx, |v| v.store().drag().is_none()));
     let mut want = keys.clone();
     let moved = want.remove(0);
     want.insert(2, moved);
@@ -3286,7 +3408,7 @@ fn escape_puts_a_keyboard_drag_back_and_tab_drops_it(cx: &mut TestAppContext) {
     r.press(cx, "down");
     r.press(cx, "down");
     r.press(cx, "escape");
-    assert!(r.read(cx, |v| v.store().drag().is_none()));
+    assert!(r.m(cx, |v| v.store().drag().is_none()));
     assert_eq!(r.keys(cx), keys);
     assert!(r.reorders().is_empty());
     // Tab drops where the line is.
@@ -3295,7 +3417,7 @@ fn escape_puts_a_keyboard_drag_back_and_tab_drops_it(cx: &mut TestAppContext) {
     r.press(cx, "down");
     r.press(cx, "down");
     r.press(cx, "tab");
-    assert!(r.read(cx, |v| v.store().drag().is_none()));
+    assert!(r.m(cx, |v| v.store().drag().is_none()));
     assert_eq!(r.reorders().len(), 1);
     assert_ne!(r.keys(cx), keys);
 }
@@ -3308,7 +3430,7 @@ fn reorder_keys_pass_on_without_a_keyboard_drag(cx: &mut TestAppContext) {
     // Arrows, Tab and Escape on a grip that holds nothing do nothing to the order.
     for key in ["down", "up", "escape"] {
         r.press(cx, key);
-        assert!(r.read(cx, |v| v.store().drag().is_none()), "{key}");
+        assert!(r.m(cx, |v| v.store().drag().is_none()), "{key}");
     }
     assert_eq!(r.keys(cx), keys);
     assert!(r.reorders().is_empty());
@@ -3341,7 +3463,7 @@ fn a_keyboard_drag_scrolls_its_slot_into_view(cx: &mut TestAppContext) {
     for _ in 0..n {
         r.press(cx, "down");
     }
-    let slot = r.read(cx, |v| v.store().drag().unwrap().slot);
+    let slot = r.m(cx, |v| v.store().drag().unwrap().slot);
     assert_eq!(slot, n, "the last slot");
     let scrolled = f32::from(r.read(cx, |v| v.scroll_handle().offset().y));
     assert!(scrolled < -100.0, "the list followed the slot: {scrolled}");
@@ -3355,12 +3477,12 @@ fn a_keyboard_drag_ends_when_its_grip_loses_the_keyboard(cx: &mut TestAppContext
     r.focus_grip(cx, &keys[0]);
     r.press(cx, "space");
     r.press(cx, "down");
-    assert!(r.read(cx, |v| v.store().drag().is_some()));
+    assert!(r.m(cx, |v| v.store().drag().is_some()));
     // The keyboard goes elsewhere in the window: the drag is put back.
     r.focus_grip(cx, &keys[1]);
     r.frame(cx);
     cx.run_until_parked();
-    assert!(r.read(cx, |v| v.store().drag().is_none()));
+    assert!(r.m(cx, |v| v.store().drag().is_none()));
     assert_eq!(r.keys(cx), keys);
     assert!(r.reorders().is_empty());
 }
@@ -3558,13 +3680,15 @@ mod marquee_hover {
         let at = rig.lane_center(&mut cx, &group, &lane);
         rig.hover_at(&mut cx, at);
         assert!(rig.frame_interval(&mut cx).is_some());
-        rig.rail.update(&mut cx, |r, cx| r.toggle_group(&group, cx));
+        rig.model
+            .update(&mut cx, |r, cx| r.toggle_group(&group, cx));
         cx.run_until_parked();
         assert_eq!(rig.frame_interval(&mut cx), None);
         // The pointer moves away while the group is closed (no leave reaches the lane), then
         // the group re-opens: nothing hovers it, so nothing scrolls.
         rig.hover_at(&mut cx, point(px(2000.), px(2000.)));
-        rig.rail.update(&mut cx, |r, cx| r.toggle_group(&group, cx));
+        rig.model
+            .update(&mut cx, |r, cx| r.toggle_group(&group, cx));
         cx.run_until_parked();
         assert_eq!(rig.frame_interval(&mut cx), None);
     }
@@ -3807,7 +3931,7 @@ impl Rig {
             let rail = self.rail.read(cx);
             let (add, dock) = rail.chrome_focus(cx);
             let mut out = vec![("add-project".to_string(), add)];
-            for p in rail.store().props() {
+            for p in rail.model().read(cx).store().props() {
                 let k = &p.group.key;
                 let g = rail.group(k).unwrap().read(cx);
                 for (name, h) in ["toggle", "grip", "add", "more"]
@@ -4093,7 +4217,7 @@ fn the_menu_button_shows_the_actions_only_from_the_keyboard(cx: &mut TestAppCont
 #[gpui::test]
 fn a_departed_lane_button_hands_the_keyboard_to_its_toggle(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let key = r.read(cx, |v| v.store().snap.worktrees.clone()).unwrap();
+    let key = r.m(cx, |v| v.store().snap.worktrees.clone()).unwrap();
     let project = key.project.clone().unwrap();
     let name = key.worktrees.last().unwrap().name.clone();
     let (folder, toggle) = cx.read(|cx| {
@@ -4108,7 +4232,7 @@ fn a_departed_lane_button_hands_the_keyboard_to_its_toggle(cx: &mut TestAppConte
     let mut fewer = key.clone();
     fewer.worktrees.retain(|w| w.name != name);
     cx.update(|cx| {
-        r.rail
+        r.model
             .update(cx, |v, cx| v.apply(vec![Update::Worktrees(fewer)], cx))
     });
     r.act(cx, |_, _| ());
@@ -4252,12 +4376,12 @@ fn a_gone_stop_lands_on_the_top_add(cx: &mut TestAppContext) {
 fn a_keyboard_reorder_is_reported_active(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     let key = r.keys(cx)[0].clone();
-    assert!(!r.read(cx, |v| v.keyboard_drag_active()));
+    assert!(!r.rv(cx, |v, cx| v.keyboard_drag_active(cx)));
     r.focus_grip(cx, &key);
     r.press(cx, "space");
-    assert!(r.read(cx, |v| v.keyboard_drag_active()));
+    assert!(r.rv(cx, |v, cx| v.keyboard_drag_active(cx)));
     r.press(cx, "escape");
-    assert!(!r.read(cx, |v| v.keyboard_drag_active()));
+    assert!(!r.rv(cx, |v, cx| v.keyboard_drag_active(cx)));
 }
 
 // ── React's titles and the switch toast ──────────────────────────────────────
@@ -4328,7 +4452,7 @@ fn a_lane_picked_in_another_project_switches_quietly(cx: &mut TestAppContext) {
         .unwrap();
     r.mock.clear_log();
     cx.update(|cx| {
-        r.rail.update(cx, |v, cx| {
+        r.model.update(cx, |v, cx| {
             v.lane_action(
                 "proj",
                 Some(&lane),

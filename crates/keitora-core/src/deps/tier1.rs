@@ -170,8 +170,8 @@ pub fn installed_path(platform: Platform, home: &Path) -> Option<PathBuf> {
     if platform.is_windows() {
         // The platform's own exe name, not this build's: the two differ when a test
         // reasons about a Windows layout on a unix host.
-        keitora_tasks::herdr_release_exes_in(
-            &keitora_tasks::herdr_releases_dir_with_home(home),
+        crate::deps::releases::herdr_release_exes_in(
+            &crate::deps::releases::herdr_releases_dir_with_home(home),
             platform.exe_name(),
         )
         .into_iter()
@@ -559,7 +559,7 @@ mod tests {
     /// Lay out a vendor install under `home` for `platform`.
     fn place_binary(home: &Path, platform: Platform) -> PathBuf {
         let exe = if platform.is_windows() {
-            keitora_tasks::herdr_releases_dir_with_home(home)
+            crate::deps::releases::herdr_releases_dir_with_home(home)
                 .join("0.9.6-x86_64-pc-windows-msvc")
                 .join(platform.exe_name())
         } else {
@@ -695,7 +695,7 @@ mod tests {
     #[test]
     fn windows_picks_the_newest_release_dir() {
         let home = tempfile::tempdir().unwrap();
-        let root = keitora_tasks::herdr_releases_dir_with_home(home.path());
+        let root = crate::deps::releases::herdr_releases_dir_with_home(home.path());
         for v in [
             "0.9.5-x86_64-pc-windows-msvc",
             "0.9.10-x86_64-pc-windows-msvc",

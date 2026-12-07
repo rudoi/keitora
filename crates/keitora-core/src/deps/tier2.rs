@@ -308,7 +308,7 @@ pub fn prune(fs: &dyn Fs, keitora_home: &Path, in_use: Option<&Path>) -> Vec<Pat
         .filter_map(|p| p.file_name()?.to_str().map(str::to_string))
         .filter(|n| !n.starts_with('.') && semver::Version::parse(n).is_ok())
         .collect();
-    keitora_tasks::sort_versions_desc(&mut names);
+    crate::deps::releases::sort_versions_desc(&mut names);
 
     let in_use_name = in_use
         .and_then(|p| p.strip_prefix(&root).ok())

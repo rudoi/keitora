@@ -152,6 +152,7 @@ fn rig_full(update_home: Option<&str>, live: Flip, cli_dir: Option<CliDir>) -> R
     let home = ServerHome::live_shell(
         || Ok(LiveGate::new(reads)),
         LiveShellSpec {
+            rules: &WindowsRules,
             app_dir: Some(root.join("app")),
             update_home: update_home.map(PathBuf::from),
             cli_dir,
@@ -324,7 +325,7 @@ fn the_live_grammar_is_exactly_agent_args_words_in_its_order() {
         ] {
             let typed = live_line(&exe, &words);
             assert_eq!(
-                classify_call(&["pane", "run", "p1", &typed]).ok(),
+                classify_call(&WindowsRules, &["pane", "run", "p1", &typed]).ok(),
                 Some(ServerCall::Run {
                     pane: "p1",
                     typed: &typed
@@ -370,7 +371,7 @@ fn the_live_grammar_refuses_extra_reordered_and_unknown_words() {
             assert!(!live_tail_ok(stem, w), "{stem} {w:?}");
             let typed = live_line(&format!("{stem}.exe"), w);
             assert!(
-                classify_call(&["pane", "run", "p1", &typed]).is_err(),
+                classify_call(&WindowsRules, &["pane", "run", "p1", &typed]).is_err(),
                 "{typed}"
             );
         }
@@ -413,7 +414,7 @@ fn the_live_grammar_refuses_extra_reordered_and_unknown_words() {
     for exe in ["node.exe", "claude", "claude.ps1"] {
         let typed = live_line(exe, &[]);
         assert!(
-            classify_call(&["pane", "run", "p1", &typed]).is_err(),
+            classify_call(&WindowsRules, &["pane", "run", "p1", &typed]).is_err(),
             "{typed}"
         );
     }
@@ -421,7 +422,7 @@ fn the_live_grammar_refuses_extra_reordered_and_unknown_words() {
     for exe in ["claude.cmd", "claude.bat"] {
         let typed = live_line(exe, &["--continue"]);
         assert!(
-            classify_call(&["pane", "run", "p1", &typed]).is_ok(),
+            classify_call(&WindowsRules, &["pane", "run", "p1", &typed]).is_ok(),
             "{typed}"
         );
     }
@@ -457,6 +458,7 @@ fn the_forbidden_folders_are_the_run_s_the_build_s_the_app_s_and_the_live_homes(
     assert_eq!(
         agents.forbidden(),
         live_agent_forbidden(
+            Flavor::Windows,
             &data,
             Some(Path::new(BIN)),
             Some(&r.root.join("app")),
@@ -491,6 +493,7 @@ fn a_claude_in_its_own_home_passes_and_one_in_the_data_folder_does_not() {
     let home = ServerHome::live_shell(
         || Ok(LiveGate::new(reads)),
         LiveShellSpec {
+            rules: &WindowsRules,
             live: &live,
             ..live_spec(&data, vec![PathBuf::from(LANE)], &vars)
         },
@@ -581,17 +584,22 @@ fn a_live_agent_path_is_an_existing_cli_outside_every_forbidden_folder() {
 #[test]
 fn an_agent_pane_s_path_is_the_agent_folder_then_the_server_s_without_repeats() {
     assert_eq!(
-        agent_pane_path(r"D:\tools\bin", Some(OsStr::new(SERVER_PATH))),
+        agent_pane_path(
+            Flavor::Windows,
+            r"D:\tools\bin",
+            Some(OsStr::new(SERVER_PATH))
+        ),
         r"D:\tools\bin;C:\Windows\System32;C:\Windows"
     );
     assert_eq!(
         agent_pane_path(
+            Flavor::Windows,
             r"C:\Users\x\.local\bin",
             Some(OsStr::new(r"C:\Windows;C:\Users\X\.local\bin\"))
         ),
         r"C:\Users\x\.local\bin;C:\Windows"
     );
-    assert_eq!(agent_pane_path(r"D:\t", None), r"D:\t");
+    assert_eq!(agent_pane_path(Flavor::Windows, r"D:\t", None), r"D:\t");
 }
 
 /// A server `PATH` that isn't all UTF-8 (an entry holding a lone surrogate) keeps every
@@ -606,7 +614,7 @@ fn an_agent_pane_keeps_the_system_path_when_one_entry_is_not_utf8() {
     let base = OsString::from_wide(&wide);
     assert!(base.to_str().is_none(), "not UTF-8");
     assert_eq!(
-        agent_pane_path(r"D:\tools", Some(&base)),
+        agent_pane_path(Flavor::Windows, r"D:\tools", Some(&base)),
         r"D:\tools;C:\Windows\System32;C:\Windows"
     );
 }
@@ -634,6 +642,7 @@ fn a_live_create_keeps_a_non_utf8_server_path_s_other_entries() {
     let home = ServerHome::live_shell(
         || Ok(LiveGate::new(reads)),
         LiveShellSpec {
+            rules: &WindowsRules,
             ..live_spec(&root.join("data"), vec![PathBuf::from(LANE)], &vars)
         },
     )

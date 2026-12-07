@@ -7,6 +7,7 @@
 mod drive;
 mod gate;
 mod hook_log;
+mod roots;
 mod status;
 mod stop_capture;
 
@@ -15,12 +16,15 @@ use std::io::IsTerminal;
 
 use clap::{Parser, Subcommand};
 use keitora_tasks::{
-    current_worktree, find_legacy_config, migrate_legacy, resolve, user_config_path, BackendError,
-    ClaimOutcome, Config, DispatchLogEntry, DispatchRequest, ListFilter, LocalStore, ProjectConfig,
-    ResolveError, Task, TaskBackend, TaskUpdate, UserConfig, WorktreeSession, PRIORITIES, STATUSES,
+    current_worktree, find_legacy_config, migrate_legacy, resolve, BackendError, ClaimOutcome,
+    Config, DispatchLogEntry, DispatchRequest, HookEvent, HookReply, ListFilter, LocalStore,
+    PathRoots, ProjectConfig, ResolveError, Task, TaskBackend, TaskUpdate, UserConfig,
+    WorktreeSession, PRIORITIES, STATUSES,
 };
 use serde_json::json;
 
+#[cfg(test)]
+mod hook_command_tests;
 mod hook_payload;
 
 #[derive(Parser)]
@@ -328,6 +332,7 @@ fn cli_actor() -> String {
 async fn main() {
     // The CLI serves the user's live Keitora, also when a test run built it.
     keitora_tasks::allow_live_paths();
+    set_spawn_path();
     if let Err(e) = run().await {
         // An empty message means the verb already printed its result on stdout.
         let msg = e.to_string();
@@ -338,8 +343,26 @@ async fn main() {
     }
 }
 
+/// On unix, the `PATH` `git` and `gh` run with: Homebrew's folders, `/usr/local/bin` and
+/// `~/.local/bin` ahead of the inherited one, so an LFS checkout finds `git-lfs` however
+/// the CLI was started. Asks no login shell.
+fn set_spawn_path() {
+    #[cfg(unix)]
+    {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+        let inherited = std::env::var_os("PATH");
+        let inherited = inherited.as_ref().map(|p| p.to_string_lossy());
+        let path = keitora_tasks::prepend_path_dirs(
+            &keitora_tasks::extra_path_dirs(home.as_deref().map(std::path::Path::new)),
+            inherited.as_deref(),
+        );
+        keitora_tasks::set_unix_spawn_path(path.into());
+    }
+}
+
 async fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
+    let roots = roots::from_env();
 
     // The gate is a blocking hook that must exit 0 with no stray output on every path,
     // so it runs before anything here can fail (it resolves the project itself).
@@ -350,13 +373,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
     } = cli.cmd
     {
         if state == "gate" {
-            gate::gate_main(provider.as_deref());
+            gate::gate_main(&roots, provider.as_deref());
         }
     }
 
     // Config subcommands do not need the store; short-circuit before resolve().
     if let Cmd::Config(ref sub) = cli.cmd {
-        return run_config(sub, cli.json);
+        return run_config(&roots, sub, cli.json);
     }
 
     let Cmd::Session {
@@ -365,7 +388,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         ..
     } = cli.cmd
     else {
-        return run_resolved(cli, None).await;
+        return run_resolved(&roots, cli, None).await;
     };
     let invoked_by_hook = session_invoked_by_hook(&cli.cmd);
 
@@ -378,22 +401,22 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 // A fully idle Stop ends the turn: it also records the turn's reply,
                 // so a driver's `wait` sees it finish.
                 let turn_end = if_fully_idle.then_some(raw);
-                run_resolved(cli, turn_end).await
+                run_resolved(&roots, cli, turn_end).await
             }
             Err(skip) => {
                 if skip.logged() {
-                    hook_log::log(keitora_tasks::HookLogLevel::Warn, &skip.message());
+                    hook_log::log(&roots, keitora_tasks::HookLogLevel::Warn, &skip.message());
                 }
                 Ok(())
             }
         }
     } else {
-        run_resolved(cli, None).await
+        run_resolved(&roots, cli, None).await
     };
     // `--stdin-payload` never fails the hook (an agent must not break on Keitora's
     // account).
     finish_session(result, stdin_payload, invoked_by_hook, |m| {
-        hook_log::log(keitora_tasks::HookLogLevel::Error, m)
+        hook_log::log(&roots, keitora_tasks::HookLogLevel::Error, m)
     })
 }
 
@@ -455,11 +478,21 @@ fn enter_payload_dir(if_fully_idle: bool) -> Result<Vec<u8>, hook_payload::Paylo
     }
 }
 
+/// `$KEITORA_PROJECT`: a `keitora.toml`, or a folder with one, that resolution takes over
+/// the registry and the working directory.
+pub(crate) fn project_env() -> Option<String> {
+    std::env::var("KEITORA_PROJECT").ok()
+}
+
 /// Everything after the config short-circuit: resolve the project, open the
 /// stores and run the task or session command. `turn_end` is the payload of a hook
 /// that already read stdin and ends a turn (see [`run_session`]).
-async fn run_resolved(cli: Cli, turn_end: Option<Vec<u8>>) -> Result<(), Box<dyn Error>> {
-    let config = resolve()
+async fn run_resolved(
+    roots: &PathRoots,
+    cli: Cli,
+    turn_end: Option<Vec<u8>>,
+) -> Result<(), Box<dyn Error>> {
+    let config = resolve(roots, project_env().as_deref())
         .map(Config::from_project)
         .map_err(|e| -> Box<dyn Error> {
             match e {
@@ -498,16 +531,18 @@ async fn run_resolved(cli: Cli, turn_end: Option<Vec<u8>>) -> Result<(), Box<dyn
             )
         }
         Cmd::Task(task) => task,
-        Cmd::Status { worktree } => return run_status(&config, worktree.as_deref(), cli.json),
+        Cmd::Status { worktree } => {
+            return run_status(roots, &config, worktree.as_deref(), cli.json)
+        }
         other => {
             let verb = other.into_verb().ok_or("not a driver verb")?;
-            return run_drive(&config, verb, cli.json);
+            return run_drive(roots, &config, verb, cli.json);
         }
     };
 
     let backend = keitora_tasks::open_backend(config.project_config())?;
     let local = LocalStore::open(&config.db_path)?;
-    run_task(task, backend.as_ref(), &local, &config, cli.json).await
+    run_task(roots, task, backend.as_ref(), &local, &config, cli.json).await
 }
 
 /// How `keitora session` records the turn's reply, if at all.
@@ -592,48 +627,51 @@ fn record_session(
         _ if cap.payload_session => hook_payload::payload_session_id(&stdin()),
         _ => None,
     };
-    if let Some(payload) = payload {
-        // Reply first, state second: whoever sees `idle` already sees the turn.
-        // Exactly one turn per call, whatever the payload holds; a Stop repeated for
-        // the same turn id is not a second turn.
+    // Exactly one turn per call, whatever the payload holds; a Stop repeated for the
+    // same turn id is not a second turn. The recorder writes the reply before the
+    // state, so whoever sees `idle` already sees the turn.
+    let reply = payload.map(|payload| {
         let message = stop_capture::capture_message(cap.failed, &payload);
         let turn_id = cap
             .stdin
             .then(|| stop_capture::payload_turn_id(&payload))
             .flatten();
-        local.session_reply_record_for_turn(
-            me,
-            &message,
-            turn_id.as_deref(),
-            session_id.as_deref(),
-        )?;
-    }
-    let current = local.active_task_id(me).ok().flatten();
-    local.session_upsert_with_id(me, state, current, None, session_id.as_deref())?;
+        (message, turn_id)
+    });
+    let event = HookEvent {
+        state,
+        session_id: session_id.as_deref(),
+        reply: reply.as_ref().map(|(message, turn_id)| HookReply {
+            message,
+            turn_id: turn_id.as_deref(),
+        }),
+    };
+    local.record_hook_event(me, &event)?;
     Ok(capture || cap.payload_session)
 }
 
 /// Run a driver verb against the project's local store and print its result. A
 /// non-zero outcome (timeout, refusal) exits with its code after printing.
-fn run_drive(config: &Config, verb: drive::Verb, json: bool) -> Result<(), Box<dyn Error>> {
+fn run_drive(
+    roots: &PathRoots,
+    config: &Config,
+    verb: drive::Verb,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
     let local = LocalStore::open(&config.db_path).map_err(drive::store_err)?;
     let worktree_path = |w: &str| {
         config
             .worktree_path(w)
             .unwrap_or_else(|_| config.main_worktree_path().join(w))
     };
-    let registered = || require_registered(config);
+    let registered = || require_registered(roots, config);
     let read_stdin = |cap: usize| -> std::io::Result<Vec<u8>> {
         use std::io::Read as _;
         let mut buf = Vec::new();
         std::io::stdin().take(cap as u64).read_to_end(&mut buf)?;
         Ok(buf)
     };
-    let worktree_cli = |w: &str| {
-        let user = keitora_tasks::UserConfig::load().ok()?;
-        let entry = config.project_config().worktree_entry(w);
-        Some(keitora_tasks::resolve_cli(entry.as_ref(), &user))
-    };
+    let worktree_cli = |w: &str| worktree_cli(roots, config, w);
     let ctx = drive::Ctx {
         local: &local,
         me: cli_actor(),
@@ -644,7 +682,7 @@ fn run_drive(config: &Config, verb: drive::Verb, json: bool) -> Result<(), Box<d
         clock: &gate::RealClock,
         stdin: &read_stdin,
         project: config.project_config().project.name.clone(),
-        status_db: Some(keitora_tasks::status_db_path()),
+        status_db: Some(roots.status_db()),
     };
     let out = drive::run(&ctx, verb)?;
     println!("{}", out.render(json));
@@ -655,14 +693,15 @@ fn run_drive(config: &Config, verb: drive::Verb, json: bool) -> Result<(), Box<d
 }
 
 /// `keitora status`: read-only over the project's task DB and the app's `status.db`.
-fn run_status(config: &Config, worktree: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+fn run_status(
+    roots: &PathRoots,
+    config: &Config,
+    worktree: Option<&str>,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
     let local = LocalStore::open_read_only(&config.db_path).map_err(drive::store_err)?;
-    let worktree_cli = |w: &str| {
-        let user = keitora_tasks::UserConfig::load().ok()?;
-        let entry = config.project_config().worktree_entry(w);
-        Some(keitora_tasks::resolve_cli(entry.as_ref(), &user))
-    };
-    let status_db = keitora_tasks::status_db_path();
+    let worktree_cli = |w: &str| worktree_cli(roots, config, w);
+    let status_db = roots.status_db();
     let input = status::StatusInput {
         local: &local,
         project: config.project_config().project.name.clone(),
@@ -676,11 +715,19 @@ fn run_status(config: &Config, worktree: Option<&str>, json: bool) -> Result<(),
     Ok(())
 }
 
+/// The agent CLI worktree `w` of `config`'s project runs, by the registry under `roots`;
+/// `None` when the registry can't be read.
+fn worktree_cli(roots: &PathRoots, config: &Config, w: &str) -> Option<keitora_tasks::CliKind> {
+    let user = UserConfig::load_from(&roots.registry_path()).ok()?;
+    let entry = config.project_config().worktree_entry(w);
+    Some(keitora_tasks::resolve_cli(entry.as_ref(), &user))
+}
+
 /// The app only reads requests from the DBs of projects in its registry; anywhere
 /// else a request would sit unread until it expired.
-fn require_registered(config: &Config) -> Result<(), String> {
+fn require_registered(roots: &PathRoots, config: &Config) -> Result<(), String> {
     let root = &config.project_config().root;
-    let registry = UserConfig::load().map_err(|e| e.to_string())?;
+    let registry = UserConfig::load_from(&roots.registry_path()).map_err(|e| e.to_string())?;
     if registry.project_ref_by_root(root).is_none() {
         return Err(unregistered_message(root));
     }
@@ -706,6 +753,7 @@ fn check_session_flags(
 /// Dispatch the `keitora task …` subcommands. Split from `run` so the top-level
 /// `Cmd` stays a flat task/session/config tree.
 async fn run_task(
+    roots: &PathRoots,
     task: TaskCmd,
     backend: &dyn TaskBackend,
     local: &LocalStore,
@@ -1052,6 +1100,7 @@ async fn run_task(
             until_claimed,
         } => {
             cmd_task_dispatch(
+                roots,
                 backend,
                 local,
                 config,
@@ -1069,6 +1118,7 @@ async fn run_task(
             interval_ms,
         } => {
             cmd_task_watch(
+                roots,
                 backend,
                 local,
                 config,
@@ -1093,6 +1143,7 @@ async fn run_task(
 /// with the app, the worktree name, the task), then optionally waits for the outcome.
 #[allow(clippy::too_many_arguments)]
 async fn cmd_task_dispatch(
+    roots: &PathRoots,
     backend: &dyn TaskBackend,
     local: &LocalStore,
     config: &Config,
@@ -1106,7 +1157,7 @@ async fn cmd_task_dispatch(
     if until_claimed && wait == 0 {
         return Err("--until-claimed needs --wait <secs> to bound how long it waits".into());
     }
-    require_registered(config)?;
+    require_registered(roots, config)?;
     if !config.worktrees.is_empty() && !config.worktrees.iter().any(|w| w == worktree) {
         return Err(format!(
             "unknown worktree \"{worktree}\" — must be one of: {}",
@@ -1140,11 +1191,7 @@ async fn cmd_task_dispatch(
             let project = config.project_config().project.name.clone();
             let what = format!("dispatch of #{id} to @{worktree} (request {})", req.id);
             let d = drive::diagnose_dispatch_timeout(
-                &drive::presence_at(
-                    Some(&keitora_tasks::status_db_path()),
-                    &project,
-                    keitora_tasks::now_ms(),
-                ),
+                &drive::presence_at(Some(&roots.status_db()), &project, keitora_tasks::now_ms()),
                 &project,
                 &what,
             );
@@ -1411,6 +1458,7 @@ const WATCH_WINDOW: i64 = 100;
 /// (JSON lines with `--json`), until interrupted or stdout closes. Session states are
 /// the app's engine view while it is fresh, else what the hooks last wrote.
 async fn cmd_task_watch(
+    roots: &PathRoots,
     backend: &dyn TaskBackend,
     local: &LocalStore,
     config: &Config,
@@ -1430,7 +1478,7 @@ async fn cmd_task_watch(
             local,
             &config.worktrees,
             &config.project_config().project.name,
-            &keitora_tasks::status_db_path(),
+            &roots.status_db(),
             keitora_tasks::now_ms(),
         )?;
         let events = state.step(
@@ -1454,16 +1502,16 @@ async fn cmd_task_watch(
 
 // ---- config subcommand dispatch ----
 
-fn run_config(sub: &ConfigCmd, json: bool) -> Result<(), Box<dyn Error>> {
+fn run_config(roots: &PathRoots, sub: &ConfigCmd, json: bool) -> Result<(), Box<dyn Error>> {
     match sub {
-        ConfigCmd::Init => cmd_config_init(json),
-        ConfigCmd::Migrate => cmd_config_migrate(json),
-        ConfigCmd::Projects => cmd_config_projects(json),
-        ConfigCmd::Use { name } => cmd_config_use(name, json),
+        ConfigCmd::Init => cmd_config_init(roots, json),
+        ConfigCmd::Migrate => cmd_config_migrate(roots, json),
+        ConfigCmd::Projects => cmd_config_projects(roots, json),
+        ConfigCmd::Use { name } => cmd_config_use(roots, name, json),
     }
 }
 
-fn cmd_config_init(json: bool) -> Result<(), Box<dyn Error>> {
+fn cmd_config_init(roots: &PathRoots, json: bool) -> Result<(), Box<dyn Error>> {
     // 1. Locate project root via git toplevel.
     let project_root = keitora_tasks::git_toplevel().ok_or("not inside a git repository")?;
 
@@ -1490,13 +1538,14 @@ fn cmd_config_init(json: bool) -> Result<(), Box<dyn Error>> {
     //      folder), set active if none is, and only then write the file, so a refusal
     //      leaves nothing behind. A worktree of a registered project is refused: its
     //      project is where `config init` belongs.
-    let registry = keitora_tasks::user_config_path().map_err(|e| e.to_string())?;
+    let registry = roots.registry_path();
     let here = std::fs::canonicalize(&project_root).unwrap_or_else(|_| project_root.clone());
     let (name, set_active) = keitora_tasks::register_checked(
         &registry,
         &name,
         &project_root,
         false,
+        roots,
         |user_cfg, key| {
             let root = &user_cfg.projects[key].path;
             if std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()) != here {
@@ -1535,9 +1584,11 @@ fn cmd_config_init(json: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn cmd_config_migrate(json: bool) -> Result<(), Box<dyn Error>> {
+fn cmd_config_migrate(roots: &PathRoots, json: bool) -> Result<(), Box<dyn Error>> {
     // 1. Locate legacy task-config.json.
-    let legacy_path = find_legacy_config().ok_or("no task-config.json found")?;
+    let shared_dir = std::env::var_os("KEITORA_SHARED_DIR").map(std::path::PathBuf::from);
+    let legacy_path =
+        find_legacy_config(shared_dir.as_deref()).ok_or("no task-config.json found")?;
     if !legacy_path.exists() {
         return Err("no task-config.json found".into());
     }
@@ -1546,9 +1597,8 @@ fn cmd_config_migrate(json: bool) -> Result<(), Box<dyn Error>> {
     //    keitora.toml was written, false on the idempotent no-op — so we don't have
     //    to infer it from registry state (which misfires on name collisions or a
     //    stale registry after a manual delete).
-    let registry = user_config_path().map_err(|e| e.to_string())?;
-    let (pc, wrote) =
-        migrate_legacy(&registry, &legacy_path).map_err(|e| format!("migration failed: {e}"))?;
+    let (pc, wrote) = migrate_legacy(&roots.registry_path(), &legacy_path, roots)
+        .map_err(|e| format!("migration failed: {e}"))?;
     let toml_path = pc.root.join("keitora.toml");
     let already_existed = !wrote;
 
@@ -1573,8 +1623,8 @@ fn cmd_config_migrate(json: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn cmd_config_projects(json: bool) -> Result<(), Box<dyn Error>> {
-    let user_cfg = UserConfig::load().map_err(|e| e.to_string())?;
+fn cmd_config_projects(roots: &PathRoots, json: bool) -> Result<(), Box<dyn Error>> {
+    let user_cfg = UserConfig::load_from(&roots.registry_path()).map_err(|e| e.to_string())?;
 
     if json {
         let projects: serde_json::Map<String, serde_json::Value> = user_cfg
@@ -1603,8 +1653,8 @@ fn cmd_config_projects(json: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn cmd_config_use(name: &str, json: bool) -> Result<(), Box<dyn Error>> {
-    let registry = user_config_path().map_err(|e| e.to_string())?;
+fn cmd_config_use(roots: &PathRoots, name: &str, json: bool) -> Result<(), Box<dyn Error>> {
+    let registry = roots.registry_path();
     UserConfig::try_update_at(&registry, |user_cfg| {
         if !user_cfg.projects.contains_key(name) {
             return Err(format!(
@@ -1996,6 +2046,93 @@ mod tests {
         assert_eq!(reply(&local), (1, stop_capture::FAILED_MESSAGE.to_string()));
         record_session(&local, "alpha", "idle", &cap, Vec::new).unwrap();
         assert_eq!(reply(&local).0, 2);
+    }
+
+    /// What a hook call leaves in the store, heartbeat aside.
+    fn hook_rows(local: &LocalStore) -> (Option<String>, Option<String>, Option<(i64, String)>) {
+        (
+            local.session_state_get("alpha").unwrap(),
+            local.session_ids().unwrap().get("alpha").cloned(),
+            local
+                .session_reply_get("alpha")
+                .unwrap()
+                .map(|r| (r.turn, r.last_message)),
+        )
+    }
+
+    #[test]
+    fn record_session_equals_recording_the_same_event() {
+        let stop = br#"{"last_assistant_message":"done","session_id":"s-1","turn_id":"t-1"}"#;
+        let failed = SessionCapture {
+            failed: true,
+            ..capture(false, false)
+        };
+        let cases: Vec<(
+            &str,
+            &str,
+            SessionCapture<'static>,
+            &[u8],
+            HookEvent<'static>,
+        )> = vec![
+            (
+                "--stdin",
+                "idle",
+                capture(true, false),
+                stop,
+                HookEvent {
+                    state: "idle",
+                    session_id: Some("s-1"),
+                    reply: Some(HookReply {
+                        message: "done",
+                        turn_id: Some("t-1"),
+                    }),
+                },
+            ),
+            (
+                "--failed",
+                "idle",
+                failed,
+                b"",
+                HookEvent {
+                    state: "idle",
+                    session_id: None,
+                    reply: Some(HookReply {
+                        message: stop_capture::FAILED_MESSAGE,
+                        turn_id: None,
+                    }),
+                },
+            ),
+            (
+                "--payload-session",
+                "busy",
+                capture(false, true),
+                br#"{"session_id":"s-2"}"#,
+                HookEvent {
+                    state: "busy",
+                    session_id: Some("s-2"),
+                    reply: None,
+                },
+            ),
+            (
+                "bare",
+                "busy",
+                capture(false, false),
+                b"",
+                HookEvent {
+                    state: "busy",
+                    session_id: None,
+                    reply: None,
+                },
+            ),
+        ];
+        for (name, state, cap, stdin, event) in cases {
+            let (_a, cli) = temp_local();
+            let (_b, direct) = temp_local();
+            record_session(&cli, "alpha", state, &cap, || stdin.to_vec()).unwrap();
+            direct.record_hook_event("alpha", &event).unwrap();
+            assert_eq!(hook_rows(&cli), hook_rows(&direct), "{name}");
+            assert_eq!(hook_rows(&cli).0.as_deref(), Some(state), "{name}");
+        }
     }
 
     #[test]

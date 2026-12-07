@@ -450,24 +450,40 @@ fn the_cold_scenario_boots_unready() {
 }
 
 #[test]
-fn remove_project_drops_it_and_clears_the_active_one() {
+fn remove_project_drops_it_and_refuses_the_active_one() {
     let (m, _) = mock("normal");
     let mut rx = m.subscribe();
     block_on(m.remove_project("shared-tools")).unwrap();
     assert_eq!(keys(&m), ["my-game", "proj", "other-proj"]);
     assert_eq!(drain(&mut rx), [Event::ProjectsReordered(keys(&m))]);
-    block_on(m.remove_project("my-game")).unwrap();
-    assert_eq!(block_on(m.current_project()).unwrap(), None);
-    assert!(!m.active_ready());
-    let ev = drain(&mut rx);
-    assert_eq!(ev[0], Event::ProjectChanged(None));
-    assert_eq!(*ev.last().unwrap(), Event::ProjectsReordered(keys(&m)));
-    let w = block_on(m.worktrees()).unwrap();
-    assert_eq!((w.project, w.worktrees.len()), (None, 0));
+    let err = block_on(m.remove_project("my-game")).unwrap_err();
+    assert_eq!(
+        err,
+        BackendError::Invalid(seam::REMOVE_ACTIVE_PROJECT.to_string())
+    );
+    assert_eq!(keys(&m), ["my-game", "proj", "other-proj"]);
+    assert_eq!(
+        block_on(m.current_project()).unwrap().unwrap().name,
+        "my-game"
+    );
+    assert_eq!(drain(&mut rx), []);
     assert!(matches!(
-        block_on(m.remove_project("my-game")),
+        block_on(m.remove_project("gone")),
         Err(BackendError::NotFound(_))
     ));
+}
+
+/// With no active project, any registered project can go.
+#[test]
+fn remove_project_with_none_active_drops_it() {
+    let world = keitora_surfaces::World::standard().with_active(None);
+    let m = Demo::new(
+        crate::Scenario::from_world(&world),
+        Arc::new(ManualTimer::new()),
+    );
+    block_on(m.remove_project("proj")).unwrap();
+    assert_eq!(keys(&m), ["other-proj", "shared-tools"]);
+    assert_eq!(block_on(m.current_project()).unwrap(), None);
 }
 
 #[test]

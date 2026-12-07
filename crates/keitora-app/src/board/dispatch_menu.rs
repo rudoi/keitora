@@ -3,14 +3,15 @@
 //! lane styling for a decision (`decisionClasses` in `board/cardHelpers.ts`), and the
 //! "Dispatch to…" menu's targets (`src/components/DispatchMenu.tsx`).
 //!
-//! `decide_lane` is stricter than the TS: a worktree lane refuses any card that is not
-//! `open` (an active card) or that is already assigned (to that lane or another), since
-//! the backend's assign would refuse both.
+//! `decide_lane` asks the task store's own rules (`TaskWithDeps::reserve_refusal` and
+//! `release_refusal`), so the board refuses exactly what the backend would: a card that
+//! is not `open`, is blocked, or is reserved to another worktree. A card reserved to the
+//! lane's own worktree is allowed there (the backend answers an idempotent no-op).
 
 use std::collections::HashMap;
 
 use crate::board::lanes::{session_state, OPEN_LANE};
-use keitora_surfaces::tasks::{DispatchOutcome, TaskStatus, TaskWithDeps, ALREADY_DISPATCHED};
+use keitora_surfaces::tasks::{DispatchOutcome, TaskWithDeps, ALREADY_DISPATCHED};
 use keitora_surfaces::{SessionState, WorktreeSession};
 
 // ── classifyDispatch ─────────────────────────────────────────────────────────
@@ -75,31 +76,26 @@ impl Decision {
 }
 
 /// The decision for dropping `card` on the lane `lane_key` (`is_worktree` for a
-/// worktree row; otherwise only the Open lane is a target).
+/// worktree row; otherwise only the Open lane is a target). The task store's rules decide
+/// whether the move is allowed at all; the lane's session decides how it lands.
 pub fn decide_lane(
     card: &TaskWithDeps,
     lane_key: &str,
     is_worktree: bool,
     sessions: &HashMap<String, WorktreeSession>,
 ) -> Decision {
-    if card.status.is_terminal() {
-        return Decision::Invalid;
-    }
     if !is_worktree {
-        // Done is never a target; Open releases an assigned card.
-        return if lane_key == OPEN_LANE && card.assigned_to.is_some() {
+        // Done is never a target; Open releases an assigned card the store would release.
+        return if lane_key == OPEN_LANE
+            && card.assigned_to.is_some()
+            && card.release_refusal().is_none()
+        {
             Decision::Release
         } else {
             Decision::Invalid
         };
     }
-    // A blocked card: the backend's assign would refuse it.
-    if card.is_blocked() {
-        return Decision::Invalid;
-    }
-    // Only an open, unassigned card moves onto a worktree. An active card, and one
-    // reserved to any worktree (this one included), would be refused by the backend.
-    if card.status != TaskStatus::Open || card.assigned_to.is_some() {
+    if card.reserve_refusal(lane_key).is_some() {
         return Decision::Invalid;
     }
     match session_state(sessions, lane_key) {
@@ -234,7 +230,7 @@ pub struct MenuTarget {
     /// Idle targets are drawn in the accent.
     pub accent: bool,
     /// Whether choosing it does anything: offline targets never do, and none do for a
-    /// card `decide_lane` refuses on every worktree (active, or already assigned).
+    /// card the task store's rules refuse to reserve there (`decide_lane`).
     pub enabled: bool,
     /// A separator goes above this target (it starts a new tier).
     pub separator_before: bool,
@@ -304,7 +300,7 @@ pub fn dispatch_menu_targets(
 mod tests {
     use super::*;
     use crate::board::lanes::DONE_LANE;
-    use keitora_surfaces::tasks::Task;
+    use keitora_surfaces::tasks::{Task, TaskStatus};
     use SessionState::{Busy, Idle, Offline, Waiting};
 
     fn card(id: i64, status: TaskStatus, assigned_to: Option<&str>) -> TaskWithDeps {
@@ -445,11 +441,71 @@ mod tests {
         assert_eq!(decide_lane(&c, "b", true, &s), Decision::Invalid);
     }
 
+    /// The backend reserves an open card to the worktree that already holds it (an
+    /// idempotent no-op), so its own lane takes it as any other lane would; another lane
+    /// is refused.
     #[test]
-    fn dropping_on_its_own_lane_is_invalid() {
-        let s = sessions(&[("a", Idle)]);
+    fn an_open_card_reserved_to_this_worktree_is_allowed_there() {
         let c = card(1, TaskStatus::Open, Some("a"));
-        assert_eq!(decide_lane(&c, "a", true, &s), Decision::Invalid);
+        let idle = sessions(&[("a", Idle), ("b", Idle)]);
+        assert_eq!(decide_lane(&c, "a", true, &idle), Decision::Dispatch);
+        let busy = sessions(&[("a", Busy), ("b", Idle)]);
+        assert_eq!(decide_lane(&c, "a", true, &busy), Decision::Queue);
+        assert_eq!(decide_lane(&c, "b", true, &idle), Decision::Invalid);
+    }
+
+    /// Over every status, holder and blocked state, a worktree lane is invalid exactly
+    /// when the task store refuses the reservation or the lane is offline, so the board
+    /// can't disagree with the backend.
+    #[test]
+    fn a_worktree_lane_is_invalid_exactly_when_the_store_refuses_or_it_is_offline() {
+        let statuses = [
+            TaskStatus::Open,
+            TaskStatus::Active,
+            TaskStatus::Backlog,
+            TaskStatus::Done,
+            TaskStatus::Cancelled,
+        ];
+        let s = sessions(&[("a", Idle), ("b", Busy), ("c", Offline)]);
+        for status in statuses {
+            for assigned in [None, Some("a"), Some("z")] {
+                for is_blocked in [false, true] {
+                    let mut c = card(1, status, assigned);
+                    if is_blocked {
+                        c = blocked(c);
+                    }
+                    for lane in ["a", "b", "c"] {
+                        let refused = c.reserve_refusal(lane).is_some() || lane == "c";
+                        let d = decide_lane(&c, lane, true, &s);
+                        assert_eq!(
+                            d == Decision::Invalid,
+                            refused,
+                            "{status:?} {assigned:?} blocked={is_blocked} on {lane}: {d:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Open lane releases exactly what the store releases: an assigned open or
+    /// active card, never a backlog one.
+    #[test]
+    fn a_backlog_card_is_not_released_and_an_open_one_is() {
+        let s = sessions(&[]);
+        assert_eq!(
+            decide_lane(
+                &card(1, TaskStatus::Backlog, Some("a")),
+                OPEN_LANE,
+                false,
+                &s
+            ),
+            Decision::Invalid
+        );
+        assert_eq!(
+            decide_lane(&card(1, TaskStatus::Open, Some("a")), OPEN_LANE, false, &s),
+            Decision::Release
+        );
     }
 
     #[test]

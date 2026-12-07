@@ -8,27 +8,20 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::model::View;
 use crate::toast::queue::Toast;
 use keitora_surfaces::types::{AgentPresence, AttentionKind, SessionState, WorktreeSession};
 
-/// The shell's view, as `attention.ts` sees it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShellView {
-    Focus,
-    Grid,
-    Board,
-}
-
 /// The single worktree the user is looking at: only `selected`, and only in a view that
 /// shows terminals (the board shows none).
-pub fn is_worktree_focused(view: ShellView, selected: Option<&str>, worktree: &str) -> bool {
-    matches!(view, ShellView::Focus | ShellView::Grid) && selected == Some(worktree)
+pub fn is_worktree_focused(view: View, selected: Option<&str>, worktree: &str) -> bool {
+    matches!(view, View::Focus | View::Grid) && selected == Some(worktree)
 }
 
 /// Suppress a toast only for the worktree the user is actively viewing.
 pub fn should_suppress_notification(
     app_has_focus: bool,
-    view: ShellView,
+    view: View,
     selected: Option<&str>,
     worktree: &str,
 ) -> bool {
@@ -378,7 +371,7 @@ impl AttentionLatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ShellView::{Board, Focus, Grid};
+    use View::{Board, Focus, Grid};
 
     // ── isWorktreeFocused ────────────────────────────────────────────────────
 

@@ -13,10 +13,10 @@ impl Rig {
     /// Turn OS notifications on as the app does (the test platform drops them without an
     /// app identity).
     fn enable_os(&self, cx: &mut TestAppContext) {
-        let (handle, rail) = (self.handle, self.rail.clone());
+        let (handle, model) = (self.handle, self.model.clone());
         cx.update(|cx| {
             cx.set_app_identity(APP_ID, APP_NAME);
-            notify::handle_clicks(handle, rail, cx);
+            notify::handle_clicks(handle, model, cx);
         });
         cx.update(|cx| {
             self.shell
@@ -106,7 +106,7 @@ fn clicking_an_os_notification_shows_its_worktree(cx: &mut TestAppContext) {
     });
     r.settle(cx);
     assert_eq!(
-        cx.read(|cx| r.shell.read(cx).view()),
+        cx.read(|cx| r.shell.read(cx).view(cx)),
         super::super::View::Focus
     );
     assert_eq!(r.visible_lane(cx).as_deref(), Some("my-game/bravo"));
@@ -203,6 +203,7 @@ fn a_posted_notification_is_recorded_with_its_project_kind(cx: &mut TestAppConte
         worktree: if background { "bg" } else { "fg" }.into(),
         body: "needs input".into(),
         background,
+        suppressed: false,
     };
     cx.update(|cx| {
         notify::post(cx, &news(true));
@@ -270,7 +271,7 @@ fn clicking_a_background_notification_switches_to_its_worktree(cx: &mut TestAppC
     assert_eq!(r.active_key(cx), "shared-tools");
     assert_eq!(r.visible_lane(cx).as_deref(), Some("shared-tools/alpha"));
     assert_eq!(
-        cx.read(|cx| r.shell.read(cx).view()),
+        cx.read(|cx| r.shell.read(cx).view(cx)),
         super::super::View::Focus
     );
 }
@@ -279,7 +280,7 @@ fn clicking_a_background_notification_switches_to_its_worktree(cx: &mut TestAppC
 
 impl Rig {
     fn enable_badge(&self, cx: &mut TestAppContext) {
-        let count = cx.read(|cx| self.rail.read(cx).store().badge());
+        let count = cx.read(|cx| self.model.read(cx).store().badge());
         self.win(cx, |w, cx| crate::shell::badge::enable(w, count, cx));
     }
 
@@ -322,6 +323,8 @@ fn a_project_switch_counts_the_new_project_only(cx: &mut TestAppContext) {
         let g = r
             .rail
             .read(cx)
+            .model()
+            .read(cx)
             .store()
             .props()
             .iter()
@@ -330,13 +333,13 @@ fn a_project_switch_counts_the_new_project_only(cx: &mut TestAppContext) {
             .expect("a project with attention");
         (g.key.clone(), g.lanes[0].name.clone())
     });
-    r.rail.update(cx, |v, cx| v.select_lane(&key, &lane, cx));
+    r.model.update(cx, |v, cx| v.select_lane(&key, &lane, cx));
     // While the switch is cold, nothing of the old map shows.
     cx.run_until_parked();
     assert_eq!(r.badge(cx), Some(0));
     // Tick only until the switch lands: later ticks finish real turns, which are news.
     for _ in 0..8 {
-        if cx.read(|cx| r.rail.read(cx).store().is_here(&key)) {
+        if cx.read(|cx| r.model.read(cx).store().is_here(&key)) {
             break;
         }
         r.mock.tick();
@@ -406,7 +409,7 @@ impl Rig {
     }
 
     fn live(&self, cx: &mut TestAppContext) -> u32 {
-        cx.read(|cx| self.rail.read(cx).store().dock().session_count)
+        cx.read(|cx| self.model.read(cx).store().dock().session_count)
     }
 
     fn open_windows(&self, cx: &mut TestAppContext) -> usize {
@@ -609,7 +612,7 @@ fn a_create_finishing_under_the_quit_dialog_leaves_it_open(cx: &mut TestAppConte
         ActionKind::CreateWorktree,
         std::time::Duration::from_secs(5),
     );
-    r.rail.update(cx, |v, cx| v.new_worktree("my-game", cx));
+    r.model.update(cx, |v, cx| v.new_worktree("my-game", cx));
     r.settle(cx);
     r.act(cx, |w, cx| w.input("delta", cx));
     r.click(cx, ids::CREATE_WORKTREE_OK);
@@ -624,7 +627,7 @@ fn a_create_finishing_under_the_quit_dialog_leaves_it_open(cx: &mut TestAppConte
     assert!(r.asking(cx));
     assert!(r.has_dialog(cx));
     assert_ne!(
-        cx.read(|cx| r.rail.read(cx).store().ui.selected.clone())
+        cx.read(|cx| r.model.read(cx).store().ui.selected.clone())
             .as_deref(),
         Some("delta")
     );

@@ -8,6 +8,7 @@ use crate::board::lane_state::{
 };
 use crate::rail::drive_badge::{drive_menu_disabled_reason, LaneDrive};
 use keitora_surfaces::providers::{cli_title, ByCli};
+use keitora_surfaces::rules;
 use keitora_surfaces::types::CliKind;
 
 /// How an entry's label is drawn.
@@ -163,11 +164,12 @@ pub fn reveal_label(os: &str) -> &'static str {
 
 /// The project menu's rows: the project's key as a heading (its root as the tooltip),
 /// New worktree… and reveal, then Collapse others and Expand all, then Remove project…,
-/// which the active project can't do.
+/// disabled with the seam's reason when it would be refused (`active` is the active
+/// project's registry key).
 pub fn project_menu_rows(
     key: &str,
     root: &str,
-    is_active: bool,
+    active: Option<&str>,
     os: &str,
 ) -> Vec<MenuRow<ProjectMenuItem>> {
     let entry = |item, label: &str| MenuRow::Entry {
@@ -190,7 +192,7 @@ pub fn project_menu_rows(
         MenuRow::Entry {
             item: ProjectMenuItem::Remove,
             label: "Remove project…".into(),
-            disabled: is_active.then(|| "Switch to another project first".to_string()),
+            disabled: rules::remove_project_refusal(key, active),
             emphasis: Emphasis::Danger,
         },
     ]
@@ -389,7 +391,7 @@ mod tests {
 
     #[test]
     fn the_project_menu_lists_every_entry_in_order() {
-        let rows = project_menu_rows("proj", "D:/repos/proj", false, "windows");
+        let rows = project_menu_rows("proj", "D:/repos/proj", Some("my-game"), "windows");
         assert_eq!(
             flat(&rows),
             s(&[
@@ -411,7 +413,7 @@ mod tests {
 
     #[test]
     fn the_active_project_cannot_be_removed() {
-        let rows = project_menu_rows("my-game", "D:/repos/my-game", true, "linux");
+        let rows = project_menu_rows("my-game", "D:/repos/my-game", Some("my-game"), "linux");
         match rows.last() {
             Some(MenuRow::Entry {
                 disabled, emphasis, ..

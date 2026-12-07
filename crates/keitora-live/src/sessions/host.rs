@@ -117,6 +117,8 @@ impl AgentArgs {
 
 /// The server sessions run on: the home's own, and nothing else.
 pub trait SessionHost: Send + Sync {
+    /// The system rules this host's panes are judged by: its server's own.
+    fn rules(&self) -> &'static dyn crate::server::platform::PlatformRules;
     /// Start the server; refused when anything already answers its pipe.
     fn start(&self) -> Result<HostStatus, HostError>;
     fn status(&self) -> Result<HostStatus, HostError>;

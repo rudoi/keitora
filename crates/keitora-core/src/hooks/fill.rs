@@ -51,7 +51,7 @@ pub fn command_bin(command: &str) -> Option<&str> {
 pub fn liveness(command: &str) -> Liveness {
     match command_bin(command).map(Path::new) {
         Some(bin) if bin.is_absolute() => {
-            if keitora_tasks::is_executable_file(bin) {
+            if crate::run::tools::is_executable_file(bin) {
                 Liveness::Live
             } else {
                 Liveness::Gone

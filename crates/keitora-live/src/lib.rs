@@ -32,7 +32,7 @@ mod health;
 mod home_dispatch_gated;
 pub mod hooks;
 pub mod host;
-pub mod login_env;
+pub use keitora_core::run::login_env;
 mod managed_cli;
 pub mod migrate;
 pub mod opener;

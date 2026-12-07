@@ -237,7 +237,9 @@ impl Rig {
     }
 
     fn config(&self) -> keitora_tasks::ProjectConfig {
-        self.user().project_config_by_name(P).unwrap()
+        self.user()
+            .project_config_by_name(P, &self.th.path_roots())
+            .unwrap()
     }
 
     fn entry(&self) -> keitora_tasks::WorktreeEntry {
@@ -737,8 +739,11 @@ fn a_live_transfer_with_antigravity_is_refused_before_any_exe_is_vetted() {
 /// transfer and the switch with the launcher's own reason: nothing runs, nothing written.
 #[test]
 fn a_target_the_launcher_refuses_refuses_the_flow() {
-    let none: Arc<dyn LiveAgentLauncher> =
-        Arc::new(RealCliLauncher::new(Arc::new(|_| None), Vec::new()));
+    let none: Arc<dyn LiveAgentLauncher> = Arc::new(RealCliLauncher::new(
+        Arc::new(|_| None),
+        Vec::new(),
+        crate::sessions::fake::build_rules().flavor(),
+    ));
     let l = Rig::with(&|_| Some(none.clone()));
     seed(&l, TasksCli::Antigravity);
     let before = l.registry();
@@ -932,7 +937,6 @@ fn a_live_claude_update_runs_the_lane_s_own_install() {
 /// Claude's own updater renames or replaces its own file as it runs: once its line is
 /// submitted the update no longer holds that file (the pane never reports it running here,
 /// so a hold until it is seen would last [`SEEN_CAP`]).
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_live_claude_update_lets_go_of_the_program_once_submitted() {
     let l = Rig::build(Opts {

@@ -51,7 +51,7 @@ impl Rig {
     }
 
     pub(super) fn set_health(&self, cx: &mut TestAppContext, findings: Vec<HealthFinding>) {
-        self.rail
+        self.model
             .update(cx, |r, cx| r.apply(vec![Update::Health(findings)], cx));
         self.settle(cx);
     }
@@ -59,7 +59,9 @@ impl Rig {
     pub(super) fn group_render_total(&self, cx: &mut TestAppContext) -> u64 {
         cx.read(|cx| {
             let rail = self.rail.read(cx);
-            rail.store()
+            rail.model()
+                .read(cx)
+                .store()
                 .props()
                 .iter()
                 .filter_map(|p| rail.group(&p.group.key))
@@ -220,7 +222,8 @@ fn a_dialog_over_the_drawer_gives_the_keyboard_back_to_the_drawer(cx: &mut TestA
         r.exists(cx, ids::CONFIRM_OK),
         "the dialog paints over the drawer"
     );
-    r.rail.update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
+    r.model
+        .update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
     r.settle(cx);
     assert_eq!(r.visible_lane(cx).as_deref(), Some(ALPHA));
     r.press(cx, "escape");
@@ -241,7 +244,8 @@ fn a_dialog_over_the_drawer_gives_the_keyboard_back_to_the_drawer(cx: &mut TestA
 fn a_backend_event_never_moves_the_keyboard_out_of_the_drawer(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.open_settings(cx, SettingsSection::General);
-    r.rail.update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
+    r.model
+        .update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
     r.settle(cx);
     assert_eq!(r.visible_lane(cx).as_deref(), Some(ALPHA));
     assert!(r.drawer_focused(cx));
@@ -257,7 +261,8 @@ fn the_help_over_the_drawer_gives_the_keyboard_back_to_it(cx: &mut TestAppContex
     r.open_settings(cx, SettingsSection::General);
     r.open_help(cx);
     assert!(r.help_focused(cx));
-    r.rail.update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
+    r.model
+        .update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
     r.settle(cx);
     r.press(cx, "escape");
     assert!(!r.help_open(cx));

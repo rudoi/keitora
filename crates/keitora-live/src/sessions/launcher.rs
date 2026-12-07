@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::server::agent::vet_live_agent;
+use crate::server::agent::{vet_live_agent, Flavor};
 use keitora_surfaces::BackendError;
 use keitora_tasks::CliKind;
 
@@ -70,6 +70,8 @@ pub type DiscoverExe = Arc<dyn Fn(CliKind) -> Option<PathBuf> + Send + Sync>;
 pub struct RealCliLauncher {
     discover: DiscoverExe,
     forbidden: Vec<PathBuf>,
+    /// Whose rules an agent is vetted by: the home's host's.
+    flavor: Flavor,
 }
 
 impl std::fmt::Debug for RealCliLauncher {
@@ -81,10 +83,11 @@ impl std::fmt::Debug for RealCliLauncher {
 }
 
 impl RealCliLauncher {
-    pub fn new(discover: DiscoverExe, forbidden: Vec<PathBuf>) -> RealCliLauncher {
+    pub fn new(discover: DiscoverExe, forbidden: Vec<PathBuf>, flavor: Flavor) -> RealCliLauncher {
         RealCliLauncher {
             discover,
             forbidden,
+            flavor,
         }
     }
 
@@ -95,7 +98,7 @@ impl RealCliLauncher {
 
     /// `exe` when it passes the vet for the CLI named `name`, else the refusal.
     fn vet(&self, name: &str, exe: PathBuf) -> Result<PathBuf, String> {
-        match vet_live_agent(&[name], &exe, &self.forbidden) {
+        match vet_live_agent(self.flavor, &[name], &exe, &self.forbidden) {
             Ok(_) => Ok(exe),
             Err(why) => Err(format!("{name} can't launch: {why}")),
         }
@@ -289,6 +292,7 @@ mod tests {
                     })
                 }),
                 vec![self.at("data")],
+                Flavor::Windows,
             )
         }
     }
@@ -373,7 +377,11 @@ mod tests {
         );
         let found = t.at("found/codex.bat");
         let found_too = found.clone();
-        let l = RealCliLauncher::new(Arc::new(move |_| Some(found.clone())), Vec::new());
+        let l = RealCliLauncher::new(
+            Arc::new(move |_| Some(found.clone())),
+            Vec::new(),
+            Flavor::Windows,
+        );
         assert_eq!(l.exe_for(CliKind::Codex, &lane(), None).unwrap(), found_too);
     }
 
@@ -400,13 +408,17 @@ mod tests {
                 t.at("found/claude.exe"),
                 "{rel}"
             );
-            let nothing = RealCliLauncher::new(Arc::new(|_| None), vec![t.at("data")]);
+            let nothing =
+                RealCliLauncher::new(Arc::new(|_| None), vec![t.at("data")], Flavor::Windows);
             let m = refused(nothing.exe_for(CliKind::Claude, &lane(), Some(&saved)));
             assert!(m.starts_with("claude can't launch: "), "{rel}: {m}");
             assert!(m.contains(&saved), "{rel}: names the saved path: {m}");
             let ps1 = t.at("found/claude.ps1");
-            let bad_find =
-                RealCliLauncher::new(Arc::new(move |_| Some(ps1.clone())), vec![t.at("data")]);
+            let bad_find = RealCliLauncher::new(
+                Arc::new(move |_| Some(ps1.clone())),
+                vec![t.at("data")],
+                Flavor::Windows,
+            );
             let m2 = refused(bad_find.exe_for(CliKind::Claude, &lane(), Some(&saved)));
             assert_eq!(m2, m, "{rel}: the saved path's refusal, not discovery's");
         }
@@ -414,7 +426,7 @@ mod tests {
 
     #[test]
     fn nothing_saved_and_nothing_found_is_refused_naming_the_cli() {
-        let l = RealCliLauncher::new(Arc::new(|_| None), Vec::new());
+        let l = RealCliLauncher::new(Arc::new(|_| None), Vec::new(), Flavor::Windows);
         let m = refused(l.exe_for(CliKind::Codex, &lane(), None));
         assert_eq!(m, "codex wasn't found: set its path in Settings");
     }
@@ -423,7 +435,7 @@ mod tests {
     // Windows only: drive paths and `.exe`, `.cmd` and `.bat` files; `mod mac` has the twins.
     #[cfg(windows)]
     fn finding_nothing(forbidden: Vec<PathBuf>) -> RealCliLauncher {
-        RealCliLauncher::new(Arc::new(|_| None), forbidden)
+        RealCliLauncher::new(Arc::new(|_| None), forbidden, Flavor::Windows)
     }
 
     /// Every path the terminal server would refuse as an agent path is refused here first,
@@ -525,8 +537,11 @@ mod tests {
         let m = refused(nothing.exe_for(CliKind::Antigravity, &lane(), Some(&other)));
         assert!(m.ends_with("is not agy"), "{m}");
         let wrong = t.at("found/claude.exe");
-        let bad_find =
-            RealCliLauncher::new(Arc::new(move |_| Some(wrong.clone())), vec![t.at("data")]);
+        let bad_find = RealCliLauncher::new(
+            Arc::new(move |_| Some(wrong.clone())),
+            vec![t.at("data")],
+            Flavor::Windows,
+        );
         let m = refused(bad_find.exe_for(CliKind::Antigravity, &lane(), None));
         assert!(
             m.starts_with("agy can't launch: ") && m.ends_with("is not agy"),
@@ -574,12 +589,13 @@ mod tests {
                 RealCliLauncher::new(
                     Arc::new(move |cli| Some(found.join(cli.spec().binary))),
                     vec![self.at("data")],
+                    Flavor::Unix,
                 )
             }
 
             /// One that finds nothing.
             fn nothing(&self) -> RealCliLauncher {
-                RealCliLauncher::new(Arc::new(|_| None), vec![self.at("data")])
+                RealCliLauncher::new(Arc::new(|_| None), vec![self.at("data")], Flavor::Unix)
             }
         }
 
@@ -639,8 +655,11 @@ mod tests {
                 assert!(m.starts_with("claude can't launch: "), "{rel}: {m}");
                 assert!(m.contains(&saved) && m.contains(why), "{rel}: {m}");
                 let dull = t.at("dull/claude");
-                let bad_find =
-                    RealCliLauncher::new(Arc::new(move |_| Some(dull.clone())), vec![t.at("data")]);
+                let bad_find = RealCliLauncher::new(
+                    Arc::new(move |_| Some(dull.clone())),
+                    vec![t.at("data")],
+                    Flavor::Unix,
+                );
                 let m2 = refused(bad_find.exe_for(CliKind::Claude, &lane(), Some(&saved)));
                 assert_eq!(m2, m, "{rel}: the saved path's refusal, not discovery's");
             }
@@ -679,7 +698,8 @@ mod tests {
                     .exe_for(CliKind::Claude, &lane(), Some(&through)),
             );
             assert!(m.contains("holds no user CLI"), "{m}");
-            let finding_nothing = |f| RealCliLauncher::new(Arc::new(|_| None), vec![f]);
+            let finding_nothing =
+                |f| RealCliLauncher::new(Arc::new(|_| None), vec![f], Flavor::Unix);
             let direct = t.s("data/claude");
             let upper = t.at("data").parent().unwrap().join("DATA");
             for forbidden in [link, upper] {
@@ -700,7 +720,8 @@ mod tests {
                 "{m}"
             );
             let wrong = t.at("found/claude");
-            let l = RealCliLauncher::new(Arc::new(move |_| Some(wrong.clone())), vec![]);
+            let l =
+                RealCliLauncher::new(Arc::new(move |_| Some(wrong.clone())), vec![], Flavor::Unix);
             let m = refused(l.exe_for(CliKind::Antigravity, &lane(), None));
             assert!(m.ends_with("is not agy"), "{m}");
             let m = refused(t.nothing().exe_for(CliKind::Antigravity, &lane(), None));

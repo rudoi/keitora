@@ -350,7 +350,11 @@ fn peers_down(r: &dyn LiveReads) -> Result<bool, String> {
 /// old herdr that is provably down ([`old_herdr_is_down`]) leaves the lane clear, with no
 /// herdr call; otherwise it must pass the five steps and have no pane in or above the
 /// worktree (an empty pane list passes); any doubt refuses.
-pub fn lane_gate(r: &dyn LiveReads, worktree: &Path) -> Result<LaneFacts, String> {
+pub fn lane_gate(
+    rules: &dyn PlatformRules,
+    r: &dyn LiveReads,
+    worktree: &Path,
+) -> Result<LaneFacts, String> {
     let down = match r.proof() {
         OwnershipProof::Markers => old_herdr_is_down(r),
         OwnershipProof::SocketPeers => peers_down(r)?,
@@ -361,7 +365,7 @@ pub fn lane_gate(r: &dyn LiveReads, worktree: &Path) -> Result<LaneFacts, String
             pane_count: 0,
         });
     }
-    lane_clear(r, worktree)
+    lane_clear(rules, r, worktree)
 }
 
 /// Whether Keitora's old herdr (the stock herdr the retired desktop app ran in the Keitora
@@ -390,8 +394,13 @@ pub fn old_herdr_is_down(r: &dyn LiveReads) -> bool {
     })
 }
 
-/// Steps 1–5 for `worktree`: a verified server with no pane in or above it.
-fn lane_clear(r: &dyn LiveReads, worktree: &Path) -> Result<LaneFacts, String> {
+/// Steps 1–5 for `worktree`: a verified server with no pane in or above it, folders
+/// compared by `rules`.
+fn lane_clear(
+    rules: &dyn PlatformRules,
+    r: &dyn LiveReads,
+    worktree: &Path,
+) -> Result<LaneFacts, String> {
     let server = live_server(r)?
         .ok_or("the live herdr isn't running, so its sessions can't be checked: refused")?;
     let (raw, panes) = r
@@ -416,7 +425,7 @@ fn lane_clear(r: &dyn LiveReads, worktree: &Path) -> Result<LaneFacts, String> {
             .canonical(Path::new(cwd))
             .ok_or_else(|| format!("live pane {}'s folder can't be resolved", p.pane_id))?;
         let cwd = cwd.to_string_lossy();
-        if crate::server::lifecycle::overlaps(Path::new(&*cwd), Path::new(&*lane)) {
+        if crate::server::lifecycle::overlaps(rules, Path::new(&*cwd), Path::new(&*lane)) {
             return Err(format!(
                 "the live herdr already has a pane there ({})",
                 p.pane_id

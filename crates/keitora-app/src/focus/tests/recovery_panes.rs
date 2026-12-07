@@ -24,7 +24,7 @@ fn queued(worktree: &str, state: RecoveryItemState) -> RecoveryQueueItem {
 impl Rig {
     /// The recovery snapshot the rail holds.
     fn recovery(&self, cx: &mut TestAppContext) -> DaemonRecovery {
-        cx.read(|cx| self.rail.read(cx).store().recovery().cloned())
+        cx.read(|cx| self.model.read(cx).store().recovery().cloned())
             .unwrap_or_else(DaemonRecovery::healthy)
     }
 

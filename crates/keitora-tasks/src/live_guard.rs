@@ -1,11 +1,12 @@
 //! A test build never reaches the user's live Keitora state.
 //!
-//! The resolvers of per-user paths (the registry, Keitora's home, the sidecar
-//! databases, the managed CLI copy) call [`enforce`]. In a build with the
-//! guard armed — this crate's own tests, and every test build of a crate that enables
-//! the `live-path-guard` feature from its dev-dependencies — a resolution is refused
-//! unless its override env var was set by the test (not inherited from the shell that
-//! started it) to a temp-dir path outside every live Keitora home. A refusal aborts the
+//! Every [`PathRoots`] is checked when it is made ([`enforce_roots`]), and a binary's own
+//! env resolver (the CLI's) calls [`enforce`] for each override it reads. In a build with
+//! the guard armed — this crate's own tests, and every test build of a crate that enables
+//! the `live-path-guard` feature from its dev-dependencies — roots are refused unless
+//! their Keitora home and registry folder lie in the temp dir outside every live Keitora
+//! home, and an override is refused unless the test set it (not inherited from the shell
+//! that started it) to such a path. A refusal aborts the
 //! process: a panic could be caught (a worker's `catch_unwind`, a detached thread) and
 //! the test would pass with the write merely skipped.
 //!
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::path_key::is_within;
+use crate::PathRoots;
 
 static DISARMED: AtomicBool = AtomicBool::new(false);
 
@@ -59,8 +61,9 @@ pub(crate) fn inherited() -> &'static [(&'static str, Option<OsString>)] {
 
 /// Refuse (by aborting) a resolution of `resolved` in a guarded build unless `var`
 /// overrides it with `overridden`: set by the test, inside the temp dir, outside every
-/// live home.
-pub(crate) fn enforce(var: &str, overridden: Option<&Path>, resolved: &Path) {
+/// live home. For a binary's own env resolver (the CLI's), so its tests are held to the
+/// same rule as the roots they build.
+pub fn enforce(var: &str, overridden: Option<&Path>, resolved: &Path) {
     if !armed() {
         return;
     }
@@ -77,6 +80,30 @@ pub(crate) fn enforce(var: &str, overridden: Option<&Path>, resolved: &Path) {
         &std::env::temp_dir(),
         &live_homes(),
     ));
+}
+
+/// Refuse (by aborting) roots in a guarded build unless their Keitora home and registry
+/// folder lie in the temp dir and outside every live home. Called by [`PathRoots::new`].
+pub(crate) fn enforce_roots(roots: &PathRoots) {
+    if !armed() {
+        return;
+    }
+    refuse_on(check_roots(roots, &std::env::temp_dir(), &live_homes()));
+}
+
+/// Why `roots` must be refused in a guarded build, if they must: their Keitora home or
+/// registry folder is outside `temp` or inside one of `live`.
+pub(crate) fn check_roots(roots: &PathRoots, temp: &Path, live: &[PathBuf]) -> Result<(), String> {
+    for (what, dir) in [
+        (
+            "the roots' Keitora home",
+            roots.keitora_home().to_path_buf(),
+        ),
+        ("the roots' registry folder", roots.registry_dir()),
+    ] {
+        check(what, Some(&dir), None, &dir, temp, live)?;
+    }
+    Ok(())
 }
 
 fn refuse_on(verdict: Result<(), String>) {
@@ -148,8 +175,19 @@ pub fn live_homes() -> Vec<PathBuf> {
     homes.extend(dirs::config_dir().map(|d| d.join("keitora")));
     homes.extend(dirs::data_local_dir().map(|d| d.join("keitora")));
     homes.extend(dirs::home_dir().map(|d| d.join(".keitora")));
-    homes.extend(crate::home::os_home().map(|h| h.join(".keitora")));
+    homes.extend(os_profile().map(|h| h.join(".keitora")));
     homes
+}
+
+/// The user's profile as the CLI sees it: `%USERPROFILE%` on Windows, `$HOME` on unix (a
+/// process launched from Explorer inherits no `HOME`, so that one is not read on Windows).
+/// A blank value counts as unset. Lives beside the guard, the one place in this crate that
+/// reads the environment, so the guard and the CLI agree on it.
+pub fn os_profile() -> Option<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
+        .filter(|v| !crate::is_blank(v))
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -237,20 +275,19 @@ mod tests {
     #[test]
     #[ignore = "run in a child process by an_unusable_override_is_refused_in_a_guarded_build"]
     fn unusable_override_probe() {
-        match std::env::var(PROBE).as_deref() {
-            Ok("home") => {
-                let resolved = crate::keitora_home();
-                panic!(
-                    "the guard let an unusable KEITORA_HOME resolve {}",
-                    resolved.display()
-                );
-            }
-            Ok("config") => {
-                let resolved = crate::config::user_config_path();
-                panic!("the guard let an unusable KEITORA_CONFIG_HOME resolve {resolved:?}");
-            }
-            _ => {}
-        }
+        let var = match std::env::var(PROBE).as_deref() {
+            Ok("home") => crate::home::KEITORA_HOME_ENV,
+            Ok("config") => crate::config::CONFIG_HOME_ENV,
+            _ => return,
+        };
+        // As a binary's env resolver reads an override: an unusable value counts as unset.
+        let over = crate::home::usable_override(std::env::var_os(var));
+        let resolved = std::env::temp_dir().join("default");
+        enforce(var, over.as_deref().map(Path::new), &resolved);
+        panic!(
+            "the guard let an unusable {var} resolve {}",
+            resolved.display()
+        );
     }
 
     /// Run the probe for `which` in a child whose `var` is `value` and whose other override
@@ -297,6 +334,50 @@ mod tests {
                 "{value:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn roots_in_a_guarded_build_must_be_in_the_temp_dir() {
+        let temp = Path::new("/scratch/tmp");
+        let live = [PathBuf::from("/home/me/.keitora")];
+        // Built directly: `PathRoots::new` would run the real check on these.
+        let roots = |home: &str, config: &str| PathRoots {
+            keitora_home: home.into(),
+            config_home: config.into(),
+            user_profile: "/home/me".into(),
+        };
+        assert_eq!(
+            check_roots(
+                &roots("/scratch/tmp/t/home", "/scratch/tmp/t/config"),
+                temp,
+                &live
+            ),
+            Ok(())
+        );
+        let err = check_roots(
+            &roots("/home/me/.keitora", "/scratch/tmp/t/config"),
+            temp,
+            &live,
+        )
+        .unwrap_err();
+        assert!(err.contains("Keitora home"), "{err}");
+        let err = check_roots(
+            &roots("/scratch/tmp/t/home", "/home/me/.config"),
+            temp,
+            &live,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("registry folder") && err.contains("outside the temp dir"),
+            "{err}"
+        );
+        let err = check_roots(
+            &roots("/scratch/tmp/t/home", "/scratch/tmp/t/config"),
+            temp,
+            &[PathBuf::from("/scratch/tmp/t/config/keitora")],
+        )
+        .unwrap_err();
+        assert!(err.contains("inside the live Keitora home"), "{err}");
     }
 
     #[test]

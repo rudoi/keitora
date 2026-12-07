@@ -305,7 +305,7 @@ fn finding(worktree: &str, check: &str, severity: Severity) -> HealthFinding {
 #[gpui::test]
 fn health_dots_are_named_by_severity(cx: &mut TestAppContext) {
     let r = open_drawer(cx);
-    r.rail.update(cx, |v, cx| {
+    r.model.update(cx, |v, cx| {
         v.apply(
             vec![Update::Health(vec![
                 finding("main", "slow", Severity::Warn),

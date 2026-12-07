@@ -385,7 +385,7 @@ impl HealthMonitor {
                 last_pass_ms: state.last_pass(&name),
                 restarts: Vec::new(),
             };
-            let sources = crate::hooks::bin_sources(&live, pc, user);
+            let sources = crate::hooks::bin_sources(&live, pc, user, state.view.roots());
             let mut worktrees = Vec::new();
             let resolved = Config::from_project(pc.clone())
                 .resolved_worktrees_with(user)

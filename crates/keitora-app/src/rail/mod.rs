@@ -37,25 +37,17 @@ pub mod titles;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::banners::recovery::{restart_outcome, RestartOutcome, RESTART_FALLBACK};
 use crate::board::lane_state::{lane_menu_action, PendingAction, WorktreeMenuItem};
-use crate::dialog::copy::{RestartCopy, SessionKill};
-use crate::focus::launch_failure::LaunchFailure;
-use crate::rail::attention::ShellView;
-use crate::rail::drive_badge::DriveMenuItem;
-use crate::rail::drive_badge::PaneDrive;
 use crate::rail::drop::VSpan;
-use crate::rail::expand::{collapse_others, expand_all, toggle};
 use crate::rail::group_view::{clamp_view_top, reveal_target};
 use crate::rail::menus::{MenuRow, ProjectMenuItem};
 use crate::rail::modifier_hint::{hint_reducer, HintAction, HintState, HINT_DELAY};
-use crate::rail_controller::{Done, RailController, RailIntent, Settled};
 use crate::settings::deps_copy::{CardActionKind, CardModel, CardTone};
 use crate::theme::color::{Rgba, TRANSPARENT};
 use futures::future::BoxFuture;
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -65,27 +57,18 @@ use gpui_kit::{
     StyleRefinement, Task, TestSupportExt, WeakEntity, Window,
 };
 use keitora_surfaces::clock::Clock;
-use keitora_surfaces::transfer::{TransferMode, TransferPreview};
-use keitora_surfaces::CliKind;
-use keitora_surfaces::{DaemonInfo, DaemonRecovery, DaemonState};
-use keitora_surfaces::{Event, Keitora, Projects, SettingsSection, Timer, ACTIVITY_POLL};
+use keitora_surfaces::{SettingsSection, Timer};
 
 use crate::a11y::A11yFlagsExt as _;
 use crate::assets::{icon, UI_FONT};
-use crate::board::store::BoardInputs;
-use crate::dialog;
-use crate::dialog::confirm::{Choice, ConfirmOptions};
 use crate::drag::{autoscroll_step, cancel_orphan_drag, scrolled_offset, AutoScroll, GroupDrag};
 use crate::group::{DragPreview, GroupStop, GroupView};
 use crate::ids;
+use crate::model::{AppModel, ModelEvent};
 use crate::state_file::StateFile;
-use crate::store::intents::LaunchEffect;
-use crate::store::{
-    first_batch_reads, route_event, AttentionNews, Changes, DaemonView, DockModel, FocusTarget,
-    LaneRoute, RailStore, Read, ReadyAction, Update,
-};
+use crate::store::{AttentionNews, Changes, DaemonView, DockModel, RailStore};
 use crate::theme::{hsla, mix, RailTheme};
-use crate::toast::{self, Toast, ToastLayer};
+use crate::toast::{self, ToastLayer};
 
 gpui_kit::actions!(
     rail,
@@ -268,41 +251,6 @@ pub enum OpenedMenu {
     },
 }
 
-/// The rail's activity reads: at most one in flight, plus whether another was asked for
-/// while it ran.
-#[derive(Default)]
-struct ActivityRead {
-    running: bool,
-    again: bool,
-}
-
-/// A restart the settings drawer asked for, watched until recovery reports how it went
-/// (`restart_outcome`): the daemon's pid and the recovery `seq` when it was confirmed.
-struct RestartWatch {
-    start_pid: Option<u32>,
-    start_seq: u64,
-    started: Instant,
-    /// Says the restart is slow after [`RESTART_FALLBACK`]; dropped with the watch.
-    _fallback: Task<()>,
-}
-
-/// The settings drawer's restart toasts.
-pub const RESTARTED: &str = "Daemon restarted";
-pub const RESTART_SLOW: &str = "Daemon restart is taking longer than expected";
-
-/// The toast for a watched restart's outcome, or `None` while it is pending.
-pub fn restart_toast(outcome: &RestartOutcome) -> Option<Toast> {
-    match outcome {
-        RestartOutcome::Pending => None,
-        RestartOutcome::Success => Some(Toast::success(RESTARTED)),
-        RestartOutcome::Failure { reason } => Some(Toast::error(format!(
-            "Daemon restart failed: {}",
-            reason.as_deref().unwrap_or("see log")
-        ))),
-        RestartOutcome::Slow => Some(Toast::info(RESTART_SLOW)),
-    }
-}
-
 /// A dock button the rail can remember.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockStop {
@@ -324,24 +272,13 @@ pub enum RailStop {
 }
 
 pub struct RailView {
-    store: RailStore,
-    /// Handed to the dialogs that call the registry themselves (add project, new worktree).
-    projects: Arc<dyn Projects>,
-    /// Runs the rail's intents; the store folds their results.
-    controller: RailController,
-    state: StateFile,
+    /// The App model: the store, its intents and the backend's events.
+    model: Entity<AppModel>,
     groups: HashMap<String, Entity<GroupView>>,
     focus: FocusHandle,
     hint: HintState,
     hint_timer: Option<Task<()>>,
     last_menu: Option<OpenedMenu>,
-    /// The initial load has been applied.
-    loaded: bool,
-    /// An activity read has been applied (or the first one failed): lane rows that come
-    /// from activity (stage, branch, build) are in place.
-    activity_applied: bool,
-    /// The activity read in flight, if any, and whether another was asked for meanwhile.
-    activity_read: ActivityRead,
     /// The project list's scroll position (auto-scrolled while dragging).
     scroll: ScrollHandle,
     /// The auto-scroll loop, and whether it is still stepping.
@@ -350,26 +287,10 @@ pub struct RailView {
     /// into view (dropped, which stops it, by a wheel or a drag).
     reveal_key: Option<(String, String, bool)>,
     reveal: Option<Task<()>>,
-    /// What the focus view last heard (`RailEvent::Focus`).
-    last_focus: (FocusTarget, Option<DaemonState>),
-    /// What the board last heard (`RailEvent::Board`).
-    last_board: BoardInputs,
-    /// The stage lanes' drive banner facts the focus view last heard (`RailEvent::Drive`).
-    last_drive: Vec<Option<PaneDrive>>,
-    /// The badge count last emitted.
-    last_badge: usize,
     /// The pinned dock.
     dock: Entity<RailDock>,
     /// The app's toasts, when the rail is the window's root (`--view rail`).
     toasts: Option<Entity<ToastLayer>>,
-    /// The window's dialogs; without one (a screenshot), nothing that asks first runs.
-    dialogs: Option<dialog::Host>,
-    /// The settings drawer's restart, from its confirm until recovery says how it went.
-    restart_watch: Option<RestartWatch>,
-    /// What the settings drawer's Daemon section last heard (`RailEvent::Daemon`).
-    last_daemon: (Option<DaemonInfo>, bool),
-    /// The recovery snapshot last passed on (`RailEvent::Recovery`).
-    last_recovery: Option<DaemonRecovery>,
     /// The perf overlay is open (the shell says so): the perf button reads pressed.
     perf_open: bool,
     /// Inside the focus shell, which runs the lane chords (`set_hosted`).
@@ -385,45 +306,20 @@ pub struct RailView {
     remembered: Option<RailStop>,
     /// Records `remembered` when the keyboard leaves the rail (`watch_focus_loss`).
     _focus_out: Option<gpui_kit::Subscription>,
-    _tasks: Vec<Task<()>>,
+    /// Follows the model's events, and its notifications (the first load).
+    _model: [gpui_kit::Subscription; 2],
 }
 
 /// What the rail tells the view around it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RailEvent {
-    /// The focus target (active project, selected lane) or the daemon state changed.
-    Focus,
-    /// What the board reads from the rail changed (`RailStore::board_inputs`).
-    Board,
-    /// A lane was clicked (or picked by number) in project `key`: its view is Focus.
-    LaneSelected { key: String },
-    /// Worktrees of the active project newly need input.
-    Attention(Vec<AttentionNews>),
-    /// The count of the active project's worktrees needing input changed (the taskbar
-    /// badge).
-    Badge(usize),
-    /// A lane's diff button, once its project is the active, ready one: open the diff view
-    /// for `worktree` of project `key` (registry key).
-    OpenDiff { key: String, worktree: String },
     /// The footer's perf button: open or close the perf overlay.
     TogglePerf,
     /// The footer's shortcuts button: open the keybinding help.
     OpenHelp,
-    /// A stage lane's drive banner facts changed (`RailStore::pane_drive`).
-    Drive,
     /// The footer's settings button (`General`) or a lane's health glyph (`Health`): open
     /// the settings drawer there.
     OpenSettings(SettingsSection),
-    /// The health findings changed (the settings drawer's Health section follows them).
-    Health,
-    /// The deps snapshot or its install progress changed (the shell's deps controller
-    /// follows them).
-    Deps,
-    /// The daemon's status or the settings drawer's restart watch changed (the drawer's
-    /// Daemon section follows them).
-    Daemon,
-    /// The recovery snapshot changed (the stage's panes follow it).
-    Recovery,
     /// The deps line's Install, Try direct download or Upgrade: the shell's deps
     /// controller runs it. "Restart to finish" stays the rail's own restart.
     DepsAction(CardActionKind),
@@ -431,104 +327,35 @@ pub enum RailEvent {
 
 impl gpui_kit::EventEmitter<RailEvent> for RailView {}
 
-/// A failed backend call's toast: its message, after `prefix` when there is one.
 impl RailView {
-    /// A rail over `keitora`, starting from `store` (see `RailOptions::store`).
-    pub fn new(
-        keitora: Keitora,
-        store: RailStore,
-        opts: RailOptions,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut tasks = Vec::new();
-        let projects = Arc::clone(&keitora.projects);
-        let controller = RailController::new(keitora);
-        // Subscribe before the first read, so nothing between the two is missed.
-        let mut events = controller.subscribe();
-        let c = controller.clone();
-        tasks.push(cx.spawn(async move |this, cx| {
-            // Activity is read on its own after this batch: the rail shows without waiting
-            // for it.
-            let ups = c.read(first_batch_reads()).await;
-            if this.update(cx, |v, cx| v.apply(ups, cx)).is_err() {
-                return;
-            }
-            let active = this
-                .read_with(cx, |v, _| v.store.active_resolved().map(str::to_string))
-                .ok()
-                .flatten();
-            if let Some(project) = active {
-                let ups = c.read(vec![Read::Drives(project)]).await;
-                let _ = this.update(cx, |v, cx| v.apply(ups, cx));
-            }
-            // Observers (`when_loaded`) see this notification. The activity follow-up runs
-            // as its own task so the event loop below keeps going while it is answered.
-            let _ = this.update(cx, |v, cx| {
-                v.loaded = true;
-                keitora_probe_counters::stamps::stamp("first_rail_apply");
-                cx.notify();
-                v.read_activity(cx);
-            });
-            while let Some(ev) = events.next().await {
-                // An activity re-read is a whole-home compute: it runs off this loop and is
-                // coalesced, so a burst of announcements never holds up the other events.
-                if matches!(ev, Event::ActivityChanged) {
-                    if this.update(cx, |v, cx| v.read_activity(cx)).is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                let (mut ups, reads) = route_event(ev);
-                ups.extend(c.read(reads).await);
-                if this.update(cx, |v, cx| v.apply(ups, cx)).is_err() {
-                    break;
-                }
-            }
-        }));
-        if opts.poll {
-            tasks.push(cx.spawn(async move |this, cx| loop {
-                cx.background_executor().timer(ACTIVITY_POLL).await;
-                if this.update(cx, |v, cx| v.read_activity(cx)).is_err() {
-                    break;
-                }
-            }));
-        }
-        let hint = if store.ui.hints {
+    /// A rail over `model`'s store. It follows the model's events: it updates exactly the
+    /// groups whose props changed, and passes the store's news on to the views around it.
+    pub fn new(model: Entity<AppModel>, cx: &mut Context<Self>) -> Self {
+        let hint = if model.read(cx).store().ui.hints {
             HintState::Visible
         } else {
             HintState::Idle
         };
         let dock = {
-            let (model, rail) = (store.dock().clone(), cx.weak_entity());
-            cx.new(|cx| RailDock::new(model, rail, cx))
+            let (dock, rail) = (model.read(cx).store().dock().clone(), cx.weak_entity());
+            cx.new(|cx| RailDock::new(dock, rail, cx))
         };
-        RailView {
-            store,
-            projects,
-            controller,
-            state: opts.state,
+        let events = cx.subscribe(&model, |this, _, ev: &ModelEvent, cx| this.on_model(ev, cx));
+        // The first load says "Loading…" until it lands.
+        let loaded = cx.observe(&model, |_, _, cx| cx.notify());
+        let mut rail = RailView {
+            model,
             groups: HashMap::new(),
             focus: cx.focus_handle(),
             hint,
             hint_timer: None,
             last_menu: None,
-            loaded: false,
-            activity_applied: false,
-            activity_read: ActivityRead::default(),
             scroll: ScrollHandle::new(),
             autoscroll: AutoScroll::default(),
             reveal_key: None,
             reveal: None,
-            last_focus: (FocusTarget::default(), None),
-            last_drive: Vec::new(),
-            last_board: BoardInputs::default(),
-            last_badge: 0,
             dock,
             toasts: None,
-            dialogs: None,
-            restart_watch: None,
-            last_daemon: (None, false),
-            last_recovery: None,
             perf_open: false,
             hosted: false,
             add_focus: cx.focus_handle().tab_stop(true),
@@ -536,8 +363,11 @@ impl RailView {
             _focus_lost: None,
             remembered: None,
             _focus_out: None,
-            _tasks: tasks,
-        }
+            _model: [events, loaded],
+        };
+        // A model that already holds groups (a second rail over it) shows them at once.
+        rail.update_groups(&Changes::default(), cx);
+        rail
     }
 
     /// When the focused element goes away from inside the rail (a lane button whose group
@@ -639,7 +469,13 @@ impl RailView {
                     .find_map(|(s, h)| (s == *d).then(|| h.clone()))
             }
             RailStop::Group { key, part } => {
-                let shown = self.store.props().iter().any(|p| &p.group.key == key);
+                let shown = self
+                    .model
+                    .read(cx)
+                    .store()
+                    .props()
+                    .iter()
+                    .any(|p| &p.group.key == key);
                 let g = self.groups.get(key).filter(|_| shown)?;
                 g.read(cx).stop_handle(*part).cloned()
             }
@@ -663,68 +499,24 @@ impl RailView {
     }
 
     /// Whether a keyboard reorder runs (its grip holds the keyboard).
-    pub fn keyboard_drag_active(&self) -> bool {
-        self.store.drag().is_some_and(|d| d.keyboard)
-    }
-
-    /// Run `f` once the rail's initial load has been applied (now, if it has).
-    #[cfg(any(test, feature = "perf", feature = "screenshot"))]
-    pub fn when_loaded(rail: &Entity<Self>, cx: &mut App, f: impl FnOnce(&mut App) + 'static) {
-        Self::once(rail, cx, |r| r.loaded, f);
-    }
-
-    /// Run `f` once the initial load and the first activity answer have both been applied
-    /// (now, if they have): the lanes' activity rows, and so their heights, are in place.
-    #[cfg(any(test, feature = "perf", feature = "screenshot"))]
-    pub fn when_settled(rail: &Entity<Self>, cx: &mut App, f: impl FnOnce(&mut App) + 'static) {
-        Self::once(rail, cx, |r| r.loaded && r.activity_applied, f);
-    }
-
-    /// Run `f` the first time `ready` holds for the rail (now, if it does).
-    #[cfg(any(test, feature = "perf", feature = "screenshot"))]
-    fn once(
-        rail: &Entity<Self>,
-        cx: &mut App,
-        ready: fn(&Self) -> bool,
-        f: impl FnOnce(&mut App) + 'static,
-    ) {
-        if ready(rail.read(cx)) {
-            f(cx);
-            return;
-        }
-        // The observation ends itself after its one call.
-        type Slot = std::rc::Rc<std::cell::RefCell<Option<gpui_kit::Subscription>>>;
-        let slot = Slot::default();
-        let held = Slot::clone(&slot);
-        let mut f = Some(f);
-        let sub = cx.observe(rail, move |rail, cx| {
-            if !ready(rail.read(cx)) {
-                return;
-            }
-            if let Some(f) = f.take() {
-                let sub = held.borrow_mut().take();
-                cx.defer(move |_| drop(sub));
-                f(cx);
-            }
-        });
-        *slot.borrow_mut() = Some(sub);
+    pub fn keyboard_drag_active(&self, cx: &App) -> bool {
+        self.model
+            .read(cx)
+            .store()
+            .drag()
+            .is_some_and(|d| d.keyboard)
     }
 
     /// Draw the app's toasts: the rail is the window's root.
     pub fn host_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toasts = Some(toast::host(window, cx));
-        self.host_dialogs(window, cx);
-    }
-
-    /// Ask in `window`'s dialogs (the rail's confirms open there).
-    pub fn host_dialogs(&mut self, window: &Window, cx: &mut App) {
-        self.dialogs = Some(dialog::Host::for_window(window, cx));
+        self.model.update(cx, |m, cx| m.host_dialogs(window, cx));
     }
 
     /// Take keyboard focus (the lane shortcuts and the Ctrl hint listen on the rail) and
     /// hide the hint when the window loses focus.
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.host_dialogs(window, cx);
+        self.model.update(cx, |m, cx| m.host_dialogs(window, cx));
         self.watch_focus_loss(window, cx);
         self.focus.focus(window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
@@ -735,56 +527,6 @@ impl RailView {
             }
         })
         .detach();
-    }
-
-    /// Toast a worktree that newly needs input; a click on it jumps to its lane.
-    pub fn toast_attention(rail: WeakEntity<RailView>, n: &AttentionNews, cx: &mut App) {
-        let (key, wt) = (n.key.clone(), n.worktree.clone());
-        toast::show_with(
-            cx,
-            n.toast(),
-            toast::Handlers::on_click(move |_, cx| {
-                let _ = rail.update(cx, |r, cx| r.jump_to(&key, &wt, cx));
-            }),
-        );
-    }
-
-    /// An attention toast or OS notification was clicked: select its lane, switching to its
-    /// project when it isn't the active one (a background project's, or one left since).
-    /// A project the registry no longer has jumps nowhere.
-    pub(crate) fn jump_to(&mut self, key: &str, worktree: &str, cx: &mut Context<Self>) {
-        let Some((key, route, ch)) = self.store.jump_lane(key, worktree) else {
-            return;
-        };
-        cx.emit(RailEvent::LaneSelected { key: key.clone() });
-        self.follow_route(&key, (route, ch), cx);
-    }
-
-    /// Track the attention of the projects that aren't the active one too: the shell does
-    /// when it posts OS notifications, the only place their news shows.
-    pub fn set_background_tracking(&mut self, on: bool) {
-        self.store.set_background_tracking(on);
-    }
-
-    pub fn store(&self) -> &RailStore {
-        &self.store
-    }
-
-    #[cfg(test)]
-    pub fn loaded(&self) -> bool {
-        self.loaded
-    }
-
-    /// The first activity answer has been applied (see `when_settled`).
-    #[cfg(any(test, feature = "perf", feature = "screenshot"))]
-    pub fn activity_settled(&self) -> bool {
-        self.activity_applied
-    }
-
-    /// Mark the first activity answer as applied (see `when_settled`) and notify observers.
-    fn settle_activity(&mut self, cx: &mut Context<Self>) {
-        self.activity_applied = true;
-        cx.notify();
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -838,201 +580,99 @@ impl RailView {
         self.dock.read(cx).renders()
     }
 
-    /// Apply updates to the store, notify exactly what changed, and run any pending lane
-    /// action whose project just became ready.
-    pub fn apply(&mut self, updates: Vec<Update>, cx: &mut Context<Self>) {
-        if updates.is_empty() {
+    /// Follow the model: show its news, then update exactly the groups whose props
+    /// changed, and the dock.
+    fn on_model(&mut self, ev: &ModelEvent, cx: &mut Context<Self>) {
+        match ev {
+            ModelEvent::Attention(news) => self.attention(news, cx),
+            ModelEvent::Changed { changes, .. } => self.changed(changes, cx),
+            // The shell hosting the rail follows these itself.
+            ModelEvent::LaneSelected { .. } | ModelEvent::OpenDiff { .. } => {}
+        }
+    }
+
+    /// Attention news: toasted here when the rail is the window's root (a hosting shell
+    /// follows the model's news itself).
+    fn attention(&mut self, news: &[AttentionNews], cx: &mut Context<Self>) {
+        if self.toasts.is_none() {
             return;
         }
-        // Whichever activity read lands first (the follow-up, the poll or an
-        // `ActivityChanged` re-read) settles the rail.
-        if !self.activity_applied && updates.iter().any(|u| matches!(u, Update::Activity(_))) {
-            // The rail now shows its activity: the end of the time to a filled rail.
-            keitora_probe_counters::stamps::stamp("first_activity_apply");
-            self.settle_activity(cx);
-        }
-        let changes = self.store.apply_all(updates);
-        self.sync(changes, cx);
-        for a in self.store.take_ready() {
-            self.run_action(a, cx);
+        // The rail is the window's root: it posts no OS notifications, so a background
+        // project's news (never tracked here) has nowhere to show. Nothing it shows is a
+        // terminal, so the store suppresses none of the rest.
+        let model = self.model.downgrade();
+        for n in news.iter().filter(|n| !n.background && !n.suppressed) {
+            AppModel::toast_attention(model.clone(), n, cx);
         }
     }
 
-    /// What the user is looking at changed (the shell's view, or its window's focus): the
-    /// worktree they now view is acknowledged, and the badge follows at once.
-    pub fn set_viewing(&mut self, view: ShellView, app_focused: bool, cx: &mut Context<Self>) {
-        let changes = self.store.set_viewing(view, app_focused);
-        self.sync(changes, cx);
-    }
-
-    /// Pass on the badge and any attention news the last change derived.
-    fn emit_attention(&mut self, cx: &mut Context<Self>) {
-        let badge = self.store.badge();
-        if badge != self.last_badge {
-            self.last_badge = badge;
-            cx.emit(RailEvent::Badge(badge));
-        }
-        let news = self.store.take_attention_news();
-        if news.is_empty() {
-            return;
-        }
-        if self.toasts.is_some() {
-            // The rail is the window's root: no view shows a terminal, so none is
-            // suppressed (the board's rule). It posts no OS notifications, so a background
-            // project's news (never tracked here) has nowhere to show.
-            for n in news.iter().filter(|n| !n.background) {
-                Self::toast_attention(cx.weak_entity(), n, cx);
-            }
-        } else {
-            cx.emit(RailEvent::Attention(news));
-        }
-    }
-
-    fn sync(&mut self, ch: Changes, cx: &mut Context<Self>) {
-        self.emit_attention(cx);
-        if ch.save_expanded {
-            if let Err(e) = self.state.save(&self.store.ui.stored) {
-                eprintln!("keitora-app: could not save the rail state: {e}");
-            }
-        }
-        // Each is rebuilt only when one of its sources changed; the equality guards
-        // keep the events to real changes.
-        if self.store.take_focus_dirty() {
-            let focus = (self.store.focus_target(), self.store.daemon_state());
-            if focus != self.last_focus {
-                self.last_focus = focus;
-                cx.emit(RailEvent::Focus);
-            }
-        }
-        // A created worktree's lane was selected: show it, as a click on it would.
-        if self.store.take_landed_select() {
-            if let Some(key) = self.store.active_key() {
-                cx.emit(RailEvent::LaneSelected { key });
-            }
-        }
+    /// A fold landed: reveal the selected lane, and update the groups and the dock.
+    fn changed(&mut self, ch: &Changes, cx: &mut Context<Self>) {
         self.reveal_selected(cx);
-        if self.store.take_board_dirty() {
-            let board = self.store.board_inputs();
-            if board != self.last_board {
-                self.last_board = board;
-                cx.emit(RailEvent::Board);
-            }
-        }
-        // A few row lookups per lane, on rail updates only (never per pane batch or frame):
-        // every lane the stage can show (the grid shows all of them).
-        let drive: Vec<Option<PaneDrive>> = self
-            .last_focus
-            .0
-            .lanes
-            .iter()
-            .map(|l| self.store.pane_drive(l))
-            .collect();
-        if drive != self.last_drive {
-            self.last_drive = drive;
-            cx.emit(RailEvent::Drive);
-        }
-        if self.store.take_health_dirty() {
-            cx.emit(RailEvent::Health);
-        }
-        if self.store.take_deps_dirty() {
-            cx.emit(RailEvent::Deps);
-        }
-        self.check_restart(None, cx);
-        self.daemon_news(cx);
-        self.recovery_news(cx);
         if ch.is_empty() {
             return;
         }
-        let rail = cx.weak_entity();
-        for p in self.store.props() {
-            let key = &p.group.key;
-            match self.groups.get(key) {
-                Some(view) => {
-                    if ch.changed.contains(key) {
-                        let p = p.clone();
-                        view.update(cx, |g, cx| g.set_props(p, cx));
-                    }
-                }
-                None => {
-                    let p = p.clone();
-                    let (rail, rail_focus) = (rail.clone(), self.focus.clone());
-                    let view = cx.new(|cx| GroupView::new(p, rail, rail_focus, cx));
-                    self.groups.insert(key.clone(), view);
-                }
-            }
-        }
-        if ch.list_changed {
-            let present: std::collections::HashSet<&str> = self
-                .store
-                .props()
-                .iter()
-                .map(|p| p.group.key.as_str())
-                .collect();
-            self.groups.retain(|k, _| present.contains(k.as_str()));
-        }
+        self.update_groups(ch, cx);
         if ch.dock_changed {
-            let model = self.store.dock().clone();
-            self.dock.update(cx, |d, cx| d.set_model(model, cx));
+            let dock = self.model.read(cx).store().dock().clone();
+            self.dock.update(cx, |d, cx| d.set_model(dock, cx));
         }
         if ch.list_changed {
             cx.notify();
         }
     }
 
-    /// Run an intent: the store begins it (or refuses it), the controller makes its call,
-    /// and [`Self::settled`] folds the result.
-    fn dispatch(&mut self, intent: RailIntent, cx: &mut Context<Self>) {
-        let begun = self.store.begin(&intent);
-        if let Some(l) = begun.launch {
-            apply_launch(l, cx);
+    /// Give each group whose props changed its new props, make the groups new to the list,
+    /// and drop the ones it no longer has.
+    fn update_groups(&mut self, ch: &Changes, cx: &mut Context<Self>) {
+        let rail = cx.weak_entity();
+        // Only the props a group takes: a changed group's, or a new one's.
+        let props: Vec<_> = self
+            .model
+            .read(cx)
+            .store()
+            .props()
+            .iter()
+            .filter(|p| {
+                let key = &p.group.key;
+                ch.changed.contains(key) || !self.groups.contains_key(key)
+            })
+            .cloned()
+            .collect();
+        for p in props {
+            let key = p.group.key.clone();
+            match self.groups.get(&key) {
+                Some(view) => view.update(cx, |g, cx| g.set_props(p, cx)),
+                None => {
+                    let (rail, model) = (rail.clone(), self.model.downgrade());
+                    let rail_focus = self.focus.clone();
+                    let view = cx.new(|cx| GroupView::new(p, rail, model, rail_focus, cx));
+                    self.groups.insert(key, view);
+                }
+            }
         }
-        if !begun.changes.is_empty() {
-            self.sync(begun.changes, cx);
+        if ch.list_changed {
+            let props = self.model.read(cx).store().props();
+            let present: std::collections::HashSet<&str> =
+                props.iter().map(|p| p.group.key.as_str()).collect();
+            self.groups.retain(|k, _| present.contains(k.as_str()));
         }
-        if !begun.run {
-            return;
-        }
-        let run = self.controller.run(intent);
-        cx.spawn(async move |this, cx| {
-            let settled = run.await;
-            let _ = this.update(cx, |v, cx| v.settled(settled, cx));
-        })
-        .detach();
     }
 
-    /// Fold an intent's result: notify what changed, raise its toasts, tell the pane
-    /// overlay store, and dispatch what it asks for next.
-    fn settled(&mut self, settled: Settled, cx: &mut Context<Self>) {
-        let f = self.store.settle(settled);
-        self.sync(f.changes, cx);
-        for n in f.notices {
-            n.show(cx);
-        }
-        if let Some(l) = f.launch {
-            apply_launch(l, cx);
-        }
-        for next in f.follow {
-            self.dispatch(next, cx);
-        }
+    /// Change the store with `f` (the rail's own UI state in it: drag, layout, hints) and
+    /// let the model pass on what changed.
+    fn fold(&self, f: impl FnOnce(&mut RailStore) -> Changes, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| m.fold(f, cx));
     }
 
-    // ── Groups ───────────────────────────────────────────────────────────────
-
-    /// Open or close a group (its header or tile).
-    pub fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
-        let ch = self.store.update_expanded(|s| toggle(s, key));
-        self.sync(ch, cx);
+    /// Change the store with `f`, for a result rather than a change.
+    fn with_store<R>(&self, f: impl FnOnce(&mut RailStore) -> R, cx: &mut Context<Self>) -> R {
+        self.model.update(cx, |m, _| f(m.store_mut()))
     }
 
-    fn collapse_others(&mut self, key: &str, cx: &mut Context<Self>) {
-        let ch = self.store.update_expanded(|_| collapse_others(key));
-        self.sync(ch, cx);
-    }
-
-    fn expand_all(&mut self, cx: &mut Context<Self>) {
-        let keys: Vec<String> = self.store.keys().map(str::to_string).collect();
-        let ch = self.store.update_expanded(|s| expand_all(s, &keys));
-        self.sync(ch, cx);
+    /// The App model this rail shows.
+    pub fn model(&self) -> &Entity<AppModel> {
+        &self.model
     }
 
     // ── Drag reorder ─────────────────────────────────────────────────────────
@@ -1046,9 +686,10 @@ impl RailView {
 
     /// The drop line in window coordinates, while it shows: its centre y, and the list's
     /// left edge and width.
-    pub fn drop_line_in_window(&self) -> Option<(f32, f32, f32)> {
-        let line = self.store.drop_line()?;
-        let g = self.store.layout().scrolled(self.scroll_y());
+    pub fn drop_line_in_window(&self, cx: &App) -> Option<(f32, f32, f32)> {
+        let store = self.model.read(cx).store();
+        let line = store.drop_line()?;
+        let g = store.layout().scrolled(self.scroll_y());
         Some((g.list_top + line, g.card_left, g.card_width))
     }
 
@@ -1061,7 +702,7 @@ impl RailView {
     /// "nearest" })`, smooth unless motion is reduced); never on other updates, and not
     /// while a drag owns the scroll.
     fn reveal_selected(&mut self, cx: &mut Context<Self>) {
-        let key = self.store.reveal_key();
+        let key = self.model.read(cx).store().reveal_key();
         if key == self.reveal_key {
             return;
         }
@@ -1070,14 +711,14 @@ impl RailView {
         let view_h = f32::from(self.scroll.bounds().size.height);
         // Not laid out yet, or a drag owns the scroll: try again on a later sync, so the
         // selection still gets revealed.
-        if key.is_some() && (view_h <= 0.0 || self.store.drag().is_some()) {
+        if key.is_some() && (view_h <= 0.0 || self.model.read(cx).store().drag().is_some()) {
             return;
         }
         self.reveal_key = key;
         if self.reveal_key.is_none() {
             return;
         }
-        let Some((top, bottom, pad)) = self.store.selected_lane_span() else {
+        let Some((top, bottom, pad)) = self.model.read(cx).store().selected_lane_span() else {
             return;
         };
         let Some(target) = reveal_target(top, bottom, -self.scroll_y(), view_h, pad) else {
@@ -1119,9 +760,15 @@ impl RailView {
     /// frame, so a wheel past an end stops there instead of carrying a pinned header past
     /// it for a frame. From the model's height, as the pins are; skipped before the first
     /// layout and with no groups.
-    fn clamp_scroll(&mut self) {
+    fn clamp_scroll(&mut self, cx: &App) {
         let view_h = f32::from(self.scroll.bounds().size.height);
-        let Some(content_h) = self.store.content_height().filter(|_| view_h > 0.0) else {
+        let Some(content_h) = self
+            .model
+            .read(cx)
+            .store()
+            .content_height()
+            .filter(|_| view_h > 0.0)
+        else {
             return;
         };
         let view_top = -self.scroll_y();
@@ -1137,26 +784,31 @@ impl RailView {
     /// scroll offset, before the groups lay out, so a pin is never a frame late; only a
     /// group whose pin moved re-renders.
     fn pin_headers(&mut self, cx: &mut Context<Self>) {
-        let pins = self.store.header_pins(-self.scroll_y());
-        if pins == self.store.pins() {
+        let store = self.model.read(cx).store();
+        let pins = store.header_pins(-self.scroll_y());
+        if pins == store.pins() {
             return;
         }
-        let was = self.store.pins();
-        for (i, (p, pin)) in self.store.props().iter().zip(&pins).enumerate() {
+        let was = store.pins();
+        let moved: Vec<(String, Option<f32>)> = store
+            .props()
+            .iter()
+            .zip(&pins)
+            .enumerate()
             // Only the groups whose pin moved hear of it (or that are new to the list).
-            if was.get(i) == Some(pin) && was.len() == pins.len() {
-                continue;
-            }
-            if let Some(view) = self.groups.get(&p.group.key) {
-                let pin = *pin;
+            .filter(|(i, (_, pin))| !(was.get(*i) == Some(*pin) && was.len() == pins.len()))
+            .map(|(_, (p, pin))| (p.group.key.clone(), *pin))
+            .collect();
+        for (key, pin) in moved {
+            if let Some(view) = self.groups.get(&key) {
                 view.update(cx, |g, cx| g.set_pin(pin, cx));
             }
         }
-        self.store.set_pins(pins);
+        self.with_store(|s| s.set_pins(pins), cx);
     }
 
     /// The group cards were laid out (the list's prepaint): record them for the drag.
-    fn record_layout(&mut self, cards: &[Bounds<Pixels>]) {
+    fn record_layout(&mut self, cards: &[Bounds<Pixels>], cx: &mut Context<Self>) {
         let spans = cards
             .iter()
             .map(|b| VSpan::new(f32::from(b.top()), f32::from(b.bottom())));
@@ -1164,7 +816,7 @@ impl RailView {
             (f32::from(b.left()), f32::from(b.size.width))
         });
         let scroll_y = self.scroll_y();
-        self.store.set_layout(spans, x, scroll_y);
+        self.with_store(|s| s.set_layout(spans, x, scroll_y), cx);
     }
 
     /// GPUI started a drag on the header of `key`, grabbed at `offset` from the header's
@@ -1177,14 +829,15 @@ impl RailView {
     ) -> DragPreview {
         // The drag owns the scroll now.
         self.reveal = None;
-        let ch = self.store.begin_drag(key, f32::from(offset.y));
-        self.sync(ch, cx);
+        let y = f32::from(offset.y);
+        self.fold(|s| s.begin_drag(key, y), cx);
         cx.notify();
-        let border = self.store.metrics().card_border;
+        let store = self.model.read(cx).store();
+        let border = store.metrics().card_border;
         DragPreview {
-            group: self.store.group(key).cloned(),
-            width: (self.store.layout().card_width - 2.0 * border).max(0.0),
-            height: self.store.head_height(key).unwrap_or(0.0),
+            group: store.group(key).cloned(),
+            width: (store.layout().card_width - 2.0 * border).max(0.0),
+            height: store.head_height(key).unwrap_or(0.0),
             grab: (f32::from(offset.x), f32::from(offset.y)),
             rail: Some(cx.weak_entity()),
         }
@@ -1193,13 +846,13 @@ impl RailView {
     /// The pointer moved during a drag: re-track it, and scroll while it is held near an
     /// edge of the list.
     fn drag_move(&mut self, pointer_y: f32, cx: &mut Context<Self>) {
-        if self.store.drag().is_none() {
+        if self.model.read(cx).store().drag().is_none() {
             return;
         }
         // A wheel since the last frame may have left the offset past an end.
-        self.clamp_scroll();
-        let view = self.list_view();
-        if self.store.drag_to(Some(pointer_y), self.scroll_y(), view) {
+        self.clamp_scroll(cx);
+        let (view, scroll_y) = (self.list_view(), self.scroll_y());
+        if self.with_store(|s| s.drag_to(Some(pointer_y), scroll_y, view), cx) {
             cx.notify();
         }
         let step = view.map_or(0.0, |v| autoscroll_step(pointer_y, v));
@@ -1212,7 +865,7 @@ impl RailView {
     /// One auto-scroll step; false once the pointer has left the edge band or the drag
     /// is over (the loop then ends).
     fn autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let pointer = self.store.drag().and_then(|d| d.pointer_y);
+        let pointer = self.model.read(cx).store().drag().and_then(|d| d.pointer_y);
         let step = match (pointer, self.list_view()) {
             (Some(y), Some(v)) => autoscroll_step(y, v),
             _ => 0.0,
@@ -1226,7 +879,7 @@ impl RailView {
         if y != f32::from(off.y) {
             self.scroll.set_offset(point(off.x, px(y)));
             let view = self.list_view();
-            self.store.drag_to(None, y, view);
+            self.with_store(|s| s.drag_to(None, y, view), cx);
             cx.notify();
         }
         true
@@ -1240,20 +893,16 @@ impl RailView {
     /// line was, show the new order and save it.
     fn drop_drag(&mut self, pointer_y: f32, cx: &mut Context<Self>) {
         self.stop_autoscroll();
-        let view = self.list_view();
-        self.store.drag_to(Some(pointer_y), self.scroll_y(), view);
-        let (order, ch) = self.store.drop_drag();
-        self.sync(ch, cx);
+        let (view, scroll_y) = (self.list_view(), self.scroll_y());
+        self.with_store(|s| s.drag_to(Some(pointer_y), scroll_y, view), cx);
+        self.drop_and_save(cx);
         cx.notify();
-        if let Some(order) = order {
-            self.save_order(order, cx);
-        }
     }
 
     /// Whether a reorder key would be used: the pick-up while nothing is dragged, and
     /// every key while a keyboard drag runs. The others pass on (Tab moves the focus).
-    pub fn wants_reorder_key(&self, k: &KeyReorder) -> bool {
-        match self.store.drag() {
+    pub fn wants_reorder_key(&self, k: &KeyReorder, cx: &App) -> bool {
+        match self.model.read(cx).store().drag() {
             None => matches!(k, KeyReorder::PickUp(_)),
             Some(d) => d.keyboard,
         }
@@ -1262,28 +911,28 @@ impl RailView {
     /// A reorder key on a group's grip; one it doesn't want ([`Self::wants_reorder_key`])
     /// does nothing.
     pub fn key_reorder(&mut self, k: KeyReorder, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.wants_reorder_key(&k) {
+        if !self.wants_reorder_key(&k, cx) {
             return;
         }
-        let keyboard = self.store.drag().is_some_and(|d| d.keyboard);
+        let keyboard = self
+            .model
+            .read(cx)
+            .store()
+            .drag()
+            .is_some_and(|d| d.keyboard);
         match k {
             KeyReorder::PickUp(key) if !keyboard => {
-                let ch = self.store.begin_keyboard_drag(&key);
-                self.sync(ch, cx);
-                self.store.drag_to(None, self.scroll_y(), self.list_view());
+                self.fold(|s| s.begin_keyboard_drag(&key), cx);
+                let (scroll_y, view) = (self.scroll_y(), self.list_view());
+                self.with_store(|s| s.drag_to(None, scroll_y, view), cx);
             }
-            KeyReorder::PickUp(_) | KeyReorder::Drop => {
-                let (order, ch) = self.store.drop_drag();
-                self.sync(ch, cx);
-                if let Some(order) = order {
-                    self.save_order(order, cx);
-                }
-            }
+            KeyReorder::PickUp(_) | KeyReorder::Drop => self.drop_and_save(cx),
             KeyReorder::Step(dir) => {
-                self.store.step_keyboard_drag(dir);
+                self.with_store(|s| s.step_keyboard_drag(dir), cx);
                 // Scroll the slot itself into view, then place the line against the view.
-                self.reveal_drop_slot();
-                self.store.drag_to(None, self.scroll_y(), self.list_view());
+                self.reveal_drop_slot(cx);
+                let (scroll_y, view) = (self.scroll_y(), self.list_view());
+                self.with_store(|s| s.drag_to(None, scroll_y, view), cx);
             }
             KeyReorder::Cancel => self.cancel_drag(window, cx),
         }
@@ -1292,8 +941,11 @@ impl RailView {
 
     /// Keep a keyboard drag's slot in view as it moves (dnd-kit scrolls its target in):
     /// from where the slot is, not the line as last placed (which is held inside the view).
-    fn reveal_drop_slot(&mut self) {
-        let (Some(line), Some(view)) = (self.store.drop_slot_offset(), self.list_view()) else {
+    fn reveal_drop_slot(&mut self, cx: &App) {
+        let (Some(line), Some(view)) = (
+            self.model.read(cx).store().drop_slot_offset(),
+            self.list_view(),
+        ) else {
             return;
         };
         let y = crate::store::LIST_PAD + line;
@@ -1307,44 +959,22 @@ impl RailView {
     fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_active_drag(window);
         self.stop_autoscroll();
-        let ch = self.store.cancel_drag();
-        self.sync(ch, cx);
+        self.fold(|s| s.cancel_drag(), cx);
         cx.notify();
     }
 
-    /// Save a dropped order: now if no save runs, else after it (replacing any order
-    /// still waiting, which then never runs).
-    /// A failed save shows the backend's order again, unless a later drop replaced it.
-    fn save_order(&mut self, order: Vec<String>, cx: &mut Context<Self>) {
-        self.dispatch(
-            RailIntent::SaveOrder {
-                order,
-                waited: false,
-            },
-            cx,
-        );
+    /// Land the dragged group where the line is, show the new order and save it.
+    fn drop_and_save(&mut self, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            let (order, ch) = m.store_mut().drop_drag();
+            m.sync(ch, cx);
+            if let Some(order) = order {
+                m.save_order(order, cx);
+            }
+        });
     }
 
     // ── Lanes ────────────────────────────────────────────────────────────────
-
-    /// Ask the backend to switch project; the pending focus or action rides along in the
-    /// store and lands once the new project is ready.
-    pub fn switch_project(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.switch_to(key, false, cx)
-    }
-
-    /// Switch to `key` without the toast: the settings drawer's pick, whose own notice (edits
-    /// it discarded) shares the toast's slot and must not be replaced.
-    pub fn switch_project_quietly(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.switch_to(key, true, cx)
-    }
-
-    /// Switch to `key`; unless `silent` (a lane picked in another project, which lands on
-    /// the lane itself), a switch that succeeds says so (`switchProject`'s toast).
-    fn switch_to(&mut self, key: &str, silent: bool, cx: &mut Context<Self>) {
-        let key = key.to_string();
-        self.dispatch(RailIntent::SwitchProject { key, quiet: silent }, cx);
-    }
 
     /// The rail sits inside the focus shell, whose keymap dispatcher runs the lane chords
     /// (the rail's own Ctrl+1..9, bound for a rail that is the window's root, pass them
@@ -1358,325 +988,6 @@ impl RailView {
         self.hint_action(HintAction::OtherKey, cx);
     }
 
-    /// Select `name` in the active project (a lane chord). With `focus` it is a lane pick
-    /// that shows Focus (Ctrl+N); without, the view stays (Ctrl+Up/Down).
-    pub fn select_active_lane(&mut self, name: &str, focus: bool, cx: &mut Context<Self>) {
-        let Some(key) = self.store.active_key() else {
-            return;
-        };
-        if focus {
-            self.select_lane(&key, name, cx);
-        } else {
-            self.route_select(&key, name, cx);
-        }
-    }
-
-    /// Select a lane, switching to its project first when needed.
-    fn route_select(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
-        let route = self.store.select_lane(key, name);
-        self.follow_route(key, route, cx);
-    }
-
-    /// Show a lane selection made in place, or switch to its project to land it.
-    fn follow_route(&mut self, key: &str, route: (LaneRoute, Changes), cx: &mut Context<Self>) {
-        match route {
-            (LaneRoute::Here(_), ch) => self.sync(ch, cx),
-            (LaneRoute::Switch, _) => self.switch_to(key, true, cx),
-        }
-    }
-
-    /// A lane click: select it, switching to its project first when needed; its view is
-    /// Focus. `LaneSelected` goes first, so the stage leaves the grid for Focus before it
-    /// hears of the new selection (the grid never lays out, opens or closes panes for it).
-    pub fn select_lane(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
-        cx.emit(RailEvent::LaneSelected {
-            key: key.to_string(),
-        });
-        self.route_select(key, name, cx);
-    }
-
-    /// A lane action: run it now, or switch to its project and run it once ready.
-    pub fn lane_action(
-        &mut self,
-        key: &str,
-        worktree: Option<&str>,
-        action: PendingAction,
-        cx: &mut Context<Self>,
-    ) {
-        match self.store.lane_action(key, worktree, action) {
-            LaneRoute::Here(Some(a)) => self.run_action(a, cx),
-            LaneRoute::Here(None) => {}
-            LaneRoute::Switch => self.switch_to(key, true, cx),
-        }
-    }
-
-    /// Run a lane action against the active project (`runPendingAction`).
-    fn run_action(&mut self, a: ReadyAction, cx: &mut Context<Self>) {
-        let (p, w) = (a.resolved.as_str(), a.worktree.clone().unwrap_or_default());
-        match a.action {
-            PendingAction::NewWorktree => self.create_worktree(a.key, cx),
-            _ if a.worktree.is_none() => {}
-            PendingAction::Restart { fresh } => {
-                let kill = if fresh {
-                    SessionKill::Fresh
-                } else {
-                    SessionKill::Restart
-                };
-                self.kill_session(kill, p.to_string(), w, cx)
-            }
-            PendingAction::Terminate => {
-                self.kill_session(SessionKill::Terminate, p.to_string(), w, cx)
-            }
-            PendingAction::Launch { fresh } => self.dispatch(
-                RailIntent::Launch {
-                    resolved: a.resolved.clone(),
-                    worktree: w,
-                    fresh,
-                },
-                cx,
-            ),
-            PendingAction::Transfer { to } => {
-                self.transfer(&a.key, &a.resolved, &w, to, TransferMode::Transfer, cx)
-            }
-            PendingAction::Switch { to } => {
-                self.transfer(&a.key, &a.resolved, &w, to, TransferMode::Switch, cx)
-            }
-            PendingAction::Diff => cx.emit(RailEvent::OpenDiff {
-                key: a.key,
-                worktree: w,
-            }),
-        }
-    }
-
-    /// Restart, start fresh or terminate `worktree`'s session. While it may be running the
-    /// user confirms first (React's confirm-kill), whichever control asked: the menu, the
-    /// keymap, the pane or the board all route here. Without a dialog host it never kills
-    /// unasked.
-    fn kill_session(
-        &mut self,
-        kill: SessionKill,
-        resolved: String,
-        worktree: String,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.kill_needs_confirm(&resolved, &worktree) {
-            self.run_kill(kill, &resolved, &worktree, cx);
-            return;
-        }
-        let Some(host) = self.dialogs.clone() else {
-            return;
-        };
-        let ask = dialog::confirm::confirm(&host, kill_confirm(kill), cx);
-        cx.spawn(async move |this, cx| {
-            if ask.await != Choice::Confirm {
-                return;
-            }
-            let _ = this.update(cx, |v, cx| v.run_kill(kill, &resolved, &worktree, cx));
-        })
-        .detach();
-    }
-
-    fn run_kill(
-        &mut self,
-        kill: SessionKill,
-        resolved: &str,
-        worktree: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let intent = RailIntent::SessionRun {
-            kind: kill,
-            resolved: resolved.to_string(),
-            worktree: worktree.to_string(),
-        };
-        self.dispatch(intent, cx);
-    }
-
-    /// "Start fresh conversation" on a recovering or suspended pane. It always asks first
-    /// (a recovering session reads offline, so the kill rule would skip the confirm); then
-    /// recovery starts the session fresh in its own turn. When recovery holds no entry for
-    /// it (or the call fails), the ordinary fresh restart does it, as in React.
-    pub fn recovery_start_fresh(
-        &mut self,
-        resolved: String,
-        worktree: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(host) = self.dialogs.clone() else {
-            return;
-        };
-        let ask = dialog::confirm::confirm(&host, kill_confirm(SessionKill::Fresh), cx);
-        cx.spawn(async move |this, cx| {
-            if ask.await != Choice::Confirm {
-                return;
-            }
-            let intent = RailIntent::StartFresh { resolved, worktree };
-            let _ = this.update(cx, |v, cx| v.dispatch(intent, cx));
-        })
-        .detach();
-    }
-
-    /// A pane's Resume (or a click on its suspended overlay, or its becoming active):
-    /// recovery resumes its session ahead of the queue.
-    pub fn recovery_focus(&mut self, resolved: String, worktree: String, cx: &mut Context<Self>) {
-        self.dispatch(RailIntent::RecoveryFocus { resolved, worktree }, cx);
-    }
-
-    /// Whether `worktree`'s session may be running, from the latest snapshot.
-    fn kill_needs_confirm(&self, resolved: &str, worktree: &str) -> bool {
-        let snap = &self.store.snap;
-        let terminated = snap
-            .worktrees
-            .as_ref()
-            .filter(|l| l.project.as_deref() == Some(resolved))
-            .and_then(|l| l.worktrees.iter().find(|w| w.name == worktree))
-            .is_some_and(|w| w.terminated);
-        let state = snap
-            .sessions
-            .iter()
-            .find(|s| s.worktree == worktree && (s.project == resolved || s.project.is_empty()))
-            .map(|s| s.state);
-        SessionKill::needs_confirm(terminated, state)
-    }
-
-    /// A transfer or switch. A transfer to Codex imports the Claude session and can't be
-    /// undone, so it first reads the transcript it would import and asks, naming it; a
-    /// failed read toasts and starts nothing, and without a dialog host it never starts
-    /// unasked (as a kill). Every other move starts at once.
-    fn transfer(
-        &mut self,
-        key: &str,
-        resolved: &str,
-        worktree: &str,
-        to: CliKind,
-        mode: TransferMode,
-        cx: &mut Context<Self>,
-    ) {
-        if mode == TransferMode::Transfer && to == CliKind::Codex {
-            self.confirm_import(key, resolved, worktree, cx);
-        } else {
-            self.start_transfer(key, resolved, worktree, to, mode, None, cx);
-        }
-    }
-
-    /// Claude to Codex: show the worktree, read its transcript, and ask; on a confirm the
-    /// transfer imports exactly the transcript the confirm named.
-    fn confirm_import(
-        &mut self,
-        key: &str,
-        resolved: &str,
-        worktree: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(host) = self.dialogs.clone() else {
-            return;
-        };
-        if crate::pane_overlay_store::store_opt(cx).is_some() {
-            self.select_lane(key, worktree, cx);
-        }
-        let read = self.controller.run(RailIntent::TransferPreview {
-            resolved: resolved.to_string(),
-            worktree: worktree.to_string(),
-        });
-        let (key, resolved, worktree) =
-            (key.to_string(), resolved.to_string(), worktree.to_string());
-        cx.spawn(async move |this, cx| {
-            let settled = read.await;
-            let preview = match &settled.done {
-                Done::Preview(Ok(p)) => p.clone(),
-                // The fold toasts why; nothing has happened yet.
-                _ => {
-                    let _ = this.update(cx, |v, cx| v.settled(settled, cx));
-                    return;
-                }
-            };
-            let Ok(ask) = this.update(cx, |_, cx| {
-                dialog::confirm::confirm(&host, transfer_confirm(&worktree, &preview), cx)
-            }) else {
-                return;
-            };
-            if ask.await != Choice::Confirm {
-                return;
-            }
-            let _ = this.update(cx, |v, cx| {
-                v.start_transfer(
-                    &key,
-                    &resolved,
-                    &worktree,
-                    CliKind::Codex,
-                    TransferMode::Transfer,
-                    Some(preview.path),
-                    cx,
-                )
-            });
-        })
-        .detach();
-    }
-
-    /// Show the worktree in Focus first (the overlay draws on a shown pane, as in React),
-    /// then hand the move to the pane overlay store, which runs the phases. Without the
-    /// store (a rail-only window) the call runs bare and its outcome is dropped.
-    #[allow(clippy::too_many_arguments)]
-    fn start_transfer(
-        &mut self,
-        key: &str,
-        resolved: &str,
-        worktree: &str,
-        to: CliKind,
-        mode: TransferMode,
-        jsonl: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        match crate::pane_overlay_store::store_opt(cx) {
-            Some(store) => {
-                self.select_lane(key, worktree, cx);
-                store.update(cx, |s, cx| s.begin(resolved, worktree, to, mode, jsonl, cx));
-            }
-            None => {
-                let intent = RailIntent::TransferDirect {
-                    resolved: resolved.to_string(),
-                    worktree: worktree.to_string(),
-                    to,
-                    mode,
-                    jsonl,
-                };
-                self.dispatch(intent, cx);
-            }
-        }
-    }
-
-    /// Read the activity rows now, as the poll would (the screenshot demos run no poll).
-    #[cfg_attr(not(any(test, feature = "screenshot")), allow(dead_code))] // the demos
-    pub(crate) fn poll_activity_now(&mut self, cx: &mut Context<Self>) {
-        self.read_activity(cx);
-    }
-
-    /// Read the activity rows in a task of their own: the startup follow-up, the poll and
-    /// `ActivityChanged` all come here. While a read is in flight a request only marks it
-    /// stale, so any number of requests meanwhile costs one more read once it lands.
-    fn read_activity(&mut self, cx: &mut Context<Self>) {
-        if self.activity_read.running {
-            self.activity_read.again = true;
-            return;
-        }
-        self.activity_read.running = true;
-        let read = self.controller.read(vec![Read::Activity]);
-        cx.spawn(async move |this, cx| {
-            let ups = read.await;
-            let _ = this.update(cx, |v, cx| {
-                v.apply(ups, cx);
-                // Settled even when the read failed, so `when_settled` never hangs.
-                if !v.activity_applied {
-                    v.settle_activity(cx);
-                }
-                v.activity_read.running = false;
-                if std::mem::take(&mut v.activity_read.again) {
-                    v.read_activity(cx);
-                }
-            });
-        })
-        .detach();
-    }
-
     /// A worktree menu pick, against the group as it is now (`pickLaneItem`).
     pub fn pick_lane_item(
         &mut self,
@@ -1685,124 +996,48 @@ impl RailView {
         item: WorktreeMenuItem,
         cx: &mut Context<Self>,
     ) {
-        let Some(g) = self.store.group(key) else {
+        let Some(g) = self.model.read(cx).store().group(key) else {
             return;
         };
         let resolved = g.resolved_name.clone();
-        match item {
-            WorktreeMenuItem::Focus => self.select_lane(key, name, cx),
+        let driver = g
+            .lanes
+            .iter()
+            .find(|l| l.name == name)
+            .and_then(|l| l.drive.as_ref()?.driven_by.clone())
+            .unwrap_or_default();
+        self.model.update(cx, |m, cx| match item {
+            WorktreeMenuItem::Focus => m.select_lane(key, name, cx),
             // Drive entries write the task store only: never switch the project.
-            WorktreeMenuItem::Drive(d) => {
-                let driver = g
-                    .lanes
-                    .iter()
-                    .find(|l| l.name == name)
-                    .and_then(|l| l.drive.as_ref()?.driven_by.clone())
-                    .unwrap_or_default();
-                self.drive_action(&resolved, name, d, driver, cx);
-            }
+            WorktreeMenuItem::Drive(d) => m.drive_action(&resolved, name, d, driver, cx),
             _ => {
                 if let Some(action) = lane_menu_action(item) {
-                    self.lane_action(key, Some(name), action, cx);
+                    m.lane_action(key, Some(name), action, cx);
                 }
             }
-        }
-    }
-
-    /// Run a drive action on `driven` and toast its result or its error (`runDriveAction`).
-    pub(crate) fn drive_action(
-        &mut self,
-        resolved: &str,
-        driven: &str,
-        item: DriveMenuItem,
-        driver: String,
-        cx: &mut Context<Self>,
-    ) {
-        let intent = RailIntent::Drive {
-            item,
-            resolved: resolved.to_string(),
-            driven: driven.to_string(),
-            driver,
-        };
-        self.dispatch(intent, cx);
+        });
     }
 
     /// A project menu pick.
     pub fn pick_project_item(&mut self, key: &str, item: ProjectMenuItem, cx: &mut Context<Self>) {
-        let Some(g) = self.store.group(key) else {
+        if self.model.read(cx).store().group(key).is_none() {
             return;
-        };
-        let active = g.is_active;
-        match item {
-            ProjectMenuItem::NewWorktree => self.new_worktree(key, cx),
-            ProjectMenuItem::Reveal => {
-                let key = key.to_string();
-                self.dispatch(RailIntent::RevealProject { key }, cx)
-            }
-            ProjectMenuItem::CollapseOthers => self.collapse_others(key, cx),
-            ProjectMenuItem::ExpandAll => self.expand_all(cx),
-            ProjectMenuItem::Remove if active => {}
-            ProjectMenuItem::Remove => self.remove_project(key, cx),
         }
-    }
-
-    /// Remove a project once its confirm says so, then forget its open state; the list
-    /// refresh follows the backend's events.
-    fn remove_project(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(host) = self.dialogs.clone() else {
-            return;
-        };
-        let ask = dialog::confirm::confirm(&host, remove_confirm(key), cx);
-        let key = key.to_string();
-        cx.spawn(async move |this, cx| {
-            if ask.await != Choice::Confirm {
-                return;
-            }
-            let _ = this.update(cx, |v, cx| {
-                v.dispatch(RailIntent::RemoveProject { key }, cx)
-            });
-        })
-        .detach();
-    }
-
-    /// "New worktree…" (the ⊕ button or the project menu): its dialog opens in the
-    /// project, after switching to it.
-    pub fn new_worktree(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.lane_action(key, None, PendingAction::NewWorktree, cx);
-    }
-
-    /// Ask for a new worktree's name and create it in project `key` (the active one);
-    /// its lane is selected once the worktrees read lists it.
-    fn create_worktree(&mut self, key: String, cx: &mut Context<Self>) {
-        let Some(host) = self.dialogs.clone() else {
-            return;
-        };
-        let ask = dialog::create_worktree::ask(&host, Arc::clone(&self.projects), key.clone(), cx);
-        cx.spawn(async move |this, cx| {
-            let Some(name) = ask.await else {
-                return;
-            };
-            let _ = this.update(cx, |v, cx| {
-                let ch = v.store.select_when_listed(&key, &name);
-                v.sync(ch, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// A lane's folder or shell button: works for any project, by registry key.
-    pub fn open_lane(&mut self, key: &str, name: &str, target: OpenTarget, cx: &mut Context<Self>) {
-        let intent = RailIntent::OpenLane {
-            key: key.to_string(),
-            name: name.to_string(),
-            target,
-        };
-        self.dispatch(intent, cx);
+        self.model.update(cx, |m, cx| match item {
+            ProjectMenuItem::NewWorktree => m.new_worktree(key, cx),
+            ProjectMenuItem::Reveal => m.reveal_project(key, cx),
+            ProjectMenuItem::CollapseOthers => m.collapse_others(key, cx),
+            ProjectMenuItem::ExpandAll => m.expand_all(cx),
+            // The active project's row is disabled; a refused call toasts its reason.
+            ProjectMenuItem::Remove => m.remove_project(key, cx),
+        });
     }
 
     /// A lane's diff button (`openLaneDiff`).
     pub fn open_diff(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
-        self.lane_action(key, Some(name), PendingAction::Diff, cx);
+        self.model.update(cx, |m, cx| {
+            m.lane_action(key, Some(name), PendingAction::Diff, cx)
+        });
     }
 
     /// A lane's health glyph: Settings at its Health section.
@@ -1819,12 +1054,7 @@ impl RailView {
     /// for a worktree menu (`onWorktreeMenuOpen`).
     pub fn menu_opened(&mut self, menu: OpenedMenu, cx: &mut Context<Self>) {
         if matches!(menu, OpenedMenu::Worktree { .. }) {
-            let read = self.controller.read(vec![Read::Providers]);
-            cx.spawn(async move |this, cx| {
-                let ups = read.await;
-                let _ = this.update(cx, |v, cx| v.apply(ups, cx));
-            })
-            .detach();
+            self.model.update(cx, |m, cx| m.refresh_providers(cx));
         }
         self.last_menu = Some(menu);
     }
@@ -1845,8 +1075,7 @@ impl RailView {
         } else {
             self.hint_timer = None;
         }
-        let ch = self.store.set_hints(next == HintState::Visible);
-        self.sync(ch, cx);
+        self.fold(|s| s.set_hints(next == HintState::Visible), cx);
         cx.notify();
     }
 
@@ -1862,185 +1091,19 @@ impl RailView {
     /// Ctrl+`n`: the active project's `n`th available lane.
     pub fn select_by_number(&mut self, n: usize, cx: &mut Context<Self>) {
         self.hint_action(HintAction::OtherKey, cx);
-        if let Some((key, name)) = self.store.hint_lane(n) {
-            self.select_lane(&key, &name, cx);
+        if let Some((key, name)) = self.model.read(cx).store().hint_lane(n) {
+            self.model
+                .update(cx, |m, cx| m.select_lane(&key, &name, cx));
         }
     }
 
     // ── Dock ─────────────────────────────────────────────────────────────────
 
-    /// The offline card: retry the status read.
-    pub fn refresh_daemon(&mut self, cx: &mut Context<Self>) {
-        let read = self.controller.read(vec![Read::Daemon]);
-        cx.spawn(async move |this, cx| {
-            let ups = read.await;
-            let _ = this.update(cx, |v, cx| v.apply(ups, cx));
-        })
-        .detach();
-    }
-
-    /// A restart, after `ask`'s confirm when there is one (and the confirm needs the
-    /// window's dialogs). The button reads "Restarting…" once confirmed, while the request
-    /// runs and, after that, while recovery reports one.
-    ///
-    /// Answers whether the restart went through (`None` when none could start: nothing to
-    /// restart, one already pending, or no dialogs to ask in).
-    fn restart(
-        &mut self,
-        ask: Option<RestartCopy>,
-        finish: bool,
-        watch: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<Task<bool>> {
-        // Asking needs the window's dialogs.
-        if ask.is_some() && self.dialogs.is_none() {
-            return None;
-        }
-        if !self.store.ask_restart() {
-            return None;
-        }
-        let ask = ask.and_then(|copy| {
-            let host = self.dialogs.clone()?;
-            Some(dialog::confirm::confirm(
-                &host,
-                ConfirmOptions::restart(copy),
-                cx,
-            ))
-        });
-        let controller = self.controller.clone();
-        Some(cx.spawn(async move |this, cx| {
-            let confirmed = match ask {
-                Some(ask) => ask.await == Choice::Confirm,
-                None => true,
-            };
-            let intent = RailIntent::RestartDaemon { finish };
-            let go = this.update(cx, |v, cx| {
-                if !confirmed {
-                    v.store.drop_restart();
-                    return false;
-                }
-                let begun = v.store.begin(&intent);
-                if begun.run && watch {
-                    v.watch_restart(cx);
-                }
-                v.sync(begun.changes, cx);
-                begun.run
-            });
-            if !matches!(go, Ok(true)) {
-                return false;
-            }
-            let settled = controller.run(intent).await;
-            let ok = settled.done.error().is_none();
-            let _ = this.update(cx, |v, cx| {
-                // A refused restart reports nothing more to watch for.
-                if !ok && watch && v.restart_watch.take().is_some() {
-                    v.daemon_news(cx);
-                }
-                v.settled(settled, cx);
-            });
-            ok
-        }))
-    }
-
-    /// The offline card's Restart button.
-    pub fn restart_daemon(&mut self, cx: &mut Context<Self>) {
-        let sessions = self.store.dock().session_count;
-        if let Some(t) = self.restart(Some(RestartCopy::daemon(sessions)), false, false, cx) {
-            t.detach();
-        }
-    }
-
-    /// The settings drawer's Restart daemon: the same confirm as the offline card's, then the
-    /// restart, watched until recovery says how it went (its toasts; `restart_watched`
-    /// meanwhile).
-    pub fn restart_watched_daemon(&mut self, cx: &mut Context<Self>) {
-        let sessions = self.store.dock().session_count;
-        if let Some(t) = self.restart(Some(RestartCopy::daemon(sessions)), false, true, cx) {
-            t.detach();
-        }
-    }
-
-    /// A watched restart is under way (the drawer's button reads `Restarting…`).
-    pub fn restart_watched(&self) -> bool {
-        self.restart_watch.is_some()
-    }
-
-    /// Start watching a confirmed restart: the pid and recovery `seq` it replaces, and the
-    /// fallback timer.
-    fn watch_restart(&mut self, cx: &mut Context<Self>) {
-        let fallback = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(RESTART_FALLBACK).await;
-            let _ = this.update(cx, |v, cx| v.check_restart(Some(RESTART_FALLBACK), cx));
-        });
-        self.restart_watch = Some(RestartWatch {
-            start_pid: self.store.daemon().and_then(|d| d.pid),
-            start_seq: self.store.recovery().map_or(0, |r| r.seq),
-            started: Instant::now(),
-            _fallback: fallback,
-        });
-        self.daemon_news(cx);
-    }
-
-    /// How the watched restart went, from what the store holds now; once it is decided,
-    /// toast it and stop watching. `elapsed` overrides the time since it was confirmed
-    /// (the fallback timer's).
-    fn check_restart(&mut self, elapsed: Option<Duration>, cx: &mut Context<Self>) {
-        let Some(w) = &self.restart_watch else {
-            return;
-        };
-        let healthy = DaemonRecovery::healthy();
-        let recovery = self.store.recovery().unwrap_or(&healthy);
-        let pid = self.store.daemon().and_then(|d| d.pid);
-        let elapsed = elapsed.unwrap_or_else(|| w.started.elapsed());
-        let outcome = restart_outcome(w.start_pid, w.start_seq, pid, recovery, elapsed);
-        let Some(t) = restart_toast(&outcome) else {
-            return;
-        };
-        self.restart_watch = None;
-        toast::show(cx, t);
-        self.daemon_news(cx);
-    }
-
-    /// Tell the drawer's Daemon section when its inputs changed.
-    fn daemon_news(&mut self, cx: &mut Context<Self>) {
-        let (daemon, watched) = (self.store.daemon(), self.restart_watch.is_some());
-        if daemon == self.last_daemon.0.as_ref() && watched == self.last_daemon.1 {
-            return;
-        }
-        self.last_daemon = (daemon.cloned(), watched);
-        cx.emit(RailEvent::Daemon);
-    }
-
-    /// Tell the stage when the recovery snapshot changed.
-    fn recovery_news(&mut self, cx: &mut Context<Self>) {
-        if self.store.recovery() == self.last_recovery.as_ref() {
-            return;
-        }
-        self.last_recovery = self.store.recovery().cloned();
-        cx.emit(RailEvent::Recovery);
-    }
-
-    /// A restart with no confirm (the settings drawer's restart prompt, which is its own
-    /// question): whether it went through, or `None` when none could start.
-    pub fn restart_now(&mut self, cx: &mut Context<Self>) -> Option<Task<bool>> {
-        self.restart(None, false, false, cx)
-    }
-
-    /// "Restart to finish" (the deps line and the settings drawer's herdr row): restart
-    /// herdr onto the new binary, asking first only when sessions are running. Whether it
-    /// went through, or `None` when none could start.
-    pub fn restart_to_finish(&mut self, cx: &mut Context<Self>) -> Option<Task<bool>> {
-        // With nothing running there is nothing to interrupt: no confirm.
-        let sessions = self.store.dock().session_count;
-        let ask = (sessions > 0).then(|| RestartCopy::to_finish(sessions));
-        self.restart(ask, true, false, cx)
-    }
-
     /// The deps line's button: "Restart to finish" restarts here; the others go to the
     /// shell's deps controller.
     fn deps_action(&mut self, kind: CardActionKind, cx: &mut Context<Self>) {
         if kind == CardActionKind::RestartToFinish {
-            if let Some(t) = self.restart_to_finish(cx) {
+            if let Some(t) = self.model.update(cx, |m, cx| m.restart_to_finish(cx)) {
                 t.detach();
             }
             return;
@@ -2071,46 +1134,6 @@ impl RailView {
             FooterButton::Shortcuts => cx.emit(RailEvent::OpenHelp),
         }
     }
-
-    /// The + button: the add-project dialog.
-    pub fn add_project(&mut self, cx: &mut Context<Self>) {
-        if let Some(host) = self.dialogs.clone() {
-            dialog::add_project::open(&host, Arc::clone(&self.projects), cx);
-        }
-    }
-}
-
-/// The confirm before a Claude to Codex transfer: the transcript it would import (its
-/// file, when it was written and the first line the user typed), on an urgent button,
-/// since the import can't be undone (React's copy, without its mid-turn note).
-pub(crate) fn transfer_confirm(worktree: &str, p: &TransferPreview) -> ConfirmOptions {
-    ConfirmOptions::new(
-        format!("Transfer {worktree} to Codex?"),
-        format!(
-            "Codex will import this Claude session and it cannot be undone:\n\u{2022} {} \
-             (modified {})\n\u{201c}{}\u{201d}\n\nIf this isn't the session you expect, cancel \
-             and check the worktree first.",
-            p.filename, p.mtime, p.first_user_line
-        ),
-        "Transfer to Codex",
-    )
-    .danger()
-}
-
-/// The project menu's "Remove project…" confirm (`Rail.tsx`).
-/// The confirm before a session kill: React's copy, with an urgent confirm button.
-pub(crate) fn kill_confirm(kill: SessionKill) -> ConfirmOptions {
-    let c = kill.copy();
-    ConfirmOptions::new(c.title, c.message, c.confirm_label).danger()
-}
-
-pub fn remove_confirm(key: &str) -> ConfirmOptions {
-    ConfirmOptions::new(
-        format!("Remove {key}?"),
-        "It is removed from Keitora's registry only. Files on disk are not touched.",
-        "Remove",
-    )
-    .danger()
 }
 
 macro_rules! on_select_lane {
@@ -2134,7 +1157,9 @@ impl Render for RailView {
         // A keyboard drag ends once its grip loses the keyboard (a click elsewhere in the
         // window); a focus change redraws the window, so this sees it.
         if let Some(key) = self
-            .store
+            .model
+            .read(cx)
+            .store()
             .drag()
             .filter(|d| d.keyboard)
             .map(|d| d.key.clone())
@@ -2155,15 +1180,17 @@ impl Render for RailView {
             self,
             window,
             cx,
-            |v| v.store.drag().is_some_and(|d| !d.keyboard),
+            |v, cx| v.model.read(cx).store().drag().is_some_and(|d| !d.keyboard),
             Self::cancel_drag,
         );
-        self.clamp_scroll();
+        self.clamp_scroll(cx);
         self.pin_headers(cx);
         // Uncached only when a reused view would drop its nodes (`crate::a11y::uncached`).
         let a11y = crate::a11y::uncached(window, cx);
         let groups: Vec<_> = self
-            .store
+            .model
+            .read(cx)
+            .store()
             .props()
             .iter()
             .filter_map(|p| {
@@ -2185,22 +1212,27 @@ impl Render for RailView {
                 .py(px(4.))
                 .text_size(px(11.5))
                 .text_color(hsla(t.tx3))
-                .child(if self.loaded {
+                .child(if self.model.read(cx).is_loaded() {
                     "No projects"
                 } else {
                     "Loading…"
                 })
         });
         let hints = self.hint == HintState::Visible;
-        let line = self.store.drop_line().map(|top| drop_line(top, t));
+        let line = self
+            .model
+            .read(cx)
+            .store()
+            .drop_line()
+            .map(|top| drop_line(top, t));
         if a11y && !self.a11y_was_active {
-            self.store.clear_announcement();
+            self.with_store(|s| s.clear_announcement(), cx);
         }
         self.a11y_was_active = a11y;
         // The reorder announcements (`RailProjects.tsx`'s dnd-kit live region): one polite
         // live node, named by the latest message, out of sight. The rail root is never
         // cached, so the node is in every frame's tree.
-        let announcer = self.store.announcement().map(|m| {
+        let announcer = self.model.read(cx).store().announcement().map(|m| {
             div()
                 .id(ids::RAIL_ANNOUNCER)
                 .role(Role::Status)
@@ -2216,12 +1248,12 @@ impl Render for RailView {
             .relative()
             .flex()
             .flex_col()
-            .gap(px(self.store.metrics().group_gap))
+            .gap(px(self.model.read(cx).store().metrics().group_gap))
             // The cards' bounds as laid out this frame: what the drag tracks against.
             .on_children_prepainted(move |bounds, _, cx| {
-                let _ = rail.update(cx, |r, _| {
-                    let n = r.store.props().len().min(bounds.len());
-                    r.record_layout(&bounds[..n]);
+                let _ = rail.update(cx, |r, cx| {
+                    let n = r.model.read(cx).store().props().len().min(bounds.len());
+                    r.record_layout(&bounds[..n], cx);
                 });
             })
             .children(groups)
@@ -2238,7 +1270,7 @@ impl Render for RailView {
                 this.modifiers_changed(&e.modifiers, cx)
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                if e.keystroke.key == "escape" && this.store.drag().is_some() {
+                if e.keystroke.key == "escape" && this.model.read(cx).store().drag().is_some() {
                     cx.stop_propagation();
                     this.cancel_drag(window, cx);
                     return;
@@ -2404,7 +1436,9 @@ fn top_row(
                         .cursor_pointer()
                         .hover(|s| s.bg(hsla(t.bg3)).text_color(hsla(t.tx1)))
                         .tooltip(|w, cx| Tooltip::new("Add project").build(w, cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.add_project(cx)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.model.update(cx, |m, cx| m.add_project(cx))
+                        }))
                         .child("+")
                         .test_support(),
                     add,
@@ -2640,7 +1674,9 @@ fn daemon(
                         .text_size(px(11.))
                         .cursor_pointer()
                         .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
-                        .on_click(on_rail(rail, |r, cx| r.refresh_daemon(cx)))
+                        .on_click(on_rail(rail, |r, cx| {
+                            r.model.update(cx, |m, cx| m.refresh_daemon(cx))
+                        }))
                         .child(status_dot(t.offline, false))
                         .child(div().min_w_0().text_color(hsla(t.busy)).child(label))
                         .test_support(),
@@ -2665,7 +1701,9 @@ fn daemon(
                                     .aria_label(name)
                                     .rounded(px(6.))
                                     .when(enabled, |d| {
-                                        d.on_click(on_rail(rail, |r, cx| r.restart_daemon(cx)))
+                                        d.on_click(on_rail(rail, |r, cx| {
+                                            r.model.update(cx, |m, cx| m.restart_daemon(false, cx))
+                                        }))
                                     })
                                     .child(dock_button(name, enabled, t))
                                     .a11y_disabled(!enabled)
@@ -2997,23 +2035,3 @@ impl Render for RailDock {
 
 #[cfg(test)]
 mod tests;
-
-/// Tell the pane overlay store how a session launch went: one started (or was terminated)
-/// forgets its last failed launch; a failed one keeps it for the pane's spawn-failed screen.
-fn apply_launch(effect: LaunchEffect, cx: &mut gpui_kit::App) {
-    let Some(store) = crate::pane_overlay_store::store_opt(cx) else {
-        return;
-    };
-    match effect {
-        LaunchEffect::Clear { key } => store.update(cx, |s, cx| s.launch_started(&key, cx)),
-        LaunchEffect::Failed {
-            key,
-            cli,
-            message,
-            fresh,
-        } => {
-            let f = LaunchFailure::new(cli, message, false, fresh);
-            store.update(cx, |s, cx| s.launch_failed(&key, f, cx));
-        }
-    }
-}

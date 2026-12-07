@@ -1187,14 +1187,15 @@ mod tests {
     }
 
     #[test]
-    fn refused_cards_are_invalid_everywhere_but_open() {
+    fn refused_cards_are_invalid_everywhere_the_store_refuses() {
         let mut s = drag_board();
-        // Reserved on main: every worktree refuses it (main included); Open releases.
+        // Reserved on main: every other worktree refuses it; main (busy) takes it as the
+        // store would (a no-op re-apply); Open releases.
         s.begin_drag(2).unwrap();
-        assert!(s
-            .rows()
-            .iter()
-            .all(|r| r.decision == Some(Decision::Invalid)));
+        let d = |s: &BoardStore, k: &str| s.row(k).unwrap().decision;
+        assert_eq!(d(&s, "main"), Some(Decision::Queue));
+        assert_eq!(d(&s, "alpha"), Some(Decision::Invalid));
+        assert_eq!(d(&s, "bravo"), Some(Decision::Invalid));
         assert_eq!(s.open_lane().unwrap().decision, Some(Decision::Release));
         // Active, and blocked.
         for id in [3, 4] {

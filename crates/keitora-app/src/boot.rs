@@ -28,6 +28,7 @@ use keitora_updater::install::{DryRun, InstallerRunner, Pending, SpawnDetached};
 use crate::config::{AppConfig, UpdaterChoice, ViewChoice};
 use crate::focus::metrics::MetricsSource;
 use crate::focus::{FocusOptions, View};
+use crate::model::AppModel;
 use crate::rail::{GpuiTimer, RailOptions};
 use crate::startup_phases::{stamp, Stamped};
 use crate::updates::Pick;
@@ -63,6 +64,8 @@ pub enum TickPolicy {
 /// What a scripted run is handed once the window is open.
 pub struct ScenarioCtx {
     pub window: AnyWindowHandle,
+    /// The App model every view follows.
+    pub model: Entity<AppModel>,
     pub rail: Entity<RailView>,
     /// The focus view's shell; `None` for the rail alone.
     pub shell: Option<Entity<FocusShell>>,
@@ -715,9 +718,12 @@ pub fn run_app(
             // The seed (open groups, lane numbers) lands in the store before the view.
             let overlay_clock = Arc::clone(&clock);
             let store = rail_opts.store(clock);
+            // The App model, before any window content: every view follows it.
+            let model = cx.new(|cx| AppModel::new(rail_keitora, store, &rail_opts, cx));
+            let rail_model = model.clone();
             let new_rail = move |window: &mut gpui_kit::Window, cx: &mut App| {
                 cx.new(|cx| {
-                    let mut rail = RailView::new(rail_keitora, store, rail_opts, cx);
+                    let mut rail = RailView::new(rail_model, cx);
                     // A screenshot's window is never shown, so it never becomes active
                     // (which would release a `--hints` hint); it takes no input either.
                     if !offscreen {
@@ -791,6 +797,7 @@ pub fn run_app(
                         .as_ref()
                         .is_some_and(|h| h.cli_notice)
                         .then(|| keitora_live::cli_notice::for_this_app(&settings));
+                    let shell_model = model.clone();
                     gpui_kit::open_window(
                         window_options(&config, offscreen, measured, restore, cx),
                         cx,
@@ -806,7 +813,9 @@ pub fn run_app(
                                 update_store.update(cx, |u, cx| u.set_restarts_terminals(cx));
                             }
                             pane_overlay_store::init(overlay_keitora, overlay_clock, cx);
-                            let shell = cx.new(|cx| FocusShell::new(rail, focus_opts, window, cx));
+                            let shell = cx.new(|cx| {
+                                FocusShell::new(shell_model, rail, focus_opts, window, cx)
+                            });
                             if let Some(notice) = cli_notice.flatten() {
                                 show_cli_notice(notice, cx);
                             }
@@ -849,12 +858,12 @@ pub fn run_app(
             };
             // Attention goes to the OS, with clicks back to this window's rail.
             if features.os_notifications {
-                shell::notify::handle_clicks(handle, rail.clone(), cx);
+                shell::notify::handle_clicks(handle, model.clone(), cx);
             }
             // The taskbar badge counts the worktrees needing input (on the user's own home,
             // their own Keitora's badge already does).
             if features.badge && taskbar_badge {
-                let count = rail.read(cx).store().badge();
+                let count = model.read(cx).store().badge();
                 let _ = handle.update(cx, |_, window, cx| shell::badge::enable(window, count, cx));
             }
             // The move runs once the window can ask its questions.
@@ -892,6 +901,7 @@ pub fn run_app(
                 s.start(
                     ScenarioCtx {
                         window: handle,
+                        model,
                         rail,
                         shell,
                         demo: perf_mock,

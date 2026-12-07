@@ -88,7 +88,8 @@ pub struct RealCli {
 }
 
 fn runnable(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n == "herdr") && keitora_tasks::is_executable_file(path)
+    path.file_name().is_some_and(|n| n == "herdr")
+        && keitora_core::run::tools::is_executable_file(path)
 }
 
 /// The program to run: the old server's own, while it is there, else a `herdr` on `path`.

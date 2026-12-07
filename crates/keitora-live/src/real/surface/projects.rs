@@ -13,18 +13,25 @@ use crate::real::{active_config, failed, map_one, map_overview, map_rows, Exec, 
 use crate::setup;
 impl keitora_surfaces::Projects for Exec {
     fn list_projects(&self) -> BackendFuture<Vec<ProjectSummary>> {
-        self.job(|s| Ok(map_rows(projects::project_summaries(&s.load()?))))
+        self.job(|s| {
+            Ok(map_rows(projects::project_summaries(
+                &s.load()?,
+                s.view.roots(),
+            )))
+        })
     }
 
     fn current_project(&self) -> BackendFuture<Option<ProjectSummary>> {
-        self.job(|s| Ok(registry::active_summary(&s.load()?).and_then(|p| map_one(&p))))
+        self.job(|s| {
+            Ok(registry::active_summary(&s.load()?, s.view.roots()).and_then(|p| map_one(&p)))
+        })
     }
 
     fn projects_overview(&self) -> BackendFuture<Vec<ProjectOverview>> {
         self.job(|s| {
             let user = s.load()?;
             Ok(
-                projects::project_overviews(&*s.session_source(&user), &user)
+                projects::project_overviews(&*s.session_source(&user), &user, s.view.roots())
                     .into_iter()
                     .filter_map(map_overview)
                     .collect(),
@@ -56,7 +63,7 @@ impl keitora_surfaces::Projects for Exec {
             let user = s.load()?;
             // The projects the rail can see (one whose config won't load isn't listed);
             // any others keep their place after these.
-            let shown = projects::project_summaries(&user);
+            let shown = projects::project_summaries(&user, s.view.roots());
             let have: Vec<String> = shown.into_iter().map(|p| p.name).collect();
             if let Some(why) = rules::reorder_refusal(&order, &have) {
                 return Err(BackendError::Invalid(why));
@@ -98,7 +105,9 @@ impl keitora_surfaces::Projects for Exec {
         self.job(move |s| {
             let user = s.load()?;
             State::require(&user, &key)?;
-            let was_active = user.active.as_deref() == Some(key.as_str());
+            if let Some(why) = rules::remove_project_refusal(&key, user.active.as_deref()) {
+                return Err(BackendError::Invalid(why));
+            }
             // Read before it goes: recovery names sessions by resolved name.
             let resolved = user
                 .projects
@@ -108,7 +117,7 @@ impl keitora_surfaces::Projects for Exec {
             let registry = s.registry_for_write()?;
             poller.own_write(s, || {
                 #[allow(clippy::disallowed_methods)] // through registry_for_write
-                registry::remove_project_at(registry, &key).map_err(failed)
+                registry::remove_project_at(registry, &key, s.view.roots()).map_err(failed)
             })?;
             if let (Some(se), Some(resolved)) = (&s.sessions, &resolved) {
                 se.cancel_project(resolved);
@@ -118,9 +127,6 @@ impl keitora_surfaces::Projects for Exec {
                 Some(se) => se.release_project(s, &key),
                 None => Ok(()),
             };
-            if was_active {
-                registry::emit_project_reseed(s);
-            }
             registry::emit_projects_reordered(s);
             // And a full refresh: the project's lanes leave the overview and the sessions.
             s.send(keitora_surfaces::Event::ProjectsChanged);

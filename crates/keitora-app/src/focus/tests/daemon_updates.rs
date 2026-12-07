@@ -15,7 +15,7 @@ use keitora_surfaces::{CliKind, DaemonRecovery, RecoveryPhase, CLI_KINDS};
 
 use super::*;
 use crate::dialog::agent_update::{AgentUpdate, STARTING, UPDATING};
-use crate::rail::{RESTARTED, RESTART_SLOW};
+use crate::model::{RESTARTED, RESTART_SLOW};
 use crate::settings::daemon::{confirm_stop_line, RESTART, RESTARTING};
 use crate::state_file::AUTO_CHECK_KEY;
 
@@ -87,7 +87,7 @@ impl Rig {
     }
 
     fn watched(&self, cx: &mut TestAppContext) -> bool {
-        cx.read(|cx| self.rail.read(cx).restart_watched())
+        cx.read(|cx| self.model.read(cx).restart_watched())
     }
 
     fn agent_dialog(&self, cx: &mut TestAppContext) -> Option<Entity<AgentUpdate>> {
@@ -248,7 +248,7 @@ fn a_refused_or_cancelled_restart_is_not_watched(cx: &mut TestAppContext) {
 #[gpui::test]
 fn stop_asks_inline_then_shuts_down(cx: &mut TestAppContext) {
     let r = open_drawer(cx, StateFile::memory());
-    let sessions = cx.read(|cx| r.rail.read(cx).store().daemon().unwrap().session_count);
+    let sessions = cx.read(|cx| r.model.read(cx).store().daemon().unwrap().session_count);
     r.click(cx, ids::SETTINGS_DAEMON_STOP);
     assert!(r.shows(cx, &confirm_stop_line(sessions)));
     r.click(cx, ids::SETTINGS_DAEMON_STOP_CANCEL);

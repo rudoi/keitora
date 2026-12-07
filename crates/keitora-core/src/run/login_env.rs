@@ -1,13 +1,13 @@
 //! The user's login shell, and the `PATH` it sets up. An app opened from the Dock gets a
-//! short `PATH`, so a Mac server takes the login shell's: asked once, off the main thread,
-//! and only for so long.
+//! short `PATH`, so a Mac server and the run's tool discovery take the login shell's: asked
+//! once, off the main thread, and only for so long.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::server::platform::mac_rules::{is_executable, is_shell_path};
+use super::tools::is_executable_file;
 
 /// How long the login shell may take to say its `PATH`.
 pub const PROBE_LIMIT: Duration = Duration::from_secs(3);
@@ -15,18 +15,36 @@ pub const PROBE_LIMIT: Duration = Duration::from_secs(3);
 pub const OUTPUT_MAX: usize = 1024 * 1024;
 /// The last choice of shell.
 const LAST_SHELL: &str = "/bin/zsh";
-/// Where a Mac's tools usually are, for when the login shell can't be asked.
-const USUAL_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 /// The marks the shell prints around its `PATH`, so anything its startup files print is
 /// told apart from it.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, unix))]
 const BEGIN: &str = "__KEITORA_PATH_BEGIN__";
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, unix))]
 const END: &str = "__KEITORA_PATH_END__";
+
+/// Whether `s` is an absolute Unix path with no `.` or `..` part and no control character.
+pub fn is_plain_abs(s: &str) -> bool {
+    s.starts_with('/')
+        && !s.split('/').any(|part| part == "." || part == "..")
+        && !s.chars().any(char::is_control)
+}
+
+/// Whether `p`, judged on its text, can be a pane's shell: a plain absolute path with no
+/// `'` (the config quotes it in them), and not a shell that only refuses a login.
+pub fn is_shell_path(p: &OsStr) -> bool {
+    p.to_str().is_some_and(|s| {
+        let name = s.rsplit('/').next().unwrap_or_default();
+        is_plain_abs(s)
+            && !s.contains('\'')
+            && !name.is_empty()
+            && name != "false"
+            && name != "nologin"
+    })
+}
 
 /// Whether `shell` can be the panes' shell: its text ([`is_shell_path`]), and it can be run.
 pub fn usable(shell: &Path) -> bool {
-    is_shell_path(shell.as_os_str()) && is_executable(shell)
+    is_shell_path(shell.as_os_str()) && is_executable_file(shell)
 }
 
 /// The panes' shell: the account's own, then `SHELL`, then `/bin/zsh`; the first that is
@@ -44,8 +62,26 @@ pub fn login_shell(
         .ok_or_else(|| "no shell on this machine can run in a terminal".to_string())
 }
 
+/// The login shell a run asks for its `PATH` ([`login_shell`]: `account`, then the `SHELL`
+/// in `pairs`, then zsh; the first [`usable`] one) and `pairs` with `SHELL` set to it: the
+/// environment the shell is asked with, and the one a Mac server starts from.
+pub fn login_shell_env(
+    account: Option<PathBuf>,
+    pairs: &[(OsString, OsString)],
+) -> Result<(PathBuf, Vec<(OsString, OsString)>), String> {
+    let shell_var = pairs
+        .iter()
+        .find(|(k, _)| k == "SHELL")
+        .map(|(_, v)| v.as_os_str());
+    let shell = login_shell(account, shell_var, usable)?;
+    let mut vars = pairs.to_vec();
+    vars.retain(|(k, _)| k != "SHELL");
+    vars.push(("SHELL".into(), shell.clone().into_os_string()));
+    Ok((shell, vars))
+}
+
 /// The shell of this user's account.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn account_shell() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut buf = vec![0 as libc::c_char; 16 * 1024];
@@ -54,7 +90,8 @@ pub fn account_shell() -> Option<PathBuf> {
         unsafe { std::mem::zeroed() }
     };
     let mut found: *mut libc::passwd = std::ptr::null_mut();
-    let uid = crate::server::mac::process::my_uid();
+    // SAFETY: takes nothing and can't fail.
+    let uid = unsafe { libc::geteuid() };
     // SAFETY: valid out-pointers and a buffer as long as the call is told.
     let r = unsafe { libc::getpwuid_r(uid, &mut entry, buf.as_mut_ptr(), buf.len(), &mut found) };
     if r != 0 || found.is_null() || entry.pw_shell.is_null() {
@@ -66,7 +103,7 @@ pub fn account_shell() -> Option<PathBuf> {
 }
 
 /// What is between the marks in `out`, trimmed; `None` when it isn't there, whole.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, unix))]
 fn marked(out: &[u8]) -> Option<&[u8]> {
     let find = |hay: &[u8], what: &str| hay.windows(what.len()).position(|w| w == what.as_bytes());
     let at = find(out, BEGIN)? + BEGIN.len();
@@ -76,7 +113,7 @@ fn marked(out: &[u8]) -> Option<&[u8]> {
 
 /// The `PATH` the login shell `shell` sets up, asked with the environment `env` less its
 /// `HERDR_*` and `KEITORA_*` variables, within `limit`.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn shell_path(
     shell: &Path,
     limit: Duration,
@@ -209,7 +246,9 @@ impl LoginPath {
                         target: "keitora::server",
                         "the login shell's PATH is not known ({why}); using the app's own"
                     );
-                    joined(&[own, OsStr::new(&USUAL_DIRS.join(":"))])
+                    // Where a Mac's tools usually are, for when the login shell can't be asked.
+                    let usual = keitora_tasks::USUAL_TOOL_DIRS.join(":");
+                    joined(&[own, OsStr::new(&usual)])
                 }
             }
         })
@@ -270,6 +309,25 @@ mod tests {
             "/bin/zsh"
         );
         assert!(pick(Some("/a/fish"), None, &[]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_asked_environment_names_the_chosen_shell_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let account = tmp.path().join("fish");
+        std::fs::write(&account, "").unwrap();
+        std::fs::set_permissions(&account, PermissionsExt::from_mode(0o755)).unwrap();
+        let pairs: Vec<(OsString, OsString)> = vec![
+            ("SHELL".into(), "/no/such/shell".into()),
+            ("PATH".into(), "/t/bin".into()),
+        ];
+        let (shell, vars) = login_shell_env(Some(account.clone()), &pairs).unwrap();
+        assert_eq!(shell, account);
+        let shells: Vec<_> = vars.iter().filter(|(k, _)| k == "SHELL").collect();
+        assert_eq!(shells, [&("SHELL".into(), account.into_os_string())]);
+        assert!(vars.contains(&("PATH".into(), "/t/bin".into())));
     }
 
     #[test]

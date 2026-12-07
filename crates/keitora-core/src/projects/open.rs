@@ -12,30 +12,19 @@ use std::process::Command;
 
 use keitora_tasks::{ProjectConfig, UserConfig};
 
-/// Start a new shell window whose working directory is the worktree's root.
-pub fn open_worktree_shell(project: &str, worktree: &str) -> Result<(), String> {
-    let dir = resolve_worktree_dir(project, worktree)?;
-    spawn_shell(&dir).map_err(|e| format!("Could not start a shell: {e}"))
-}
-
-/// The root folder of `worktree` in the project registered as `project`, which must
-/// exist.
-pub fn resolve_worktree_dir(project: &str, worktree: &str) -> Result<PathBuf, String> {
-    let user = UserConfig::load().map_err(|e| e.to_string())?;
-    resolve_worktree_dir_in(&user, project, worktree)
-}
-
-/// [`resolve_worktree_dir`] against an already-loaded registry `user`.
+/// The folder of `worktree` in registered `project` of the registry `user`, its `~` paths
+/// under `roots`; `Err` when either is unknown or the folder is not there.
 pub fn resolve_worktree_dir_in(
     user: &UserConfig,
     project: &str,
     worktree: &str,
+    roots: &keitora_tasks::PathRoots,
 ) -> Result<PathBuf, String> {
     let pref = user
         .projects
         .get(project)
         .ok_or_else(|| format!("Project {project} is not registered"))?;
-    let config = keitora_tasks::effective_config(pref).map_err(|e| e.to_string())?;
+    let config = keitora_tasks::effective_config(pref, roots).map_err(|e| e.to_string())?;
     let dir = configured_worktree_path(&config, worktree)?;
     if !dir.is_dir() {
         return Err(format!("{} is not a folder", dir.display()));
@@ -75,11 +64,6 @@ pub fn configured_worktree_path(config: &ProjectConfig, worktree: &str) -> Resul
         return Err(format!("Worktree {worktree} is not configured"));
     }
     Ok(config.worktree_path(worktree))
-}
-
-/// Start a shell window rooted at `dir`.
-fn spawn_shell(dir: &Path) -> std::io::Result<()> {
-    spawn_shell_with(dir, &[], &[])
 }
 
 /// Start a shell window rooted at `dir`, with `envs` added to its environment and the
@@ -230,6 +214,7 @@ mod tests {
 
     #[test]
     fn resolution_uses_the_given_registry() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("proj");
@@ -237,13 +222,14 @@ mod tests {
         let mut user = keitora_tasks::UserConfig::default();
         user.register("key", root.clone());
         assert_eq!(
-            std::fs::canonicalize(resolve_worktree_dir_in(&user, "key", "proj").unwrap()).unwrap(),
+            std::fs::canonicalize(resolve_worktree_dir_in(&user, "key", "proj", &roots).unwrap())
+                .unwrap(),
             std::fs::canonicalize(&root).unwrap()
         );
         assert_eq!(
-            resolve_worktree_dir_in(&user, "other", "proj").unwrap_err(),
+            resolve_worktree_dir_in(&user, "other", "proj", &roots).unwrap_err(),
             "Project other is not registered"
         );
-        assert!(resolve_worktree_dir_in(&user, "key", "bravo").is_err());
+        assert!(resolve_worktree_dir_in(&user, "key", "bravo", &roots).is_err());
     }
 }

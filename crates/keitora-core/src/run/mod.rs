@@ -14,8 +14,10 @@ mod env;
 pub mod env_names;
 mod guard;
 mod layout;
+pub mod login_env;
 mod resolve;
 mod server;
+pub mod tools;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,7 @@ pub use guard::{real_homes, refuse_real_homes, Guard};
 pub use layout::{DataLayout, SERVER_DIR};
 pub use resolve::{resolve, resolve_with};
 pub use server::{ServerLife, ServerSettings};
+pub use tools::ToolEnv;
 
 /// One value, resolved once in `main`, that every path, home, server name and knob comes from.
 #[derive(Clone, Debug, Default)]
@@ -54,6 +57,15 @@ impl RunSettings {
             knobs: Knobs::from_env(&|k| env.get(k)),
             app_version: "",
         }
+    }
+
+    /// Where this run finds its tools ([`ToolEnv`]): its children's environment and its
+    /// user's profile. `None` for a run without homes. Each call builds a new value with its
+    /// own login-shell answer, so a run builds it once (its home's host) and shares clones.
+    pub fn tool_env(&self) -> Option<ToolEnv> {
+        self.homes
+            .as_ref()
+            .map(|h| ToolEnv::new(&self.spawn_env, &h.user))
     }
 }
 
@@ -105,6 +117,17 @@ impl Homes {
         self.keitora_home.join("status.db")
     }
 
+    /// The roots project resolution expands `~` under: this run's Keitora home, config
+    /// home and user profile, so a file-less project's `~/.keitora/<name>` lands in this
+    /// run's Keitora home.
+    pub fn path_roots(&self) -> keitora_tasks::PathRoots {
+        keitora_tasks::PathRoots::new(
+            self.keitora_home.clone(),
+            self.config_home.clone(),
+            self.user.home.clone(),
+        )
+    }
+
     /// Whether the data folder was given (a flag, `--home` or its environment variable)
     /// rather than defaulted.
     pub fn data_dir_is_explicit(&self) -> bool {
@@ -135,7 +158,7 @@ impl UserDirs {
 
     /// Antigravity's state folder under the profile.
     pub fn agy_state_dir(&self) -> PathBuf {
-        keitora_tasks::agy_state_dir(&self.home)
+        tools::agy_state_dir(&self.home)
     }
 }
 

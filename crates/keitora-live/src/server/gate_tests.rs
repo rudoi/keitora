@@ -1,17 +1,18 @@
 use super::*;
 use crate::server::live_fakes::{FakeLive, LANE, MARKED, PID, START};
+use crate::server::platform::WindowsRules;
 
 /// One way to spoil a healthy machine.
 type Spoil = Box<dyn Fn(&mut FakeLive)>;
 
 fn refused(f: &FakeLive) -> String {
-    lane_gate(f, Path::new(LANE)).expect_err("refused")
+    lane_gate(&WindowsRules, f, Path::new(LANE)).expect_err("refused")
 }
 
 #[test]
 fn a_healthy_server_with_panes_elsewhere_passes_with_its_count() {
     let f = FakeLive::healthy();
-    let facts = lane_gate(&f, Path::new(LANE)).unwrap();
+    let facts = lane_gate(&WindowsRules, &f, Path::new(LANE)).unwrap();
     assert_eq!(facts.pane_count, 2);
     assert_eq!(facts.server.as_ref().map(|s| s.pid), Some(PID));
     assert_eq!(facts.server.as_ref().map(|s| s.protocol), Some(22));
@@ -188,7 +189,9 @@ fn the_gate_reads_a_leftover_marker_with_no_pipe_as_no_server() {
         assert_eq!(live_server(&f), Ok(None), "{what}");
         assert!(old_herdr_is_down(&f), "{what}");
         assert_eq!(
-            lane_gate(&f, Path::new(LANE)).unwrap().server,
+            lane_gate(&WindowsRules, &f, Path::new(LANE))
+                .unwrap()
+                .server,
             None,
             "{what}"
         );
@@ -230,7 +233,7 @@ fn a_status_socket_spelled_differently_still_matches() {
     let mut f = FakeLive::healthy();
     f.status.as_mut().unwrap().socket =
         Some(r"\\?\c:/users/x/.keitora/herdr/config/herdr/herdr.sock\".into());
-    assert!(lane_gate(&f, Path::new(LANE)).is_ok());
+    assert!(lane_gate(&WindowsRules, &f, Path::new(LANE)).is_ok());
 }
 
 #[test]
@@ -266,7 +269,7 @@ fn a_pane_list_that_isnt_plainly_clear_is_refused() {
     f.unresolvable.push(LANE.into());
     cases.push(("a lane that can't be resolved".into(), f));
     for (what, f) in cases {
-        let r = lane_gate(&f, Path::new(LANE));
+        let r = lane_gate(&WindowsRules, &f, Path::new(LANE));
         assert!(r.is_err(), "{what} passed: {r:?}");
     }
 }
@@ -276,7 +279,7 @@ fn no_live_server_reads_as_none_with_no_call_but_the_gate_refuses_while_herdr_ru
     let mut f = FakeLive::healthy();
     (f.api, f.client) = (None, None);
     assert_eq!(live_server(&f), Ok(None));
-    assert!(lane_gate(&f, Path::new(LANE)).is_err());
+    assert!(lane_gate(&WindowsRules, &f, Path::new(LANE)).is_err());
     assert_eq!(f.calls(), 0);
 }
 
@@ -302,7 +305,10 @@ fn a_live_herdr_that_reads_as_down_while_herdr_runs_is_refused_with_no_call() {
     for (what, spoil) in down {
         let mut f = FakeLive::healthy();
         spoil(&mut f);
-        assert!(lane_gate(&f, Path::new(LANE)).is_err(), "{what}");
+        assert!(
+            lane_gate(&WindowsRules, &f, Path::new(LANE)).is_err(),
+            "{what}"
+        );
         assert_eq!(f.calls(), 0, "{what}");
     }
 }
@@ -311,7 +317,7 @@ fn a_live_herdr_that_reads_as_down_while_herdr_runs_is_refused_with_no_call() {
 fn a_running_server_with_no_panes_is_clear() {
     let mut f = FakeLive::healthy();
     f.panes = Ok((0, Vec::new()));
-    let facts = lane_gate(&f, Path::new(LANE)).unwrap();
+    let facts = lane_gate(&WindowsRules, &f, Path::new(LANE)).unwrap();
     assert_eq!(facts.pane_count, 0);
     assert_eq!(facts.server.as_ref().map(|s| s.pid), Some(PID));
 }
@@ -336,7 +342,7 @@ fn a_stock_herdr_in_another_home_is_ignored() {
     let mut f = FakeLive::stopped();
     f.processes.push(other_home_herdr());
     assert!(old_herdr_is_down(&f));
-    let facts = lane_gate(&f, Path::new(LANE)).unwrap();
+    let facts = lane_gate(&WindowsRules, &f, Path::new(LANE)).unwrap();
     assert_eq!((facts.server, facts.pane_count), (None, 0));
     assert_eq!(f.calls(), 0);
 }
@@ -347,7 +353,7 @@ fn a_stock_herdr_in_another_home_does_not_hide_a_running_old_herdr() {
     f.processes.push(other_home_herdr());
     assert!(!old_herdr_is_down(&f));
     // The five steps run: a pane elsewhere passes with the count ...
-    let facts = lane_gate(&f, Path::new(LANE)).unwrap();
+    let facts = lane_gate(&WindowsRules, &f, Path::new(LANE)).unwrap();
     assert_eq!(facts.server.map(|s| s.pid), Some(PID));
     assert_eq!(f.calls(), 2);
     // ... and a pane in the worktree refuses.
@@ -361,7 +367,7 @@ fn a_marker_naming_a_live_stock_herdr_is_not_down_even_with_its_pipe_gone() {
     f.pipe = PipeProbe::Absent;
     f.client = None;
     assert!(!old_herdr_is_down(&f));
-    assert!(lane_gate(&f, Path::new(LANE)).is_err());
+    assert!(lane_gate(&WindowsRules, &f, Path::new(LANE)).is_err());
     assert_eq!(f.calls(), 0);
 }
 
@@ -370,7 +376,7 @@ fn the_client_marker_alone_naming_a_live_herdr_is_not_down() {
     let mut f = FakeLive::healthy();
     (f.api, f.pipe) = (None, PipeProbe::Absent);
     assert!(!old_herdr_is_down(&f));
-    assert!(lane_gate(&f, Path::new(LANE)).is_err());
+    assert!(lane_gate(&WindowsRules, &f, Path::new(LANE)).is_err());
     assert_eq!(f.calls(), 0);
 }
 
@@ -380,7 +386,10 @@ fn a_pipe_that_is_there_or_unprobeable_is_not_down() {
         let mut f = FakeLive::stopped();
         f.pipe = pipe;
         assert!(!old_herdr_is_down(&f), "{pipe:?}");
-        assert!(lane_gate(&f, Path::new(LANE)).is_err(), "{pipe:?}");
+        assert!(
+            lane_gate(&WindowsRules, &f, Path::new(LANE)).is_err(),
+            "{pipe:?}"
+        );
         assert_eq!(f.calls(), 0, "{pipe:?}");
     }
 }
@@ -428,7 +437,8 @@ fn a_provably_down_old_herdr_leaves_the_lane_clear_with_no_call() {
         let mut f = FakeLive::healthy();
         f.pipe = PipeProbe::Absent;
         spoil(&mut f);
-        let facts = lane_gate(&f, Path::new(LANE)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let facts =
+            lane_gate(&WindowsRules, &f, Path::new(LANE)).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!((facts.server, facts.pane_count), (None, 0), "{what}");
         assert_eq!(f.calls(), 0, "{what}");
     }
@@ -458,11 +468,11 @@ fn a_running_old_herdr_with_a_pane_in_or_above_the_worktree_refuses() {
     f.panes = Err("unparsable".into());
     cases.push(("unparsable", f));
     for (what, f) in cases {
-        let r = lane_gate(&f, Path::new(LANE));
+        let r = lane_gate(&WindowsRules, &f, Path::new(LANE));
         assert!(r.is_err(), "{what} passed: {r:?}");
     }
     let f = FakeLive::healthy();
-    let facts = lane_gate(&f, Path::new(LANE)).unwrap();
+    let facts = lane_gate(&WindowsRules, &f, Path::new(LANE)).unwrap();
     assert_eq!(facts.pane_count, 2);
     assert_eq!(facts.server.map(|s| s.pid), Some(PID));
 }
@@ -477,7 +487,7 @@ mod peers {
     const LANE: &str = "/r/proj-wt/main";
 
     fn gate(f: &FakePeers) -> Result<LaneFacts, String> {
-        lane_gate(f, Path::new(LANE))
+        lane_gate(&MacRules, f, Path::new(LANE))
     }
 
     fn proc(f: &mut FakePeers) -> &mut ProcessFacts {

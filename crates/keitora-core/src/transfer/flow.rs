@@ -545,7 +545,8 @@ mod tests {
         }
 
         fn config(&self) -> ProjectConfig {
-            resolve_project(&self.user(), "proj-a").unwrap()
+            let roots = keitora_tasks::PathRoots::for_test(&self.tmp.path().join("roots"));
+            resolve_project(&self.user(), "proj-a", &roots).unwrap()
         }
 
         fn worktree(&self) -> String {

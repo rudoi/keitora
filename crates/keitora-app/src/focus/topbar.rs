@@ -11,60 +11,13 @@ use gpui_kit::{
     Image, ImageFormat, IntoElement, ObjectFit, Role, SharedString, TestSupportExt, Window,
 };
 
-use crate::rail::attention::ShellView;
+pub use crate::model::{View, VIEWS};
 
 use crate::ids;
 use crate::theme::{hsla, RailTheme};
 
 /// The TopBar's height (`.topbar`).
 pub const TOPBAR_HEIGHT: f32 = 36.0;
-
-/// The views the switch offers, in order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum View {
-    Board = 0,
-    Focus = 1,
-    Grid = 2,
-}
-
-/// Every view, in the switch's order (each at its [`View::index`]).
-pub const VIEWS: [View; 3] = [View::Board, View::Focus, View::Grid];
-
-impl View {
-    /// Its place in [`VIEWS`].
-    pub fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// The view as the attention rules see it.
-impl From<View> for ShellView {
-    fn from(v: View) -> Self {
-        match v {
-            View::Board => ShellView::Board,
-            View::Focus => ShellView::Focus,
-            View::Grid => ShellView::Grid,
-        }
-    }
-}
-
-impl View {
-    pub fn label(self) -> &'static str {
-        match self {
-            View::Board => "Board",
-            View::Focus => "Focus",
-            View::Grid => "Grid",
-        }
-    }
-
-    pub fn key(self) -> &'static str {
-        match self {
-            View::Board => "board",
-            View::Focus => "focus",
-            View::Grid => "grid",
-        }
-    }
-}
 
 /// What a click on a live view button does.
 pub type OnView = Rc<dyn Fn(View, &mut Window, &mut gpui_kit::App)>;

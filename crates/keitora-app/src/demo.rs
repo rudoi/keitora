@@ -293,17 +293,17 @@ fn seed_overlay(demo: Demo, mock: &DemoWorld) {
 /// The pane overlay demos' acts: show the lane, re-read activity, start the transfer.
 fn act_overlay(demo: Demo, shell: &Entity<FocusShell>, cx: &mut App) {
     use DemoVariant::*;
-    let rail = shell.read(cx).rail().clone();
+    let model = shell.read(cx).model().clone();
     let lane = match demo.variant {
         Drive | DriveDeciding | DrivePaused | DriveEscalated | Stack => Some("alpha"),
         UpdateRestart => Some("bravo"),
         _ => None,
     };
-    rail.update(cx, |r, cx| {
+    model.update(cx, |m, cx| {
         // The paused flag lives on the activity row, which only the poll reads.
-        r.poll_activity_now(cx);
+        m.read_activity(cx);
         if let Some(lane) = lane {
-            r.select_lane("my-game", lane, cx);
+            m.select_lane("my-game", lane, cx);
         }
     });
     let begin = match demo.variant {

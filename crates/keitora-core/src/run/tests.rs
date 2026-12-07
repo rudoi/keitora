@@ -666,6 +666,26 @@ fn an_armed_guard_accepts_a_home_root_in_the_temp_dir() {
 }
 
 #[test]
+fn the_path_roots_are_the_homes_keitora_config_and_profile_folders() {
+    let temp = tempfile::TempDir::new().expect("a temp dir");
+    let a = RunArgs {
+        home_root: Some(temp.path().to_path_buf()),
+        ..args()
+    };
+    let h = homes_of(resolve(&a, &ProcessEnv::of(Vec::new())).expect("a temp root"));
+    let roots = h.path_roots();
+    assert_eq!(roots.keitora_home(), h.keitora_home);
+    assert_eq!(roots.config_home(), h.config_home);
+    assert_eq!(roots.user_profile(), h.user.home);
+    assert_eq!(roots.registry_path(), h.registry());
+    assert_eq!(roots.status_db(), h.status_db());
+    assert_eq!(
+        roots.expand_tilde("~/.keitora/proj"),
+        temp.path().join("home").join("proj")
+    );
+}
+
+#[test]
 fn a_disarmed_guard_accepts_real_homes() {
     let a = RunArgs {
         installed: true,

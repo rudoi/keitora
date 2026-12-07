@@ -9,13 +9,12 @@
 
 use std::path::{Path, PathBuf};
 // Only the `#[cfg(test)]` git helpers spawn `git` directly; production code goes
-// through `crate::config::git_command()`.
+// through `crate::spawn::git_command()`.
 #[cfg(test)]
 use std::process::Command;
 
 use crate::config::{
-    canonical_key, classify_worktree, effective_config, git_user_slug, ProjectConfig, UserConfig,
-    WorktreeEntry,
+    canonical_key, classify_worktree, git_user_slug, ProjectConfig, UserConfig, WorktreeEntry,
 };
 use crate::model::{ResolvedWorktree, WorktreeCandidate};
 use crate::{Error, Result};
@@ -74,7 +73,7 @@ pub fn discover_worktrees(
     project_root: &Path,
     tracked: &[String],
 ) -> Result<Vec<WorktreeCandidate>> {
-    let out = crate::config::git_command()
+    let out = crate::spawn::git_command()
         .args(["worktree", "list", "--porcelain"])
         .current_dir(project_root)
         .output()
@@ -135,7 +134,7 @@ fn set_worktrees_in(
         .project_ref_by_root(project_root)
         .map(|pref| match &pref.worktrees {
             Some(list) => Ok(list.clone()),
-            None => crate::config::effective_config(pref).map(|pc| pc.worktree_entries()),
+            None => crate::config::effective_worktree_entries(pref),
         });
     match registered {
         Some(before) => {
@@ -149,7 +148,7 @@ fn set_worktrees_in(
             project_root.display()
         ))),
         None => {
-            let before = ProjectConfig::load(project_root)
+            let before = ProjectConfig::load_raw(project_root)
                 .map(|pc| pc.worktree_entries())
                 .map(names)
                 .unwrap_or_default();
@@ -282,7 +281,7 @@ fn create_worktree_in(
             .map_err(|e| Error::Config(format!("creating {}: {e}", parent.display())))?;
 
         // 6. Create the worktree + branch off the resolved base branch.
-        let out = crate::config::git_command()
+        let out = crate::spawn::git_command()
             .arg("-C")
             .arg(&pc.root)
             .args(["worktree", "add", "-b", &branch])
@@ -416,11 +415,11 @@ fn persist_repaired_worktrees(
 fn effective_entries_for(registry: &Path, project_root: &Path) -> Result<Vec<WorktreeEntry>> {
     let user = UserConfig::load_from(registry).map_err(|e| Error::Config(e.to_string()))?;
     if let Some(pref) = user.project_ref_by_root(project_root) {
-        let pc = effective_config(pref).map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(pc.worktree_entries());
+        return crate::config::effective_worktree_entries(pref)
+            .map_err(|e| Error::Config(e.to_string()));
     }
     // Unregistered: load the committed file directly (no registry override).
-    let pc = ProjectConfig::load(project_root).map_err(|e| Error::Config(e.to_string()))?;
+    let pc = ProjectConfig::load_raw(project_root).map_err(|e| Error::Config(e.to_string()))?;
     Ok(pc.worktree_entries())
 }
 
@@ -453,7 +452,7 @@ fn is_project_worktree(project_root: &Path, candidate: &Path) -> Result<bool> {
 /// ref resolves). A git invocation failure (not just a non-existent ref) is a
 /// hard error, mirroring the rest of this module.
 fn git_ref_exists(root: &Path, refname: &str) -> Result<bool> {
-    let out = crate::config::git_command()
+    let out = crate::spawn::git_command()
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--verify", "--quiet", refname])
@@ -519,7 +518,7 @@ fn resolve_base_branch(pc: &ProjectConfig) -> Result<String> {
 /// short name (e.g. `main`). Returns `Ok(None)` when no such symref exists
 /// (local-only repo, or `origin/HEAD` never set) — a non-fatal miss.
 fn git_origin_head(root: &Path) -> Result<Option<String>> {
-    let out = crate::config::git_command()
+    let out = crate::spawn::git_command()
         .arg("-C")
         .arg(root)
         .args([
@@ -715,6 +714,7 @@ detached
     /// be exercised.
     fn temp_repo(with_main: bool) -> (TempDir, PathBuf, ProjectConfig) {
         let (tmp, base, root) = init_repo(with_main);
+        let roots = crate::PathRoots::for_test(&base.join("roots"));
 
         // worktrees_dir points at an absolute temp path outside the repo.
         let wt_dir = base.join("worktrees");
@@ -727,7 +727,7 @@ detached
         );
         std::fs::write(root.join("keitora.toml"), toml).unwrap();
 
-        let pc = ProjectConfig::load(&root).unwrap();
+        let pc = ProjectConfig::load(&root, &roots).unwrap();
         (tmp, root, pc)
     }
 
@@ -763,9 +763,10 @@ detached
             Some(wt_dir.to_string_lossy().into_owned());
         reg.save_to(&reg_path).unwrap();
 
-        // Resolve `pc` exactly as `resolve_active()` would for the active project:
-        // a file-less registered project → `effective_config` (scaffold + overrides).
-        let pc = effective_config(reg.projects.get("repo").unwrap()).unwrap();
+        // Resolve `pc` as the app resolves a registered project: a file-less one →
+        // `effective_config` (scaffold + overrides).
+        let roots = crate::TempRoots::new();
+        let pc = crate::effective_config(reg.projects.get("repo").unwrap(), &roots).unwrap();
 
         let rw = create_worktree(&reg_path, &pc, "feature-x").unwrap();
 

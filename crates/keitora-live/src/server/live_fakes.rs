@@ -307,12 +307,13 @@ impl LiveReads for Unread {
 mod tests {
     use super::*;
     use crate::server::gate::{autorun_clear, lane_gate};
+    use crate::server::platform::WindowsRules;
 
     #[test]
     fn no_live_panes_passes_every_lane_s_gate() {
         let live = FakeLive::with_panes(Vec::new());
         assert!(autorun_clear(&live).is_ok());
-        let facts = lane_gate(&live, Path::new(r"D:\repos\proj")).unwrap();
+        let facts = lane_gate(&WindowsRules, &live, Path::new(r"D:\repos\proj")).unwrap();
         assert_eq!(facts.pane_count, 0);
         assert_eq!(facts.server.map(|s| s.pid), Some(PID));
     }

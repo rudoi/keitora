@@ -3,8 +3,8 @@
 //! `recently cleared (n)` group, and `copy as JSON`, which copies what
 //! `keitora status --json` prints.
 //!
-//! It reads the rail's store (the shell's one health source) and follows it on
-//! [`RailEvent::Health`], building the grouped rows' text once per change; every 30 s
+//! It reads the App model's store (the shell's one health source) and follows the model's
+//! health slice, building the grouped rows' text once per change; every 30 s
 //! while the drawer is open (and something is listed) it re-renders so the ages move on
 //! their own.
 
@@ -28,7 +28,7 @@ use crate::assets::MONO_FONT;
 use crate::dialog::frame::{on, Button, Tone};
 use crate::ids;
 use crate::local_time::local_offset_min_at;
-use crate::rail::{RailEvent, RailView};
+use crate::model::{AppModel, ModelEvent};
 use crate::theme::{hsla, RailTheme};
 use crate::toast::{self, Toast};
 
@@ -36,7 +36,7 @@ use crate::toast::{self, Toast};
 pub const AGE_TICK: Duration = Duration::from_secs(30);
 
 pub struct HealthSection {
-    rail: WeakEntity<RailView>,
+    model: WeakEntity<AppModel>,
     findings: Vec<HealthFinding>,
     /// The active findings' groups and the cleared ones', built from `findings`.
     active: Vec<ProjectRows>,
@@ -80,9 +80,9 @@ struct ProjectRows {
 }
 
 impl HealthSection {
-    pub fn new(rail: &Entity<RailView>, cx: &mut Context<Self>) -> Self {
-        let sub = cx.subscribe(rail, |s, _, ev: &RailEvent, cx| {
-            if *ev == RailEvent::Health {
+    pub fn new(model: &Entity<AppModel>, cx: &mut Context<Self>) -> Self {
+        let sub = cx.subscribe(model, |s, _, ev: &ModelEvent, cx| {
+            if matches!(ev, ModelEvent::Changed { slices, .. } if slices.health) {
                 s.reread(cx);
                 cx.notify();
             }
@@ -95,7 +95,7 @@ impl HealthSection {
             }
         });
         let mut s = HealthSection {
-            rail: rail.downgrade(),
+            model: model.downgrade(),
             findings: Vec::new(),
             active: Vec::new(),
             cleared: Vec::new(),
@@ -115,10 +115,10 @@ impl HealthSection {
 
     /// Take the store's findings and clock again, and build their rows.
     fn reread(&mut self, cx: &mut Context<Self>) {
-        let Some(rail) = self.rail.upgrade() else {
+        let Some(model) = self.model.upgrade() else {
             return;
         };
-        let store = rail.read(cx).store();
+        let store = model.read(cx).store();
         self.findings = store.health().to_vec();
         self.now = store.now_ms();
         let off: Offset = local_offset_min_at;
@@ -137,8 +137,8 @@ impl HealthSection {
         if self.findings.is_empty() {
             return;
         }
-        if let Some(rail) = self.rail.upgrade() {
-            self.now = rail.read(cx).store().now_ms();
+        if let Some(model) = self.model.upgrade() {
+            self.now = model.read(cx).store().now_ms();
         }
         cx.notify();
     }

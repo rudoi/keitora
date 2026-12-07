@@ -161,7 +161,7 @@ fn a_user_save_and_skip_permissions_reach_the_registry() {
 
 #[test]
 fn a_commit_rewrites_its_file_and_keeps_its_comments() {
-    let (_th, b) = test_backend(&World::standard(), None);
+    let (th, b) = test_backend(&World::standard(), None);
     let root = block_on(b.get_settings()).unwrap().project.root;
     let file = Path::new(&root).join("keitora.toml");
     let text = std::fs::read_to_string(&file).unwrap();
@@ -172,7 +172,7 @@ fn a_commit_rewrites_its_file_and_keeps_its_comments() {
     block_on(b.commit_settings_to_project()).unwrap();
     let after = std::fs::read_to_string(&file).unwrap();
     assert!(after.starts_with("# kept\n"), "{after}");
-    let back = keitora_tasks::ProjectConfig::load(Path::new(&root)).unwrap();
+    let back = keitora_tasks::ProjectConfig::load(Path::new(&root), &th.path_roots()).unwrap();
     assert_eq!(back.tasks.archive_days, 5, "the effective value, committed");
 }
 
@@ -225,7 +225,7 @@ fn a_registry_this_build_would_lose_a_key_of_is_never_written() {
 #[test]
 fn a_commit_creates_a_shareable_file_for_a_project_without_one() {
     let _env = keitora_tasks::test_env::EnvOverride::isolated();
-    let (_th, b) = test_backend(&World::standard(), None);
+    let (th, b) = test_backend(&World::standard(), None);
     let root = block_on(b.get_settings()).unwrap().project.root;
     let file = Path::new(&root).join("keitora.toml");
     std::fs::remove_file(&file).unwrap();
@@ -236,7 +236,7 @@ fn a_commit_creates_a_shareable_file_for_a_project_without_one() {
         "the scaffold's own task DB: {text}"
     );
     assert!(
-        keitora_tasks::ProjectConfig::load(Path::new(&root)).is_ok(),
+        keitora_tasks::ProjectConfig::load(Path::new(&root), &th.path_roots()).is_ok(),
         "{text}"
     );
 }

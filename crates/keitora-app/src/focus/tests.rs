@@ -37,6 +37,7 @@ use super::pane::{PaneObserver, TerminalPane};
 use super::probe::{eligible_lanes, open_load_panes, typing_start, TypingProbe, Wake};
 use super::{FocusOptions, FocusShell, Terminals, HUD_TIME, MAX_PANES};
 use crate::ids;
+use crate::model::AppModel;
 use crate::rail::{RailOptions, RailView};
 use crate::state_file::tests::TempDir;
 use crate::state_file::StateFile;
@@ -57,6 +58,7 @@ struct Rig {
     handle: AnyWindowHandle,
     shell: Entity<FocusShell>,
     rail: Entity<RailView>,
+    model: Entity<AppModel>,
     mock: Demo,
     /// The mock's timer: delayed backend calls finish when it advances, and its script
     /// driver steps on it.
@@ -130,6 +132,10 @@ fn open_terminals_sized(
     let terminals = terminals(&term);
     let clip = TempDir::new("clip");
     let clip_dir = clip.0.join("clip");
+    let model =
+        cx.update(|cx| cx.new(|cx| AppModel::new(rail_keitora, opts.store(clock), &opts, cx)));
+    let rail_model = model.clone();
+    let shell_model = model.clone();
     let (handle, shell) = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
@@ -142,8 +148,7 @@ fn open_terminals_sized(
             cx,
             |window, cx| {
                 let rail = cx.new(|cx| {
-                    let store = opts.store(clock);
-                    let mut rail = RailView::new(rail_keitora, store, opts, cx);
+                    let mut rail = RailView::new(rail_model, cx);
                     rail.attach(window, cx);
                     rail
                 });
@@ -165,7 +170,7 @@ fn open_terminals_sized(
                 crate::toast::host(window, cx);
                 crate::updates::init(updater, cx);
                 crate::pane_overlay_store::init(overlay_keitora, overlay_clock, cx);
-                cx.new(|cx| FocusShell::new(rail, focus, window, cx))
+                cx.new(|cx| FocusShell::new(shell_model, rail, focus, window, cx))
             },
         )
         .unwrap()
@@ -179,6 +184,7 @@ fn open_terminals_sized(
         handle,
         shell,
         rail,
+        model,
         mock,
         timer,
         term,
@@ -475,7 +481,8 @@ fn a_lane_shown_under_an_open_dialog_leaves_it_the_keyboard(cx: &mut TestAppCont
     r.settle(cx);
     assert!(r.exists(cx, ids::CONFIRM_OK));
     // An attention toast's click (or any backend event) shows another lane meanwhile.
-    r.rail.update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
+    r.model
+        .update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
     r.settle(cx);
     assert_eq!(r.visible_lane(cx).as_deref(), Some(ALPHA));
     let pane = r.read_pane(cx, |p| p.focus_handle().clone());
@@ -525,7 +532,7 @@ fn a_fifth_lane_closes_the_least_recently_used_and_the_mock_reattaches(cx: &mut 
     assert_eq!(cx.read(|cx| r.shell.read(cx).lanes()).len(), MAX_PANES);
     // A lane of another project: the rail switches project, then shows it.
     cx.update(|cx| {
-        r.rail
+        r.model
             .update(cx, |v, cx| v.select_lane("shared-tools", "main", cx))
     });
     cx.run_until_parked();
@@ -541,7 +548,7 @@ fn a_fifth_lane_closes_the_least_recently_used_and_the_mock_reattaches(cx: &mut 
 
     // Back to main: the mock kept its output, so the pane says it reattached.
     cx.update(|cx| {
-        r.rail
+        r.model
             .update(cx, |v, cx| v.select_lane("my-game", "main", cx))
     });
     cx.run_until_parked();
@@ -1312,7 +1319,7 @@ fn an_evicted_panes_requests_no_longer_reach_the_shell(cx: &mut TestAppContext) 
         r.click(cx, ids::lane("my-game", lane));
     }
     cx.update(|cx| {
-        r.rail
+        r.model
             .update(cx, |v, cx| v.select_lane("shared-tools", "main", cx))
     });
     cx.run_until_parked();
@@ -1365,7 +1372,7 @@ fn rail_updates_never_re_render_the_cached_pane(cx: &mut TestAppContext) {
     // Open and close groups, and let the mock world tick: the rail re-renders, the
     // terminal (same bounds, not notified) does not.
     for key in ["proj", "shared-tools", "proj"] {
-        cx.update(|cx| r.rail.update(cx, |v, cx| v.toggle_group(key, cx)));
+        cx.update(|cx| r.model.update(cx, |v, cx| v.toggle_group(key, cx)));
         r.frame(cx);
     }
     for _ in 0..3 {
@@ -2367,9 +2374,9 @@ fn eligible_lanes_filters_terminated_and_typed(cx: &mut TestAppContext) {
     assert!(!keys.contains(&MAIN.to_string()), "{keys:?}");
     assert_eq!(keys[..2], [ALPHA.to_string(), "my-game/bravo".to_string()]);
     // No terminated or missing lane is offered.
-    let rail = r.rail.clone();
+    let model = r.model.clone();
     let (terminated, offered_terminated) = cx.read(|cx| {
-        let props = rail.read(cx).store().props().to_vec();
+        let props = model.read(cx).store().props().to_vec();
         let terminated: Vec<String> = props
             .iter()
             .flat_map(|p| {
@@ -2386,7 +2393,7 @@ fn eligible_lanes_filters_terminated_and_typed(cx: &mut TestAppContext) {
     });
     assert!(!offered_terminated, "{terminated:?} in {keys:?}");
     // The pure filter, with nothing shown, offers the shown lane too.
-    let all = cx.read(|cx| super::probe::eligible_in(rail.read(cx).store().props(), None));
+    let all = cx.read(|cx| super::probe::eligible_in(model.read(cx).store().props(), None));
     assert_eq!(all.len(), lanes.len() + 1);
 }
 
@@ -3148,7 +3155,7 @@ impl Rig {
         };
         for state in steps {
             let key = cx
-                .read(|cx| self.rail.read(cx).store().active_key())
+                .read(|cx| self.model.read(cx).store().active_key())
                 .expect("an active project");
             self.mock.set_session(&key, worktree, *state).unwrap();
             cx.run_until_parked();
@@ -3171,7 +3178,7 @@ impl Rig {
     /// The active group's lanes that show attention, as derived.
     fn active_attention(&self, cx: &mut TestAppContext) -> usize {
         cx.read(|cx| {
-            self.rail
+            self.model
                 .read(cx)
                 .store()
                 .props()
@@ -3244,7 +3251,7 @@ fn clicking_an_attention_toast_jumps_to_its_worktree(cx: &mut TestAppContext) {
     r.set_attention(cx, "bravo", Some(Waiting));
     r.click(cx, ids::TOAST_ATTENTION_BODY);
     assert_eq!(r.attention_toast(cx), None);
-    assert_eq!(cx.read(|cx| r.shell.read(cx).view()), super::View::Focus);
+    assert_eq!(cx.read(|cx| r.shell.read(cx).view(cx)), super::View::Focus);
     assert_eq!(r.visible_lane(cx).as_deref(), Some("my-game/bravo"));
     // Nothing switched project.
     assert!(!r
@@ -3267,6 +3274,8 @@ fn a_cold_switch_seeds_attention_silently(cx: &mut TestAppContext) {
     let (key, lane) = cx.read(|cx| {
         let rail = r.rail.read(cx);
         let g = rail
+            .model()
+            .read(cx)
             .store()
             .props()
             .iter()
@@ -3275,10 +3284,10 @@ fn a_cold_switch_seeds_attention_silently(cx: &mut TestAppContext) {
             .expect("a project with attention");
         (g.key.clone(), g.lanes[0].name.clone())
     });
-    r.rail.update(cx, |v, cx| v.select_lane(&key, &lane, cx));
+    r.model.update(cx, |v, cx| v.select_lane(&key, &lane, cx));
     // Tick only until the switch lands: later ticks finish real turns, which are news.
     for _ in 0..8 {
-        if cx.read(|cx| r.rail.read(cx).store().is_here(&key)) {
+        if cx.read(|cx| r.model.read(cx).store().is_here(&key)) {
             break;
         }
         r.mock.tick();
@@ -3287,7 +3296,7 @@ fn a_cold_switch_seeds_attention_silently(cx: &mut TestAppContext) {
     r.frame(cx);
     assert!(r.mock.active_ready());
     let resolved = cx.read(|cx| {
-        r.rail
+        r.model
             .read(cx)
             .store()
             .active_resolved()
@@ -3399,7 +3408,10 @@ fn the_grid_shows_every_available_lane_two_to_a_row(cx: &mut TestAppContext) {
 fn an_odd_last_pane_sits_alone_in_the_left_cell(cx: &mut TestAppContext) {
     // `proj` has three available worktrees; its `charlie` is missing and gets no cell.
     let r = open(cx, "normal");
-    cx.update(|cx| r.rail.update(cx, |v, cx| v.select_lane("proj", "main", cx)));
+    cx.update(|cx| {
+        r.model
+            .update(cx, |v, cx| v.select_lane("proj", "main", cx))
+    });
     cx.run_until_parked();
     r.settle(cx);
     r.click(cx, ids::view_button("grid"));
@@ -3499,12 +3511,12 @@ fn entering_the_grid_closes_only_panes_it_does_not_show(cx: &mut TestAppContext)
         ("shared-tools", "alpha"),
         ("other-proj", "main"),
     ] {
-        cx.update(|cx| r.rail.update(cx, |v, cx| v.select_lane(key, wt, cx)));
+        cx.update(|cx| r.model.update(cx, |v, cx| v.select_lane(key, wt, cx)));
         cx.run_until_parked();
         r.settle(cx);
     }
     cx.update(|cx| {
-        r.rail
+        r.model
             .update(cx, |v, cx| v.select_lane("my-game", "main", cx))
     });
     cx.run_until_parked();
@@ -3620,7 +3632,7 @@ fn closing_the_diff_gives_the_keyboard_back_to_the_grid_pane_that_had_it(cx: &mu
 
 impl Rig {
     fn store_badge(&self, cx: &mut TestAppContext) -> usize {
-        cx.read(|cx| self.rail.read(cx).store().badge())
+        cx.read(|cx| self.model.read(cx).store().badge())
     }
 
     fn lane_attention(
@@ -3629,7 +3641,7 @@ impl Rig {
         worktree: &str,
     ) -> Option<keitora_surfaces::AttentionKind> {
         cx.read(|cx| {
-            self.rail
+            self.model
                 .read(cx)
                 .store()
                 .props()

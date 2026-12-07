@@ -339,35 +339,6 @@ impl HerdrTarget {
 
 // ---- binary discovery -------------------------------------------------------
 
-/// The leading `major.minor.patch` of a release dir name (`v` prefix ignored).
-pub fn parse_release_version(name: &str) -> Option<(u64, u64, u64)> {
-    let name = name.strip_prefix('v').unwrap_or(name);
-    let mut parts = name.split('.');
-    let mut next = |last: bool| -> Option<u64> {
-        let part = parts.next()?;
-        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-        if digits.is_empty() || (!last && digits.len() != part.len()) {
-            return None;
-        }
-        digits.parse().ok()
-    };
-    let major = next(false)?;
-    let minor = next(false)?;
-    let patch = next(true)?;
-    Some((major, minor, patch))
-}
-
-/// Release dir names, newest first: by numeric version (unparsable last), then
-/// by name descending.
-pub fn release_order(mut names: Vec<String>) -> Vec<String> {
-    names.sort_by(|a, b| {
-        parse_release_version(b)
-            .cmp(&parse_release_version(a))
-            .then_with(|| b.cmp(a))
-    });
-    names
-}
-
 /// What [`discover_exe`] looks at, injectable for tests.
 pub struct DiscoveryInputs<'a> {
     /// `KEITORA_HERDR_BIN`.
@@ -402,13 +373,8 @@ impl DiscoveryInputs<'static> {
         Self {
             env_override: lookup(vars, HERDR_BIN_ENV).map(PathBuf::from),
             path: lookup(vars, "PATH").map(OsStr::to_os_string),
-            releases_root: lookup_profile(vars).map(|p| {
-                PathBuf::from(p)
-                    .join(".herdr")
-                    .join("packages")
-                    .join("standalone")
-                    .join("releases")
-            }),
+            releases_root: lookup_profile(vars)
+                .map(|p| keitora_core::deps::releases::herdr_releases_dir_with_home(Path::new(p))),
             is_file: &real_is_file,
             list_dir: &real_list_dir,
         }
@@ -437,7 +403,10 @@ pub fn discover_exe(inputs: &DiscoveryInputs<'_>) -> Option<PathBuf> {
         }
     }
     let root = inputs.releases_root.as_ref()?;
-    release_order((inputs.list_dir)(root))
+    // Newest version first (unparsable names last).
+    let mut names = (inputs.list_dir)(root);
+    keitora_core::deps::releases::sort_versions_desc(&mut names);
+    names
         .into_iter()
         .map(|name| root.join(name).join(HERDR_EXE_NAME))
         .find(|cand| (inputs.is_file)(cand))
@@ -1064,34 +1033,6 @@ pub(crate) mod tests {
         assert!(is_under("c:/tmp/poc", r"C:\Tmp\Poc\"));
         assert!(!is_under(r"C:\Tmp\poc-other", r"C:\Tmp\poc"));
         assert!(is_under(r"C:\anything", r"C:\"));
-    }
-
-    #[test]
-    fn version_parse_and_release_order() {
-        assert_eq!(
-            parse_release_version("0.9.5-x86_64-pc-windows-msvc"),
-            Some((0, 9, 5))
-        );
-        assert_eq!(parse_release_version("v1.2.3"), Some((1, 2, 3)));
-        assert_eq!(parse_release_version("1.2"), None);
-        assert_eq!(parse_release_version("1a.2.3"), None);
-        let order = release_order(vec![
-            "0.9.5-x86_64-pc-windows-msvc".into(),
-            "junk".into(),
-            "0.10.0-x86_64-pc-windows-msvc".into(),
-            "0.9.10-x86_64-pc-windows-msvc".into(),
-            "v0.9.5-aarch64".into(),
-        ]);
-        assert_eq!(
-            order,
-            vec![
-                "0.10.0-x86_64-pc-windows-msvc",
-                "0.9.10-x86_64-pc-windows-msvc",
-                "v0.9.5-aarch64",
-                "0.9.5-x86_64-pc-windows-msvc",
-                "junk",
-            ]
-        );
     }
 
     fn discover_with(

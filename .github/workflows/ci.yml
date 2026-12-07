@@ -43,7 +43,8 @@ jobs:
       - run: cargo fmt --all --check
 
   # The Rust gate that runs on every PR. Linux only: it is the cheap (1x minutes), fast runner and
-  # catches compile and logic regressions continuously. The Windows and macOS suites are expensive
+  # catches compile and logic regressions continuously. The session lifecycle runs here too, over
+  # the fake host (FakeHost) with the platform rules passed in. The Windows and macOS suites are expensive
   # and slow, so they do NOT run on every PR — they run on demand via the native-tests workflow
   # (.github/workflows/native-tests.yml). Run those before a release or when touching
   # platform-specific code (PTY/ConPTY, process spawning, path handling, the perf/screenshot Windows
@@ -57,10 +58,12 @@ jobs:
       # xcb by x11rb; fontconfig (with freetype) is probed by font-kit's sys crates even under clippy.
       # Wayland needs nothing: wayland-sys is built with `dlopen`, so its build script links nothing.
       # The image already has build-essential and pkg-config. No test opens a window: no Xvfb.
+      # zsh: the Unix server tests check panes against /bin/zsh, the macOS default shell.
       - name: Install Linux prerequisites
         run: >-
           sudo apt-get update && sudo apt-get install -y
           libdbus-1-dev libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+          zsh
 
       # The toolchain pinned in rust-toolchain.toml (profile = minimal, rustfmt + clippy).
       - run: rustup toolchain install

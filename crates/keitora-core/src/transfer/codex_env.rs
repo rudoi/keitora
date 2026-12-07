@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 
 pub use crate::agent_updates::version::{
-    base_spawn_path, cached_version_with, invalidate_version, parse_codex_version_output,
-    path_for_exe, probe_cli_version, VersionCache,
+    cached_version_with, invalidate_version, parse_codex_version_output, path_for_exe,
+    probe_cli_version, VersionCache,
 };
 
 /// Where the resolved `codex` executable came from.
@@ -48,9 +48,9 @@ pub struct CodexEnv {
 pub struct CodexEnvProbe<'a> {
     /// `keitora_tasks::resolve_provider_path(Codex, Some(&project), &user)`.
     pub configured: Option<String>,
-    /// Production: `keitora_tasks::discover_cli_cached(Codex)`.
+    /// Production: the run's `ToolEnv::discover_cli_cached(Codex)`.
     pub discover: &'a dyn Fn() -> Option<String>,
-    /// Unix: `keitora_tasks::unix_spawn_path()`; Windows: the process `PATH`.
+    /// Unix: the run's `ToolEnv::unix_spawn_path()`; Windows: its `PATH`.
     pub base_path: Option<String>,
     /// `std::env::var("CODEX_HOME").ok()`.
     pub env_codex_home: Option<String>,
@@ -266,7 +266,7 @@ mod tests {
             cached_version_with(&cache, "/a/codex", None, now, &found).as_deref(),
             Some("0.166.0")
         );
-        let much_later = now + keitora_tasks::DISCOVER_NONE_TTL * 10;
+        let much_later = now + crate::run::tools::DISCOVER_NONE_TTL * 10;
         assert_eq!(
             cached_version_with(&cache, "/a/codex", Some("/p"), much_later, &found).as_deref(),
             Some("0.166.0")
@@ -337,7 +337,7 @@ mod tests {
         );
         assert_eq!(calls.get(), 1, "a recent miss is not re-probed");
         // Past the TTL it is probed again.
-        let later = base + keitora_tasks::DISCOVER_NONE_TTL + Duration::from_secs(1);
+        let later = base + crate::run::tools::DISCOVER_NONE_TTL + Duration::from_secs(1);
         assert_eq!(
             cached_version_with(&cache, "/c/codex", None, later, &found).as_deref(),
             Some("0.166.0")

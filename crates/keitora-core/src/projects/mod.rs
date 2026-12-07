@@ -2,11 +2,11 @@
 //! the cached views of both that the rest of the backend reads.
 //!
 //! - [`summary`]: a registered project as the UI lists it.
-//! - [`worktrees`]: a project's worktree views, discovery, and worktree-list writes.
+//! - [`worktrees`]: a project's worktree views.
 //! - [`overview`]: every project's rail state at once.
 //! - [`registry`]: registry writes (order, active project, onboarding, removal) and change events.
 //! - [`open`]: resolving a worktree's folder and starting a shell there.
-//! - [`stores`]: the cached registry snapshot and shared read-only task-DB handles.
+//! - [`stores`]: shared read-only task-DB handles.
 //!
 //! Session state is not owned here: the views read it through [`SessionSource`], which
 //! the host implements over its session layer.
@@ -23,10 +23,8 @@ pub mod stores;
 pub mod summary;
 pub mod worktrees;
 
-pub use overview::{project_overviews, projects_overview, ProjectOverview};
-pub use summary::{
-    current_project, list_projects, project_summaries, project_summary, ProjectSummary,
-};
+pub use overview::{project_overviews, ProjectOverview};
+pub use summary::{project_summaries, project_summary, ProjectSummary};
 pub use worktrees::{ProjectWorktrees, WorktreeView};
 
 /// What the project views need from the session layer.

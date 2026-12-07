@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{App, Context, Task, Window};
 
 #[cfg(any(test, feature = "screenshot"))]
 use crate::rail::drop::slot_target_y;
@@ -232,12 +232,12 @@ pub fn cancel_orphan_drag<V: 'static>(
     this: &V,
     window: &mut Window,
     cx: &mut Context<V>,
-    ours: fn(&V) -> bool,
+    ours: fn(&V, &App) -> bool,
     cancel: fn(&mut V, &mut Window, &mut Context<V>),
 ) {
-    if ours(this) && !cx.has_active_drag() {
+    if ours(this, cx) && !cx.has_active_drag() {
         cx.defer_in(window, move |this, window, cx| {
-            if ours(this) && !cx.has_active_drag() {
+            if ours(this, cx) && !cx.has_active_drag() {
                 cancel(this, window, cx);
             }
         });

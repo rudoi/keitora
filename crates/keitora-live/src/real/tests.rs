@@ -93,7 +93,7 @@ fn the_live_dirs_come_from_the_settings_not_the_machine() {
     };
     let settings = resolve_with(&args, &|_| None, &OsDirs::default(), &[], Guard::Off).unwrap();
     let homes = settings.homes.as_ref().unwrap();
-    let dirs = LiveDirs::from_settings(homes, &settings.spawn_env);
+    let dirs = LiveDirs::from_settings(homes, &HostEnv::from_settings(&settings));
     assert_eq!(dirs.user_home.as_deref(), Some(homes.user.home.as_path()));
     assert_eq!(
         dirs.codex_home.as_deref(),
@@ -104,20 +104,15 @@ fn the_live_dirs_come_from_the_settings_not_the_machine() {
         Some(homes.user.claude_config.as_os_str())
     );
     assert_eq!(dirs.status_db, Some(homes.status_db()));
-    assert_eq!(
-        dirs.keitora_home.as_deref(),
-        Some(homes.keitora_home.as_path())
-    );
-    assert_eq!(
-        dirs.config_home.as_deref(),
-        Some(homes.config_home.as_path())
-    );
+    let given = dirs.roots.as_ref().unwrap();
+    assert_eq!(given.keitora_home(), homes.keitora_home);
+    assert_eq!(given.config_home(), homes.config_home);
     for p in [
-        dirs.user_home.as_ref(),
-        dirs.codex_home.as_ref(),
-        dirs.status_db.as_ref(),
-        dirs.keitora_home.as_ref(),
-        dirs.config_home.as_ref(),
+        dirs.user_home.as_deref(),
+        dirs.codex_home.as_deref(),
+        dirs.status_db.as_deref(),
+        Some(given.keitora_home()),
+        Some(given.config_home()),
     ] {
         assert!(p.unwrap().starts_with(&root), "{p:?}");
     }
@@ -134,23 +129,113 @@ fn the_live_dirs_come_from_the_settings_not_the_machine() {
     );
 }
 
-/// Only a run told to read the machine asks the login shell; its answer is taken as given.
-#[cfg(not(windows))]
+/// A host on `/usr/bin:/bin` with its user at `/home/u`, asking the login shell through
+/// `tools` when given.
+fn spawn_path_host(tools: Option<keitora_core::run::ToolEnv>) -> HostEnv {
+    HostEnv {
+        spawn: keitora_core::run::SpawnEnv::new(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+        login_shell_path: tools.is_some(),
+        user_home: Some(PathBuf::from("/home/u")),
+        tools,
+        ..HostEnv::for_tests()
+    }
+}
+
+fn leaked_slot() -> &'static keitora_tasks::SpawnPathSlot {
+    Box::leak(Box::new(keitora_tasks::SpawnPathSlot::new()))
+}
+
+fn slot_text(slot: &keitora_tasks::SpawnPathSlot) -> Option<String> {
+    slot.get().map(|p| p.to_string_lossy().into_owned())
+}
+
+const USUAL_THEN_INHERITED: &str =
+    "/opt/homebrew/bin:/usr/local/bin:/home/u/.local/bin:/usr/bin:/bin";
+
+/// A run given its tools asks no login shell, yet `git` still gets the usual folders.
+#[test]
+fn without_login_tools_git_gets_the_usual_folders_at_once() {
+    let slot = leaked_slot();
+    assert!(
+        set_spawn_path(&spawn_path_host(None), slot).is_none(),
+        "nothing asked"
+    );
+    assert_eq!(slot_text(slot).as_deref(), Some(USUAL_THEN_INHERITED));
+}
+
+/// The usual folders are there before the login shell answers, and its `PATH` goes in
+/// front once it does.
+#[test]
+fn the_spawn_path_has_the_usual_folders_before_the_login_shell_answers_then_upgrades() {
+    let (answer, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let tools = keitora_core::run::ToolEnv::from_parts(
+        Some("/usr/bin:/bin".into()),
+        Some(PathBuf::from("/home/u")),
+        None,
+        None,
+        move || {
+            wait.lock().unwrap().recv().ok()?;
+            Some("/login/bin".into())
+        },
+    );
+    let slot = leaked_slot();
+    let asking = set_spawn_path(&spawn_path_host(Some(tools)), slot).expect("asks the shell");
+    assert_eq!(
+        slot_text(slot).as_deref(),
+        Some(USUAL_THEN_INHERITED),
+        "set before the shell answers"
+    );
+    answer.send(()).unwrap();
+    asking.join().unwrap();
+    assert_eq!(
+        slot_text(slot),
+        Some(format!("/login/bin:{USUAL_THEN_INHERITED}")),
+        "upgraded to the login shell's composition"
+    );
+}
+
+/// A failed login shell leaves the usual folders in place, and a second host's base is
+/// ignored: the first home wins.
+#[test]
+fn a_failed_login_shell_keeps_the_base_and_the_first_host_wins() {
+    let tools = keitora_core::run::ToolEnv::from_parts(None, None, None, None, || None);
+    let slot = leaked_slot();
+    set_spawn_path(&spawn_path_host(Some(tools)), slot)
+        .expect("asks the shell")
+        .join()
+        .unwrap();
+    assert_eq!(slot_text(slot).as_deref(), Some(USUAL_THEN_INHERITED));
+    let other = HostEnv {
+        user_home: Some(PathBuf::from("/home/x")),
+        ..spawn_path_host(None)
+    };
+    assert!(set_spawn_path(&other, slot).is_none());
+    assert_eq!(slot_text(slot).as_deref(), Some(USUAL_THEN_INHERITED));
+}
+
+/// Only a run told to read the machine asks the login shell; its answer is searched.
+#[cfg(unix)]
 #[test]
 fn the_login_shell_is_read_only_when_asked() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("keitora");
+    keitora_core::hooks::claude::write_executable(&bin, "");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let spawn = keitora_core::run::SpawnEnv::new(Vec::new());
-    let asked = std::cell::Cell::new(false);
-    let look = || {
-        asked.set(true);
-        Some(PathBuf::from("/opt/x/bin/keitora"))
-    };
-    assert_eq!(keitora_on_path_with(&spawn, false, look), None);
-    assert!(!asked.get());
-    assert_eq!(
-        keitora_on_path_with(&spawn, true, look),
-        Some(PathBuf::from("/opt/x/bin/keitora"))
-    );
-    assert!(asked.get());
+    let asked = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&asked);
+    let dir = tmp.path().to_string_lossy().into_owned();
+    let tools = keitora_core::run::ToolEnv::from_parts(None, None, None, None, move || {
+        flag.store(true, Ordering::SeqCst);
+        Some(dir.clone())
+    });
+    assert_eq!(keitora_on_path(&spawn, None), None);
+    assert!(!asked.load(Ordering::SeqCst));
+    assert_eq!(keitora_on_path(&spawn, Some(&tools)), Some(bin));
+    assert!(asked.load(Ordering::SeqCst));
 }
 
 #[cfg(unix)]
@@ -170,7 +255,7 @@ fn without_the_login_shell_only_the_given_path_is_searched() {
     let found = |dirs: &[&PathBuf]| {
         let path = std::env::join_paths(dirs).unwrap();
         let spawn = keitora_core::run::SpawnEnv::new(vec![("PATH".into(), path)]);
-        keitora_on_path_with(&spawn, false, || panic!("the login shell was read"))
+        keitora_on_path(&spawn, None)
     };
     assert_eq!(found(&[&inert, &exec]), Some(exec.join("keitora")));
     assert_eq!(found(&[&inert]), None);
@@ -179,8 +264,9 @@ fn without_the_login_shell_only_the_given_path_is_searched() {
 /// A pane's `KEITORA_BIN` is the registry's CLI, else the one found on `PATH`, else unset.
 #[test]
 fn a_pane_carries_the_cli_it_resolved() {
+    let roots = keitora_tasks::TempRoots::new();
     let bin_of = |user: &UserConfig, dirs: &LiveDirs| {
-        real_pane_vars(user, dirs)
+        real_pane_vars(user, dirs, &roots)
             .into_iter()
             .find(|(k, _)| *k == "KEITORA_BIN")
             .map(|(_, v)| PathBuf::from(v))
@@ -221,7 +307,6 @@ fn a_test_home_run_never_reads_the_login_shell() {
 /// The backend's launcher vets a live agent against the terminal server's own forbidden
 /// set: a Claude installed at `~/.claude/local/claude.exe` (where discovery looks) passes,
 /// as the server lets it; one in the run's data folder is refused, as the server refuses it.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn the_live_launcher_takes_a_claude_in_its_own_home_and_never_one_in_the_data_folder() {
     use crate::sessions::launcher::{LiveAgentLauncher, RealCliLauncher};
@@ -251,17 +336,26 @@ fn the_live_launcher_takes_a_claude_in_its_own_home_and_never_one_in_the_data_fo
         .path()
         .join("app")
         .join(keitora_test_home::exe_name("keitora"));
-    let forbidden = live_agent_forbidden_of(&home, Some(&app));
+    let forbidden = live_agent_forbidden_of(
+        &home,
+        crate::sessions::fake::build_rules().flavor(),
+        Some(&app),
+    );
     assert_eq!(
         forbidden,
         crate::server::agent::live_agent_forbidden(
+            crate::sessions::fake::build_rules().flavor(),
             &data,
             keitora_core::herdr_bundle::bundled_or_pinned(None, Some(&app)).as_deref(),
             app.parent(),
             Some(&user),
         )
     );
-    let l = RealCliLauncher::new(Arc::new(|_| None), forbidden);
+    let l = RealCliLauncher::new(
+        Arc::new(|_| None),
+        forbidden,
+        crate::sessions::fake::build_rules().flavor(),
+    );
     let lane = crate::sessions::LiveLane {
         key: "proj".into(),
         worktree: "alpha".into(),
@@ -374,7 +468,6 @@ const RECOVERY_STEP: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// [`real`]'s backend on a fake server, its Test home dir, the server, and the memory
 /// headroom its recovery reads.
-#[cfg(any(windows, target_os = "macos"))]
 struct OnHost {
     backend: Arc<Live>,
     tmp: HomeDir,
@@ -383,7 +476,6 @@ struct OnHost {
 }
 
 /// A backend on a server, and its Test home dir.
-#[cfg(any(windows, target_os = "macos"))]
 fn real_on_host(world: &World) -> (Arc<Live>, HomeDir) {
     let on = on_host(world, |_| {});
     (on.backend, on.tmp)
@@ -391,7 +483,6 @@ fn real_on_host(world: &World) -> (Arc<Live>, HomeDir) {
 
 /// A backend on a fake server, `before` run on the Test home before the backend starts.
 /// Returned once the server's start and its recovery have settled.
-#[cfg(any(windows, target_os = "macos"))]
 fn on_host(world: &World, before: impl FnOnce(&TestHome)) -> OnHost {
     let tmp = tempfile::TempDir::new().unwrap();
     let sb = TestHome::create(&tmp.path().join("sb"), world).unwrap();
@@ -617,12 +708,12 @@ fn th_of(tmp: &tempfile::TempDir) -> TestHome {
     TestHome::open(&tmp.path().join("sb")).unwrap()
 }
 
-keitora_surfaces::sessions_contract!(real, launches: #[cfg(any(windows, target_os = "macos"))]);
+keitora_surfaces::sessions_contract!(real);
 keitora_surfaces::tasks_contract!(real);
 keitora_surfaces::projects_contract!(real);
 keitora_surfaces::diff_contract!(real);
 keitora_surfaces::settings_contract!(real);
-keitora_surfaces::agent_updates_contract!(real, launches: #[cfg(any(windows, target_os = "macos"))]);
+keitora_surfaces::agent_updates_contract!(real);
 keitora_surfaces::perf_contract!(real);
 
 /// The real subject on a server can crash it (so no recovery contract case skips for want
@@ -659,7 +750,6 @@ fn the_real_subject_on_a_server_crashes_it_and_recovers() {
 
 /// The boot episode (here resuming a session left running) has settled once the backend's
 /// `wait_for_sessions` resolves: a launch right after it is admitted.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_launch_right_after_boot_is_admitted() {
     use crate::sessions::{Flag, FlagStore};
@@ -686,7 +776,6 @@ fn a_launch_right_after_boot_is_admitted() {
 }
 
 /// Wait (bounded) until `b`'s recovery snapshot satisfies `pred`.
-#[cfg(any(windows, target_os = "macos"))]
 fn recovery_until(b: &Live, pred: impl Fn(&keitora_surfaces::DaemonRecovery) -> bool) {
     for _ in 0..600 {
         let r = block_on(b.daemon_recovery()).unwrap();
@@ -703,7 +792,6 @@ fn recovery_until(b: &Live, pred: impl Fn(&keitora_surfaces::DaemonRecovery) -> 
 
 /// The real side of recovery's start-fresh case: the fresh resume clears the stored
 /// conversation (never accepted again) and starts a new one.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn recovery_s_start_fresh_clears_the_stored_conversation() {
     use keitora_core::transfer::transcript::{encoded_cwd_dir_name, pick_jsonl};
@@ -748,7 +836,6 @@ fn recovery_s_start_fresh_clears_the_stored_conversation() {
 /// The real side of the fresh-start contract case: a fresh restart clears the stored
 /// conversation (the one the launch started, never accepted again), and the next restart
 /// resumes the conversation the fresh start wrote.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_fresh_restart_clears_the_stored_conversation_and_the_next_resumes_the_new_one() {
     use keitora_core::transfer::transcript::{encoded_cwd_dir_name, pick_jsonl};
@@ -791,7 +878,6 @@ fn a_fresh_restart_clears_the_stored_conversation_and_the_next_resumes_the_new_o
 
 /// A hook rewriting the state a lane already has (a heartbeat) tells nothing, in the
 /// active project or another: the poll stays quiet until something the rail shows changes.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_same_state_hook_write_tells_nothing() {
     let s = real(&World::standard());
@@ -1138,7 +1224,12 @@ fn an_outside_write_before_an_app_write_in_one_tick_is_still_told() {
     let repo = sb.root().join("repos").join("my-game");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     #[allow(clippy::disallowed_methods)]
-    keitora_core::projects::registry::register_at(&sb.registry(), &repo.to_string_lossy()).unwrap();
+    keitora_core::projects::registry::register_at(
+        &sb.registry(),
+        &repo.to_string_lossy(),
+        &sb.path_roots(),
+    )
+    .unwrap();
     let mut order: Vec<String> = block_on(b.list_projects())
         .unwrap()
         .into_iter()
@@ -1202,7 +1293,12 @@ fn a_project_added_from_the_cli_appears_after_the_next_tick() {
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     // As the keitora CLI registers a project, into the Test home's own registry.
     #[allow(clippy::disallowed_methods)]
-    keitora_core::projects::registry::register_at(&sb.registry(), &repo.to_string_lossy()).unwrap();
+    keitora_core::projects::registry::register_at(
+        &sb.registry(),
+        &repo.to_string_lossy(),
+        &sb.path_roots(),
+    )
+    .unwrap();
     b.poll_sessions_once();
     let (told, drives) = projects_told(&mut rx);
     assert_eq!(told, 1);
@@ -1898,7 +1994,8 @@ fn the_main_worktree_diffs_even_when_it_is_not_listed() {
     let (b, _tmp) = concrete();
     let registry = b.registry_path();
     let user = keitora_tasks::UserConfig::load_from(&registry).unwrap();
-    let main = keitora_tasks::effective_config(&user.projects["proj"])
+    let roots = crate::registry_view::roots_beside(&registry);
+    let main = keitora_tasks::effective_config(&user.projects["proj"], &roots)
         .unwrap()
         .main_worktree();
     assert!(crate::diff::target(&user, &b.state.view, "proj", &main).is_ok());
@@ -2085,7 +2182,7 @@ fn real_projects_transcript_dirs_need_no_agents_permission_and_honour_codex_home
     assert_eq!(dirs.codex_home, Some(user.join(".codex")));
     assert_eq!(
         dirs.agy_conversations,
-        Some(keitora_tasks::agy_state_dir(&user).join("conversations"))
+        Some(keitora_core::run::tools::agy_state_dir(&user).join("conversations"))
     );
     let codex = tmp.path().join("codex-elsewhere");
     let env = [("CODEX_HOME".to_string(), codex.clone().into_os_string())];
@@ -2533,6 +2630,8 @@ fn remove_project_writes_the_registry_and_closes_its_sessions() {
     let map = b.session_map().unwrap();
     assert!(map.get("proj", "alpha").is_some());
     host.clear();
+    // The active project can't be removed: switch away first.
+    block_on(b.set_active_project("other-proj")).unwrap();
     block_on(b.remove_project("proj")).unwrap();
     assert!(!registry_of(&th).projects.contains_key("proj"));
     assert!(map.get("proj", "alpha").is_none(), "its session closed");
@@ -2582,27 +2681,32 @@ fn a_settings_save_writes_the_registry() {
 }
 
 /// Removing a project drops only its registry entry: its folder and its `keitora.toml`
-/// stay as they were. It was the active one, so none is active after.
+/// stay as they were, and the active project stays active.
 #[test]
 fn remove_project_drops_the_registry_entry_and_leaves_the_folder() {
     let (th, b) = test_backend(&World::standard(), None);
     assert_eq!(registry_of(&th).active.as_deref(), Some("proj"));
-    let root = keitora_tasks::effective_config(&registry_of(&th).projects["proj"])
-        .unwrap()
-        .root;
+    let root =
+        keitora_tasks::effective_config(&registry_of(&th).projects["other-proj"], &th.path_roots())
+            .unwrap()
+            .root;
     let toml = root.join("keitora.toml");
     let before = std::fs::read(&toml).unwrap();
-    block_on(b.remove_project("proj")).unwrap();
+    block_on(b.remove_project("other-proj")).unwrap();
     let after = registry_of(&th);
-    assert!(!after.projects.contains_key("proj"));
+    assert!(!after.projects.contains_key("other-proj"));
     assert!(root.is_dir(), "the project folder stays");
     assert_eq!(
         std::fs::read(&toml).unwrap(),
         before,
         "its file is untouched"
     );
-    assert_eq!(after.active, None, "the removed project was the active one");
-    assert!(block_on(b.current_project()).unwrap().is_none());
+    assert_eq!(
+        after.active.as_deref(),
+        Some("proj"),
+        "the active one stays"
+    );
+    assert_eq!(block_on(b.current_project()).unwrap().unwrap().name, "proj");
 }
 
 /// A diff base is saved on the worktree's own entry in the Test home's registry; the
@@ -2612,7 +2716,8 @@ fn a_diff_base_is_saved_in_the_test_homes_registry() {
     use keitora_surfaces::diff::DiffBase;
     let (th, b) = test_backend(&World::standard(), None);
     let config = |th: &keitora_test_home::TestHome| {
-        keitora_tasks::effective_config(&registry_of(th).projects["proj"]).unwrap()
+        keitora_tasks::effective_config(&registry_of(th).projects["proj"], &th.path_roots())
+            .unwrap()
     };
     let before = config(&th).worktrees();
     let tip = DiffBase::Ref {
@@ -2816,9 +2921,7 @@ pub(crate) mod flows {
     use crate::flows::drive::{NoPaneReader, PaneReader};
     use crate::flows::fakes::{FakeLauncher, FakePaneControl};
     use crate::flows::FlowParts;
-    #[cfg(any(windows, target_os = "macos"))]
     use crate::sessions::fake::FakeHost;
-    #[cfg(any(windows, target_os = "macos"))]
     use crate::sessions::HostParts;
 
     /// The thread every fake import resolves with.
@@ -2859,7 +2962,7 @@ pub(crate) mod flows {
     pub(crate) fn main_transcript_dir(sb: &TestHome) -> Option<PathBuf> {
         let config = UserConfig::load_from(&sb.registry())
             .unwrap()
-            .project_config_by_name("proj-core")?;
+            .project_config_by_name("proj-core", &sb.path_roots())?;
         let cwd = config.worktree_path("proj");
         Some(
             sb.claude_config()
@@ -2906,9 +3009,14 @@ pub(crate) mod flows {
     }
 
     /// A backend on `f`'s Test home whose flows run on `fakes`, vetting against `f`'s fake;
-    /// with `pane`, its update pane is wired in.
+    /// with `pane`, its update pane is wired in. Its sessions run on a fake host, as a real
+    /// home's run on its server: the live flows exist only with a host.
     pub(crate) fn backend(f: &Fixture, fakes: &Fakes, pane: bool) -> Arc<Live> {
-        backend_with(f, fakes, pane, None)
+        let host =
+            crate::sessions::HostParts::of(Arc::new(crate::sessions::fake::FakeHost::default()));
+        let b = backend_with(f, fakes, pane, Some(host));
+        futures::executor::block_on(b.wait_for_sessions()).unwrap();
+        b
     }
 
     /// [`backend`] whose sessions run on `host`.
@@ -2947,7 +3055,6 @@ pub(crate) mod flows {
     /// A backend on `f`'s Test home whose sessions run on `host` and whose flows type into
     /// and read those sessions (the strict send rule included); the launcher and the update
     /// pane are `fakes`'.
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn backend_on_sessions(
         f: &Fixture,
         fakes: &Fakes,
@@ -2989,8 +3096,8 @@ fn a_home_s_pane_vars_carry_the_settings_homes() {
     let th = keitora_test_home::TestHome::temp(&World::standard());
     let settings = th.run_settings().unwrap();
     let homes = settings.homes.as_ref().unwrap();
-    let dirs = LiveDirs::from_settings(homes, &settings.spawn_env);
-    let vars = real_pane_vars(&UserConfig::default(), &dirs);
+    let dirs = LiveDirs::from_settings(homes, &HostEnv::from_settings(&settings));
+    let vars = real_pane_vars(&UserConfig::default(), &dirs, &th.path_roots());
     let get = |k: &str| {
         vars.iter()
             .find(|(n, _)| *n == k)
@@ -3006,7 +3113,11 @@ fn a_home_s_pane_vars_carry_the_settings_homes() {
     );
     assert!(homes.keitora_home.starts_with(th.root()));
     // No homes given (a test's bare folders): no home variable at all.
-    let bare = real_pane_vars(&UserConfig::default(), &LiveDirs::default());
+    let bare = real_pane_vars(
+        &UserConfig::default(),
+        &LiveDirs::default(),
+        &th.path_roots(),
+    );
     assert!(
         bare.iter()
             .all(|(k, _)| *k == "KEITORA_PANE" || *k == "KEITORA_BIN"),

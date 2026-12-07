@@ -1,5 +1,5 @@
 //! Process environment for tests that must exercise a resolver of a per-user path
-//! (`user_config_path`, `keitora_home`, `resolve`, …): one process-wide lock, and every
+//! (`resolve`, the CLI's roots, …): one process-wide lock, and every
 //! change undone on drop, also when the test fails.
 //!
 //! Prefer passing paths explicitly; reach for this only to test the resolution itself.
@@ -9,6 +9,28 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// A throwaway on-disk task DB (not `:memory:`, which is per-connection, so a
+/// two-connection test needs a file), deleted on drop.
+#[cfg(test)]
+pub(crate) struct TempDb {
+    _dir: tempfile::TempDir,
+    pub(crate) path: String,
+}
+
+#[cfg(test)]
+impl TempDb {
+    pub(crate) fn new() -> TempDb {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db").to_str().unwrap().to_string();
+        TempDb { _dir: dir, path }
+    }
+
+    /// A new connection to the DB.
+    pub(crate) fn open(&self) -> crate::LocalStore {
+        crate::LocalStore::open(&self.path).unwrap()
+    }
+}
 
 /// Holds the process-wide env lock; sets and removes env vars, restoring each on drop.
 pub struct EnvOverride {

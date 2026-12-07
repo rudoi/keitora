@@ -36,8 +36,8 @@ use crate::stats::ms_f64;
 use keitora_app::boot::{Scenario, ScenarioCtx};
 use keitora_app::harness::diff::DiffView;
 use keitora_app::harness::focus::FocusShell;
+use keitora_app::harness::model::AppModel;
 use keitora_app::harness::proc_stats;
-use keitora_app::harness::rail::RailView;
 
 /// The project and worktree the run opens (the large scenario's big change set).
 pub const KEY: &str = "proj-01";
@@ -81,7 +81,9 @@ impl Scenario for DiffPerfRun {
             ..self.clone()
         };
         let (handle, mock) = (ctx.window, ctx.demo);
-        RailView::when_loaded(&ctx.rail, cx, move |cx| start(handle, shell, mock, run, cx));
+        AppModel::when_loaded(&ctx.model, cx, move |cx| {
+            start(handle, shell, mock, run, cx)
+        });
     }
 }
 

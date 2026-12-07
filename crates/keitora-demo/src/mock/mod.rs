@@ -1080,17 +1080,10 @@ impl State {
 
     fn remove(&mut self, key: String) -> BackendResult<()> {
         let i = self.idx_by_key(&key)?;
-        self.projects.remove(i);
-        if self.active.as_deref() == Some(key.as_str()) {
-            // As the real registry does: removing the active project leaves none active.
-            self.active = None;
-            self.ready = None;
-            self.cold_left = 0;
-            let summary = self.current();
-            self.events.push(Event::ProjectChanged(summary));
-            self.events.push(Event::WorktreesChanged);
-            self.events.push(Event::SessionsChanged);
+        if let Some(why) = seam::remove_project_refusal(&key, self.active.as_deref()) {
+            return Err(BackendError::Invalid(why));
         }
+        self.projects.remove(i);
         let order = self.order();
         self.events.push(Event::ProjectsReordered(order));
         self.recount_sessions();
@@ -1906,14 +1899,7 @@ impl State {
 
     /// The store's refusal for reserving `t` to `worktree`.
     fn reserve_refusal(t: &TaskWithDeps, worktree: &str) -> Option<BackendError> {
-        rules::reserve_refusal(
-            t.id,
-            t.status.as_str(),
-            t.assigned_to.as_deref(),
-            &t.blocked_by,
-            worktree,
-        )
-        .map(BackendError::Invalid)
+        t.reserve_refusal(worktree).map(BackendError::Invalid)
     }
 
     fn dispatch(&mut self, worktree: &str, id: i64) -> BackendResult<DispatchOutcome> {
@@ -2025,7 +2011,7 @@ impl State {
     fn release(&mut self, id: i64) -> BackendResult<()> {
         let i = self.board_idx()?;
         let t = self.task(i, id)?;
-        if let Some(why) = rules::release_refusal(id, t.status.as_str()) {
+        if let Some(why) = t.release_refusal() {
             return Err(BackendError::Invalid(why));
         }
         self.edit_task(i, id, |t| {

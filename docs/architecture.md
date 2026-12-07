@@ -30,8 +30,10 @@ crates/
   keitora-probe-counters/
                         the perf counters, histograms, stamps and Tracy zones (a std-only leaf)
   keitora-core/         domain logic with no UI: registry, worktrees, sessions, status,
-                        transfer, diff, deps, agent updates; `run` (Run settings)
-  keitora-tasks/        the task store, registry and config resolution, `rules`
+                        transfer, diff, deps, agent updates; `run` (Run settings and the
+                        tool discovery they drive)
+  keitora-tasks/        the task store, registry and config resolution under the path roots
+                        it is given, `rules`; reads no environment
   keitora-cli/          the `keitora` CLI (its bin package is `keitora`)
   keitora-updater/      the self-updater (GitHub's latest release, Tauri-compatible signatures)
 tools/
@@ -104,7 +106,40 @@ dispatch gate are in `keitora_surfaces::rules`. The Demo holds no rule of its ow
 
 The **Contract suite** (`keitora-surfaces/src/contract/`, feature `contract`) has one module and
 one macro per Surface. The Demo runs every case; `keitora-live` runs them over a Test home (its
-lib tests and `tests/live_canary.rs`); the release updater runs the updates cases.
+lib tests and `tests/live_canary.rs`), including the `launches` cases, over `FakeHost` on every OS;
+the release updater runs the updates cases.
+
+### The app model
+
+The app's shared state lives in one GPUI entity, the **App model** (`crates/keitora-app/src/model.rs`).
+It owns the Keitora handle, the plain store inside it (`RailStore`, `store.rs`: projects and their
+lanes, the selection, attention, drive, health, deps, the daemon), what the user is viewing (Board,
+Focus or Grid) and whether the window is focused. It holds no rules: refusals stay in the rule
+modules above.
+
+Views subscribe to the model and read it; they never keep a copy. It emits four events:
+
+| Event | When |
+|---|---|
+| `Changed { changes, slices }` | after a fold that changed something: the groups whose props changed, and which slices of the store did (focus, board, drive, health, deps, daemon, recovery, badge) |
+| `Attention(news)` | worktrees newly need input; each item says whether it is suppressed (on screen in a focused window) |
+| `LaneSelected { key }` | a lane was selected in project `key` |
+| `OpenDiff { key, worktree }` | a lane's diff should open |
+
+Views never call a Surface; they dispatch an **Intent**. A controller runs it through a Surface and a
+plain function folds the answer, which is where the behaviour is tested:
+
+| Intents | Controller | Fold |
+|---|---|---|
+| `RailIntent` (projects, worktrees, lanes) | `rail_controller.rs` | into the model |
+| `TaskCall` (board inspector, task form) | `board/controller.rs` | `board/task_calls.rs` |
+| `SettingsIntent` (the settings form) | `settings/controller.rs` | `settings/intents.rs` |
+| `DepsIntent` (herdr install, re-check and pin) | `deps_ctl.rs`, through `DepsCalls` | `deps_intents.rs` |
+
+A few views still call a Surface themselves, because their calls are effects or reads that never fold
+into the model: the transfer phase machine (`pane_overlay_store.rs`), the diff view (`diff/`, a watch
+lease and its reads), the agent update and agent settings flows (`dialog/agent_update.rs`,
+`settings/agents.rs`), and the add-project, create-worktree and worktree-picker dialogs.
 
 ## 4. Run settings
 
@@ -117,14 +152,24 @@ no homes at all.
 - They are resolved once, in `main` (`run::resolve`), from flags (`--home ROOT` or one flag per
   path), then the environment, then the OS folders. Nothing below `main` reads the environment:
   the root `clippy.toml` bans `std::env::var` and the `dirs` folders outside the crates that are
-  their own process, and `crates/keitora-live/clippy.toml` bans the helpers that resolve the
-  registry or a home from the process.
+  their own process, and `crates/keitora-live/clippy.toml` bans the helpers that still resolve
+  from the process (`keitora_tasks::resolve` walks up from the working directory) and the
+  registry writers outside the registry funnel.
+- Project resolution in `keitora-tasks` takes its folders as a value, `PathRoots` (the Keitora
+  home, the config home and the user's profile): the app's come from `Homes::path_roots`, the
+  CLI's from its own environment (`keitora-cli`'s `roots`). A file-less project's
+  `~/.keitora/<name>` lands in the run's Keitora home. `keitora-tasks` reads no environment
+  outside its test-support guard, and a source-scan test says so.
+- Tools are found through `RunSettings::tool_env` (`keitora_core::run::ToolEnv`): the agent
+  CLIs, the `keitora` CLI on `PATH` and, on unix, the login shell's `PATH`, asked once per run.
+  `keitora-tasks` starts `git` and `gh` with the `PATH` its host set once
+  (`set_unix_spawn_path`), never one it looked up.
 - An uninstalled build (`cargo run`, the harness) must be given its homes. Defaulting to the
   user's real ones is refused (`RunError::NeedsHome`). Only the installed app uses the real home
   by default.
 - In a test build, a home that is or holds one of the user's real homes is refused
-  (`RunError::RealHome`), and `keitora-tasks` keeps its compile-time live-path guard. Tests can
-  not reach the user's registry by accident.
+  (`RunError::RealHome`), and `keitora-tasks` keeps its compile-time live-path guard, which also
+  refuses `PathRoots` outside the temp dir. Tests can not reach the user's registry by accident.
 
 There is no sandbox mode and no capability tier: isolating a run means passing different Run
 settings (ADR 0004).
@@ -151,7 +196,9 @@ root that overlaps the user's real homes; they run in test code only.
 
 `scripts/test-home.ps1` is the hand-held way in: it builds or resets the Test home and, with
 `-Launch app` or `-Launch harness`, starts that exe on it and prints its PID. Fake agents go
-through the same launch path as real ones. Only test code knows a home is a Test home.
+through the same launch path as real ones. Only test code knows a home is a Test home. A Fake
+agent's hooks write through `LocalStore::record_hook_event`, the same operation the CLI's
+`keitora session` uses, so its session and reply rows match a real agent's.
 
 ## 6. The herdr server and Sessions
 
@@ -175,7 +222,21 @@ id; the sessions module (`keitora-live/src/sessions/`) launches, restarts and te
 and keeps which conversation a lane resumes in `resume.db` in the server's home. After a restart
 of the app, the panes are still there: the server kept them, and the next run takes them back.
 When the server itself goes away, the recovery machine (`sessions/recovery.rs`) brings it back
-and resumes the lanes, one at a time.
+and resumes the lanes on a pool of `resume_concurrency` threads, active project first; a user
+launch is admitted while they resume, and a per-lane claim keeps the two off the same lane.
+
+What differs between systems (socket and folder rules, the pane shell, the run line, how an agent's
+path is vetted) is a `PlatformRules` set (`server/platform/`), and both the server and the
+sessions take theirs as input rather than from the build: a home's server is handed its rules in
+`LiveShellSpec::rules`, and the sessions ask their host (`SessionHost::rules`). Only the real
+server host and the installer's stop pick the host system's rules (`platform::current()`). The
+test host, `FakeHost`, plays the build's own family (Windows rules on Windows, Unix rules
+elsewhere), and `FakeHost::with_rules` makes its sessions judge by another set. So the FakeHost
+session, flow and task tests, the `launches` contract cases and the Unix lifecycle twins
+(`server/lifecycle/mac_tests.rs`, over a fake system) run on Linux CI. The Windows lifecycle tests
+(Windows path fixtures) and anything that needs a real server or a macOS-only probe stay native,
+on the manual `native-tests.yml`. A home with no server host (Linux has none) has no sessions and
+so no live flows: a flow there is refused by name.
 
 The terminal is drawn by the app: `keitora-term` reads the Pane's Byte stream and Snapshot
 and keeps the terminal model the views render; `keitora-terminal` is the pane crate on top of it
@@ -237,8 +298,9 @@ the uninstall key carry over.
   contract case in `src/contract/`, then implement it in `crates/keitora-live/src/real/surface/` and
   `crates/keitora-demo/src/mock/surface/`. If it refuses anything, put the rule in
   `keitora_surfaces::rules` (or `keitora_tasks::rules` for the store) and call it from both.
-- **Add a view.** Put it under `crates/keitora-app/src/`, give it only the Surfaces it calls, and
-  test it over `Demo::keitora()`. Screenshot it with `keitora-harness screenshot`.
+- **Add a view.** Put it under `crates/keitora-app/src/`, subscribe it to the App model, and add
+  an Intent for anything that calls a Surface, with its fold tested as plain code. Test the view over
+  `Demo::keitora()`. Screenshot it with `keitora-harness screenshot`.
 - **Add a Test home scenario.** Extend the `World` the Test home is seeded from
   (`crates/keitora-surfaces/src/world.rs`) or seed more in a test, and run the live side through
   `TestHome::temp`. Check it by hand with `pwsh scripts/test-home.ps1 -Reset -Launch app`.

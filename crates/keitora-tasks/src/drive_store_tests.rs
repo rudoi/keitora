@@ -10,25 +10,8 @@ use crate::drive::{
     DRIVE_QUESTION_INPUT_MAX, DRIVE_RETENTION_SECS, DRIVE_SUMMARY_MAX, SESSION_REPLY_MAX,
 };
 use crate::local_store::LocalStore;
+use crate::test_env::TempDb;
 use crate::Error;
-
-/// A throwaway on-disk DB (not `:memory:`, which is per-connection, so the
-/// two-connection tests need a file).
-struct TempDb {
-    _dir: tempfile::TempDir,
-    path: String,
-}
-
-impl TempDb {
-    fn new() -> TempDb {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tasks.db").to_str().unwrap().to_string();
-        TempDb { _dir: dir, path }
-    }
-    fn open(&self) -> LocalStore {
-        LocalStore::open(&self.path).unwrap()
-    }
-}
 
 /// The message of a `Conflict`, panicking on anything else.
 fn conflict_msg<T: std::fmt::Debug>(r: crate::Result<T>) -> String {

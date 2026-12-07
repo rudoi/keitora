@@ -1319,7 +1319,7 @@ pub(crate) fn parse_owner_repo(url: &str) -> Option<(String, String)> {
 
 /// Resolve `owner/repo` from `git remote get-url origin` in `cwd`.
 pub(crate) fn owner_repo_from_git_remote(cwd: &std::path::Path) -> BackendResult<(String, String)> {
-    let out = crate::config::git_command()
+    let out = crate::spawn::git_command()
         .args(["remote", "get-url", "origin"])
         .current_dir(cwd)
         .output()

@@ -189,7 +189,7 @@ fn real(world: &World) -> Subject {
     }
 }
 
-keitora_surfaces::sessions_contract!(real, launches: #[cfg(any(windows, target_os = "macos"))], fakes: #[cfg(any())]);
+keitora_surfaces::sessions_contract!(real, fakes: #[cfg(any())]);
 keitora_surfaces::tasks_contract!(real);
 keitora_surfaces::projects_contract!(real);
 keitora_surfaces::diff_contract!(real);

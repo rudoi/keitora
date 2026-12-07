@@ -23,11 +23,6 @@ pub enum Flavor {
 }
 
 impl Flavor {
-    /// The rules this build runs with ([`platform::current`]'s).
-    pub(crate) fn host() -> Flavor {
-        platform::current().flavor()
-    }
-
     /// What separates the entries of a `PATH`.
     pub(crate) fn path_sep(self) -> char {
         match self {
@@ -98,19 +93,9 @@ pub const LIVE_AGENT_STEMS: [&str; 3] = ["claude", "codex", "agy"];
 /// (`herdr_bin`'s), the app's own folder (`app_dir`), and the user's Keitora and herdr homes
 /// under `user_home`. The agent CLIs' own homes (`~/.claude`, `~/.codex`, `CODEX_HOME`,
 /// `CLAUDE_CONFIG_DIR`) are not on it: that is where a real CLI may be installed
-/// (`~/.claude/local/claude.exe`).
+/// (`~/.claude/local/claude.exe`). By `flavor`: on Unix the whole `.app` bundle around
+/// `app_dir` is on it too.
 pub fn live_agent_forbidden(
-    data_dir: &Path,
-    herdr_bin: Option<&Path>,
-    app_dir: Option<&Path>,
-    user_home: Option<&Path>,
-) -> Vec<PathBuf> {
-    live_agent_forbidden_in(Flavor::host(), data_dir, herdr_bin, app_dir, user_home)
-}
-
-/// [`live_agent_forbidden`] by `flavor`: on Unix the whole `.app` bundle around `app_dir` is
-/// on it too.
-fn live_agent_forbidden_in(
     flavor: Flavor,
     data_dir: &Path,
     herdr_bin: Option<&Path>,
@@ -139,6 +124,8 @@ fn live_agent_forbidden_in(
 /// With it, an agent update pane may open in the user's home (`update_home`).
 #[derive(Debug, Clone)]
 pub struct LiveAgents {
+    /// Whose rules an agent's path is vetted by: the home's.
+    pub(crate) flavor: Flavor,
     pub(crate) forbidden: Vec<PathBuf>,
     /// The server's own `PATH`, as the process has it (UTF-8 or not).
     pub(crate) server_path: Option<OsString>,
@@ -174,12 +161,12 @@ impl CliDir {
         }
     }
 
-    /// The folder, looked up on the first call.
-    pub(crate) fn get(&self) -> Option<&str> {
+    /// The folder, looked up on the first call and judged by `rules`.
+    pub(crate) fn get(&self, rules: &dyn platform::PlatformRules) -> Option<&str> {
         self.found
             .get_or_init(|| {
                 let dir = (self.lookup)()?;
-                cli_folder(platform::current(), &dir)
+                cli_folder(rules, &dir)
             })
             .as_deref()
     }
@@ -477,17 +464,8 @@ pub struct LiveAgentPath<'a> {
 ///
 /// On Unix: an absolute path with no character the shell would read and no `:`, to a file the
 /// user may run, named exactly for one of them (a link to such a file passes, its target held
-/// to the same folders).
+/// to the same folders). Judged by `flavor`'s rules.
 pub fn vet_live_agent<'a>(
-    stems: &[&str],
-    exe: &'a Path,
-    forbidden: &[PathBuf],
-) -> Result<LiveAgentPath<'a>, String> {
-    vet_live_agent_in(Flavor::host(), stems, exe, forbidden)
-}
-
-/// [`vet_live_agent`] by `flavor`.
-pub(crate) fn vet_live_agent_in<'a>(
     flavor: Flavor,
     stems: &[&str],
     exe: &'a Path,
@@ -529,7 +507,7 @@ pub fn check_live_agent_path<'a>(
     agents: &LiveAgents,
     exe: &'a Path,
 ) -> Result<LiveAgentPath<'a>, ServerError> {
-    vet_live_agent(&LIVE_AGENT_STEMS, exe, &agents.forbidden)
+    vet_live_agent(agents.flavor, &LIVE_AGENT_STEMS, exe, &agents.forbidden)
         .map_err(|why| refused(format!("the agent {why}")))
 }
 
@@ -537,22 +515,18 @@ pub fn check_live_agent_path<'a>(
 /// `base`, in order, empty entries and later repeats (compared as Windows compares paths)
 /// dropped. A `base` that isn't all UTF-8 keeps every entry that is: only an entry that
 /// can't be written into the server's create (whose words are text) is left out, never the
-/// whole system `PATH`.
-pub fn agent_pane_path(dir: &str, base: Option<&OsStr>) -> String {
-    pane_path_front(&[dir], base)
+/// whole system `PATH`. Joined by `flavor`'s rules.
+pub fn agent_pane_path(flavor: Flavor, dir: &str, base: Option<&OsStr>) -> String {
+    pane_path_front(flavor, &[dir], base)
 }
 
 /// A pane's `PATH`: `front`'s folders in order, then the server's own `base`, as
 /// [`agent_pane_path`] joins them (empty entries and later repeats, compared as Windows
 /// compares paths, dropped; only the entries of `base` that aren't UTF-8 left out). On Unix an
 /// entry, front or not, that isn't absolute or that a login shell could read as more than a
-/// folder is left out too: the agent still starts by its full path.
-pub fn pane_path_front(front: &[&str], base: Option<&OsStr>) -> String {
-    pane_path_front_in(Flavor::host(), front, base)
-}
-
-/// [`pane_path_front`] by `flavor`.
-pub(crate) fn pane_path_front_in(flavor: Flavor, front: &[&str], base: Option<&OsStr>) -> String {
+/// folder is left out too: the agent still starts by its full path. Joined by `flavor`'s
+/// rules.
+pub fn pane_path_front(flavor: Flavor, front: &[&str], base: Option<&OsStr>) -> String {
     let base = base.map_or(&[][..], OsStr::as_encoded_bytes);
     let sep = flavor.path_sep();
     let entries = base
@@ -575,7 +549,7 @@ pub(crate) fn pane_path_front_in(flavor: Flavor, front: &[&str], base: Option<&O
 mod tests {
     use super::Flavor::{Unix, Windows};
     use super::*;
-    use crate::server::platform::{MacRules, PlatformRules, WindowsRules};
+    use crate::server::platform::{MacRules, WindowsRules};
 
     /// Only the path's text decides, so these never touch a file.
     fn text(path: &str) -> Result<&str, String> {
@@ -647,10 +621,10 @@ mod tests {
             "agy ",
         ] {
             let path = format!("/Users/me/bin/{bad}");
-            let m = vet_live_agent_in(Unix, &LIVE_AGENT_STEMS, Path::new(&path), &[]).unwrap_err();
+            let m = vet_live_agent(Unix, &LIVE_AGENT_STEMS, Path::new(&path), &[]).unwrap_err();
             assert!(m.ends_with("is not claude or codex or agy"), "{m}");
         }
-        assert!(vet_live_agent_in(Unix, &LIVE_AGENT_STEMS, Path::new("/a/"), &[]).is_err());
+        assert!(vet_live_agent(Unix, &LIVE_AGENT_STEMS, Path::new("/a/"), &[]).is_err());
         assert_eq!(live_stem_in(Windows, r"C:\x\CLAUDE.CMD").unwrap(), "claude");
         assert_eq!(live_stem_in(Windows, "/Users/me/bin/claude"), None);
     }
@@ -809,7 +783,7 @@ mod tests {
         }
 
         fn vet(exe: &Path, forbidden: &[PathBuf]) -> Result<String, String> {
-            vet_live_agent_in(Unix, &LIVE_AGENT_STEMS, exe, forbidden).map(|a| a.stem)
+            vet_live_agent(Unix, &LIVE_AGENT_STEMS, exe, forbidden).map(|a| a.stem)
         }
 
         fn why(exe: &Path, forbidden: &[PathBuf]) -> String {
@@ -883,19 +857,19 @@ mod tests {
         let data = Path::new("/Users/me/data");
         let app = Path::new("/Applications/Keitora.app/Contents/MacOS");
         let bundle = PathBuf::from("/Applications/Keitora.app");
-        assert!(live_agent_forbidden_in(Unix, data, None, Some(app), None).contains(&bundle));
-        assert!(!live_agent_forbidden_in(Windows, data, None, Some(app), None).contains(&bundle));
-        let plain = live_agent_forbidden_in(Unix, data, None, Some(Path::new("/opt/k")), None);
+        assert!(live_agent_forbidden(Unix, data, None, Some(app), None).contains(&bundle));
+        assert!(!live_agent_forbidden(Windows, data, None, Some(app), None).contains(&bundle));
+        let plain = live_agent_forbidden(Unix, data, None, Some(Path::new("/opt/k")), None);
         assert_eq!(
             plain,
-            live_agent_forbidden_in(Windows, data, None, Some(Path::new("/opt/k")), None)
+            live_agent_forbidden(Windows, data, None, Some(Path::new("/opt/k")), None)
         );
     }
 
     #[test]
     fn a_unix_pane_path_holds_only_absolute_folders_no_shell_reads_into() {
         let path =
-            |front: &[&str], base: &str| pane_path_front_in(Unix, front, Some(OsStr::new(base)));
+            |front: &[&str], base: &str| pane_path_front(Unix, front, Some(OsStr::new(base)));
         assert_eq!(
             path(
                 &["/a/cli", "/a/bin"],
@@ -912,7 +886,7 @@ mod tests {
             "/j k:/é"
         );
         assert_eq!(path(&["/a:b"], "/c"), "/c");
-        assert_eq!(pane_path_front_in(Unix, &["/a"], None), "/a");
+        assert_eq!(pane_path_front(Unix, &["/a"], None), "/a");
     }
 
     #[cfg(unix)]
@@ -921,7 +895,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let base = OsStr::from_bytes(b"/usr/bin:/odd\xff:/bin");
         assert_eq!(
-            pane_path_front_in(Unix, &["/a"], Some(base)),
+            pane_path_front(Unix, &["/a"], Some(base)),
             "/a:/usr/bin:/bin"
         );
     }
@@ -929,7 +903,7 @@ mod tests {
     #[test]
     fn a_windows_pane_path_is_the_agent_folder_then_the_server_s() {
         let path =
-            |front: &str, base: &str| pane_path_front_in(Windows, &[front], Some(OsStr::new(base)));
+            |front: &str, base: &str| pane_path_front(Windows, &[front], Some(OsStr::new(base)));
         assert_eq!(
             path(
                 r"D:\tools\bin",
@@ -944,7 +918,7 @@ mod tests {
             ),
             r"C:\Users\x\.local\bin;C:\Windows"
         );
-        assert_eq!(pane_path_front_in(Windows, &[r"D:\t"], None), r"D:\t");
+        assert_eq!(pane_path_front(Windows, &[r"D:\t"], None), r"D:\t");
         // Entries Unix would leave out stay.
         assert_eq!(path(r"D:\t", "rel;$x"), r"D:\t;rel;$x");
     }
@@ -974,14 +948,10 @@ mod tests {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             None
         });
-        assert_eq!((dir.get(), dir.get()), (None, None));
+        assert_eq!(
+            (dir.get(&WindowsRules), dir.get(&WindowsRules)),
+            (None, None)
+        );
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn the_host_flavor_is_its_rules() {
-        assert_eq!(MacRules.flavor(), Unix);
-        assert_eq!(WindowsRules.flavor(), Windows);
-        assert_eq!(Flavor::host(), platform::current().flavor());
     }
 }

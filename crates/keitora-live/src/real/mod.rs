@@ -50,7 +50,7 @@ use keitora_surfaces::{
     BackendError, BackendFuture, Event, Keitora, ProjectOverview, Updates, WorktreeInfo,
     WorktreeSession as ModelSession,
 };
-use keitora_tasks::{LocalStore, ProjectConfig, UserConfig, WorktreeSession};
+use keitora_tasks::{LocalStore, PathRoots, ProjectConfig, UserConfig, WorktreeSession};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -74,6 +74,9 @@ use crate::settings::{Discover, Discovery, SettingsParts, Tools};
 #[derive(Clone, Debug)]
 pub struct Home {
     registry: PathBuf,
+    /// The roots the registry's projects resolve `~` under: the Run settings' Keitora
+    /// home, config home and user profile.
+    roots: PathRoots,
     shell_env: Vec<(&'static str, OsString)>,
     /// The Unreal Build Tool log the activity engine tails.
     ubt_log: Option<PathBuf>,
@@ -122,6 +125,9 @@ pub struct HostEnv {
     pub managed_cli_base: Option<PathBuf>,
     /// The app's version, which its status writer row carries.
     pub app_version: &'static str,
+    /// Where the run finds its tools ([`keitora_core::run::RunSettings::tool_env`]): one
+    /// value for the whole host, so the login shell is asked once. `None`: no run's.
+    pub tools: Option<keitora_core::run::ToolEnv>,
 }
 
 impl HostEnv {
@@ -129,6 +135,7 @@ impl HostEnv {
     pub fn from_settings(settings: &keitora_core::run::RunSettings) -> HostEnv {
         let homes = settings.homes.as_ref();
         HostEnv {
+            tools: settings.tool_env(),
             spawn: settings.spawn_env.clone(),
             login_shell_path: homes.is_some_and(machine_discovery),
             user_home: homes.map(|h| h.user.home.clone()),
@@ -154,7 +161,16 @@ impl HostEnv {
             no_agent_integration: false,
             managed_cli_base: None,
             app_version: "",
+            tools: None,
         }
+    }
+}
+
+impl HostEnv {
+    /// The tools whose login shell's `PATH` finds the `keitora` command, when this host
+    /// asks it ([`HostEnv::login_shell_path`]).
+    pub(crate) fn login_tools(&self) -> Option<&keitora_core::run::ToolEnv> {
+        self.tools.as_ref().filter(|_| self.login_shell_path)
     }
 }
 /// A home's shell lanes as the app builds their terminal server ([`Home::server_lanes`]).
@@ -167,6 +183,9 @@ pub struct ServerLanes {
     pub herdr_home: PathBuf,
     /// The registry's pinned herdr, which the live gate's read-only client runs as.
     pub herdr_pin: Option<PathBuf>,
+    /// The home's tools when they ask the login shell ([`HostEnv::login_tools`]): a Mac
+    /// server takes its `PATH` from their one answer instead of asking the shell again.
+    pub login_tools: Option<keitora_core::run::ToolEnv>,
 }
 
 /// What a pane runs in its foreground besides its shell ([`State::pane_foreground`]).
@@ -212,8 +231,8 @@ impl Home {
             .homes
             .as_ref()
             .ok_or("a run without homes has no home to open")?;
-        let dirs = LiveDirs::from_settings(homes, &settings.spawn_env);
         let host = HostEnv::from_settings(settings);
+        let dirs = LiveDirs::from_settings(homes, &host);
         let mut home = Home::on_dirs(homes.registry(), dirs, &homes.data_dir, host)?;
         home.scan_processes = homes.scan_processes;
         home.tools.herdr_bin = homes.herdr.bin.clone();
@@ -241,7 +260,7 @@ impl Home {
     }
 
     /// This home on the machine `host` describes instead (a test's other app version).
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn with_host(mut self, host: HostEnv) -> Home {
         self.host = host;
         self
@@ -270,12 +289,17 @@ impl Home {
         host: HostEnv,
     ) -> Result<Home, String> {
         let user = UserConfig::load_from(&registry).map_err(|e| e.to_string())?;
+        let roots = dirs
+            .roots
+            .clone()
+            .unwrap_or_else(|| crate::registry_view::roots_beside(&registry));
         // A worktree that isn't on disk has no lane; the rail still shows it.
-        let lanes: Vec<LiveLane> = worktree_dirs(&RegistryView::at(registry.clone()), &user)
-            .into_iter()
-            .filter(|l| l.dir.is_dir())
-            .collect();
-        let panes = real_pane_vars(&user, &dirs);
+        let lanes: Vec<LiveLane> =
+            worktree_dirs(&RegistryView::new(registry.clone(), roots.clone()), &user)
+                .into_iter()
+                .filter(|l| l.dir.is_dir())
+                .collect();
+        let panes = real_pane_vars(&user, &dirs, &roots);
         let herdr_pin = user.pty.herdr_bin.clone();
         let data = DataLayout::new(data_dir);
         let transcript_claude_projects = live_claude_projects(&dirs);
@@ -283,6 +307,7 @@ impl Home {
         let agy_brain = live_agy_brain(&dirs);
         Ok(Home {
             registry,
+            roots,
             // A shell the app opens carries the Keitora homes the lanes' panes carry (never
             // the pane marker: it is no pane).
             shell_env: panes
@@ -301,9 +326,10 @@ impl Home {
             tools: Tools {
                 user_home: dirs.user_home,
                 codex_home: dirs.codex_home,
-                keitora_home: dirs.keitora_home,
+                keitora_home: dirs.roots.as_ref().map(|r| r.keitora_home().to_path_buf()),
                 herdr_bin: None,
                 discover: dirs.agents_dir.map_or(Discovery::Machine, Discovery::Only),
+                tool_env: dirs.tool_env,
             },
             sessions: Some(SessionPaths {
                 herdr_home: data.herdr_home.clone(),
@@ -347,12 +373,13 @@ impl Home {
             pane_vars: s.shell_env.clone(),
             herdr_home: s.herdr_home.clone(),
             herdr_pin: s.herdr_pin.clone(),
+            login_tools: self.host.login_tools().cloned(),
         })
     }
 
     /// This home with its agents' Claude transcripts observed in `dir` (a test's stand-in
     /// for a Claude home).
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn with_claude_projects(mut self, dir: PathBuf) -> Home {
         if let Some(paths) = self.sessions.as_mut() {
             paths.claude_projects = Some(dir);
@@ -402,7 +429,7 @@ impl Home {
             agy_conversations: self
                 .tools
                 .user_home()
-                .map(|h| keitora_tasks::agy_state_dir(&h).join("conversations")),
+                .map(|h| keitora_core::run::tools::agy_state_dir(&h).join("conversations")),
         })
     }
 
@@ -417,7 +444,7 @@ impl Home {
         let Some(shipped) = crate::hooks::shipped_cli() else {
             return false;
         };
-        let on_path = keitora_on_path(&self.host.spawn, self.host.login_shell_path);
+        let on_path = keitora_on_path(&self.host.spawn, self.host.login_tools());
         cli_is_shipped(on_path.as_deref(), &shipped)
     }
 
@@ -452,8 +479,12 @@ impl Home {
     /// the user's (written only through the narrow write), the Claude projects folder the one
     /// its lanes' agents are observed in, Codex's home `CODEX_HOME` from `app_env` (else
     /// `~\.codex`), the scratch folder `<data>\transfer` in the run's own data folder, and the
-    /// forbidden folders the live launcher's.
-    pub(crate) fn live_flows(&self, app_env: Vec<(String, OsString)>) -> Option<LiveFlows> {
+    /// forbidden folders the live launcher's. Judged by `rules`, the home's host's.
+    pub(crate) fn live_flows(
+        &self,
+        app_env: Vec<(String, OsString)>,
+        rules: &'static dyn crate::server::platform::PlatformRules,
+    ) -> Option<LiveFlows> {
         let paths = self.sessions.as_ref()?;
         let transfer = self.data.transfer.clone();
         let codex_home = self.codex_home_in(&app_env);
@@ -464,14 +495,15 @@ impl Home {
             self.tools.user_home(),
             codex_home,
             transfer,
-            live_agent_forbidden_of(self, exe.as_deref()),
+            live_agent_forbidden_of(self, rules.flavor(), exe.as_deref()),
             app_env,
+            rules,
         ))
     }
 
     /// How this home's registry is read: whole, written through the registry funnel.
     pub(crate) fn view(&self) -> RegistryView {
-        RegistryView::at(self.registry.clone())
+        RegistryView::new(self.registry.clone(), self.roots.clone())
     }
 }
 
@@ -479,21 +511,27 @@ impl Home {
 /// the `keitora` CLI (the registry's `[cli].path` override, else `dirs`' one on `PATH`) when
 /// one resolved, and the Keitora homes the Run settings name in `dirs` (the server drops
 /// every inherited `KEITORA_*`).
-fn real_pane_vars(user: &UserConfig, dirs: &LiveDirs) -> Vec<(&'static str, OsString)> {
+fn real_pane_vars(
+    user: &UserConfig,
+    dirs: &LiveDirs,
+    roots: &PathRoots,
+) -> Vec<(&'static str, OsString)> {
     let mut vars: Vec<(&'static str, OsString)> = vec![("KEITORA_PANE", "1".into())];
-    let bin = keitora_tasks::resolve_keitora_path(None, user)
+    let bin = keitora_tasks::resolve_keitora_path(None, user, roots)
         .map(PathBuf::from)
         .or_else(|| dirs.keitora_on_path.clone());
     if let Some(bin) = bin {
         vars.push(("KEITORA_BIN", bin.into_os_string()));
     }
-    for (k, v) in [
-        (keitora_tasks::KEITORA_HOME_ENV, &dirs.keitora_home),
-        (keitora_tasks::CONFIG_HOME_ENV, &dirs.config_home),
-    ] {
-        if let Some(v) = v {
-            vars.push((k, v.clone().into_os_string()));
-        }
+    if let Some(given) = &dirs.roots {
+        vars.push((
+            keitora_tasks::KEITORA_HOME_ENV,
+            given.keitora_home().as_os_str().to_owned(),
+        ));
+        vars.push((
+            keitora_tasks::CONFIG_HOME_ENV,
+            given.config_home().as_os_str().to_owned(),
+        ));
     }
     vars
 }
@@ -538,10 +576,14 @@ pub struct LiveDirs {
     pub codex_home: Option<PathBuf>,
     /// The one folder the agent CLIs are found in; `None`: the machine's discovery.
     pub agents_dir: Option<PathBuf>,
-    /// The user's Keitora home and config home, which a real-projects pane carries so the
-    /// `keitora` CLI in it reads the same registry and task store as this app.
-    pub keitora_home: Option<PathBuf>,
-    pub config_home: Option<PathBuf>,
+    /// The Run settings' roots: registered projects resolve `~` under them, and a
+    /// real-projects pane carries their Keitora home and config home so the `keitora` CLI
+    /// in it reads the same registry and task store as this app. `None` (a test's home):
+    /// folders beside the registry ([`crate::registry_view::roots_beside`]), and the panes
+    /// carry no homes.
+    pub roots: Option<PathRoots>,
+    /// Where machine discovery finds the agent CLIs; `None`: nowhere.
+    pub tool_env: Option<keitora_core::run::ToolEnv>,
 }
 
 /// The Claude projects folder a live lane's agents keep their transcripts in:
@@ -559,7 +601,7 @@ pub(crate) fn live_claude_projects(dirs: &LiveDirs) -> Option<PathBuf> {
 /// `<user home>\.gemini\antigravity-cli\brain`; `None` when the user's home isn't known.
 pub(crate) fn live_agy_brain(dirs: &LiveDirs) -> Option<PathBuf> {
     let home = dirs.user_home.as_deref()?;
-    Some(keitora_tasks::agy_state_dir(home).join("brain"))
+    Some(keitora_core::run::tools::agy_state_dir(home).join("brain"))
 }
 
 /// Where the turn engine on `home` reads a hook-less turn's reply: the agents' own
@@ -584,19 +626,24 @@ pub(crate) fn transcript_source(
 /// Who launches agents on `home`'s live lanes: the user's own CLI
 /// ([`RealCliLauncher`](crate::sessions::launcher::RealCliLauncher)) on real projects, found
 /// where the home finds tools and never in the run's data folder (which holds
-/// the live server), the app's own folder or the user's Keitora and herdr homes; else
-/// nobody ([`Unlaunchable`](crate::sessions::launcher::Unlaunchable)).
-pub(crate) fn live_launcher(home: &Home) -> Arc<dyn crate::sessions::launcher::LiveAgentLauncher> {
+/// the live server), the app's own folder or the user's Keitora and herdr homes, its
+/// agents vetted by `flavor`'s rules (its host's); else, with no host (`None`) or no
+/// sessions, nobody ([`Unlaunchable`](crate::sessions::launcher::Unlaunchable)).
+pub(crate) fn live_launcher(
+    home: &Home,
+    flavor: Option<crate::server::agent::Flavor>,
+) -> Arc<dyn crate::sessions::launcher::LiveAgentLauncher> {
     use crate::sessions::launcher::{RealCliLauncher, Unlaunchable};
-    if home.sessions.is_none() {
+    let Some(flavor) = flavor.filter(|_| home.sessions.is_some()) else {
         return Arc::new(Unlaunchable);
-    }
+    };
     let exe = std::env::current_exe().ok();
-    let forbidden = live_agent_forbidden_of(home, exe.as_deref());
+    let forbidden = live_agent_forbidden_of(home, flavor, exe.as_deref());
     let discover = home.tools.discover();
     Arc::new(RealCliLauncher::new(
         Arc::new(move |cli| discover(cli).map(PathBuf::from)),
         forbidden,
+        flavor,
     ))
 }
 
@@ -604,13 +651,18 @@ pub(crate) fn live_launcher(home: &Home) -> Arc<dyn crate::sessions::launcher::L
 /// running as `exe`: the terminal server's own set
 /// ([`crate::server::agent::live_agent_forbidden`]) over the run's data folder
 /// (`<data>\live-herdr\herdr` is the server's home), the herdr bundled beside the app, the
-/// app's folder and the user's home.
-pub(crate) fn live_agent_forbidden_of(home: &Home, exe: Option<&Path>) -> Vec<PathBuf> {
+/// app's folder and the user's home, by `flavor`'s rules.
+pub(crate) fn live_agent_forbidden_of(
+    home: &Home,
+    flavor: crate::server::agent::Flavor,
+    exe: Option<&Path>,
+) -> Vec<PathBuf> {
     let Some(data_dir) = home.data.root.parent() else {
         return Vec::new();
     };
     let herdr_bin = keitora_core::herdr_bundle::bundled_or_pinned(None, exe);
     crate::server::agent::live_agent_forbidden(
+        flavor,
         data_dir,
         herdr_bin.as_deref(),
         exe.and_then(Path::parent),
@@ -619,19 +671,16 @@ pub(crate) fn live_agent_forbidden_of(home: &Home, exe: Option<&Path>) -> Vec<Pa
 }
 
 impl LiveDirs {
-    /// The folders the Run settings' `homes` name, with the `keitora` CLI found on the
-    /// children's `PATH` in `spawn` (on macOS and Linux, the login shell's).
-    pub fn from_settings(
-        homes: &keitora_core::run::Homes,
-        spawn: &keitora_core::run::SpawnEnv,
-    ) -> LiveDirs {
+    /// The folders the Run settings' `homes` name, with the tools and the `keitora` CLI on
+    /// the children's `PATH` of `host` (on macOS and Linux, the login shell's).
+    pub fn from_settings(homes: &keitora_core::run::Homes, host: &HostEnv) -> LiveDirs {
         LiveDirs {
             ubt_log: homes.user.ubt_log.clone(),
             user_home: Some(homes.user.home.clone()),
             keitora_on_path: crate::hooks::ours_on_path(
                 cfg!(target_os = "macos"),
                 crate::hooks::shipped_cli().as_deref(),
-                keitora_on_path(spawn, machine_discovery(homes)),
+                keitora_on_path(&host.spawn, host.login_tools()),
             ),
             status_db: Some(homes.status_db()),
             claude_config_dir: Some(homes.user.claude_config.clone().into_os_string()),
@@ -640,8 +689,8 @@ impl LiveDirs {
                 keitora_core::run::AgentDiscovery::Only(dir) => Some(dir.clone()),
                 keitora_core::run::AgentDiscovery::Machine => None,
             },
-            keitora_home: Some(homes.keitora_home.clone()),
-            config_home: Some(homes.config_home.clone()),
+            roots: Some(homes.path_roots()),
+            tool_env: host.tools.clone(),
         }
     }
 }
@@ -669,36 +718,23 @@ pub(crate) fn cli_is_shipped(on_path: Option<&Path>, shipped: &Path) -> bool {
 #[cfg(windows)]
 pub(crate) fn keitora_on_path(
     spawn: &keitora_core::run::SpawnEnv,
-    _login_shell: bool,
+    _login: Option<&keitora_core::run::ToolEnv>,
 ) -> Option<PathBuf> {
-    keitora_tasks::keitora_in_path(&spawn.path()?.to_string_lossy())
+    keitora_core::run::tools::keitora_in_path(&spawn.path()?.to_string_lossy())
 }
 
-/// The `keitora` CLI on the login shell's `PATH` when `login_shell` (a GUI app's own `PATH`
-/// is not the user's there): a machine read, as the agents' machine discovery is. Otherwise
-/// the one on the children's `PATH` in `spawn`, so a run on a given home reads no machine.
+/// The `keitora` CLI on the login shell's `PATH` of `login`'s tools when given (a GUI app's
+/// own `PATH` is not the user's there): a machine read, as the agents' machine discovery
+/// is. Otherwise the one on the children's `PATH` in `spawn`, so a run on a given home
+/// reads no machine.
 #[cfg(not(windows))]
-#[allow(clippy::disallowed_methods)] // the login shell's PATH, as the hook writer reads it
 pub(crate) fn keitora_on_path(
     spawn: &keitora_core::run::SpawnEnv,
-    login_shell: bool,
+    login: Option<&keitora_core::run::ToolEnv>,
 ) -> Option<PathBuf> {
-    keitora_on_path_with(spawn, login_shell, || {
-        keitora_tasks::keitora_on_path().map(PathBuf::from)
-    })
-}
-
-/// [`keitora_on_path`] with the login shell's lookup given.
-#[cfg(not(windows))]
-fn keitora_on_path_with(
-    spawn: &keitora_core::run::SpawnEnv,
-    login_shell: bool,
-    login_lookup: impl FnOnce() -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    if login_shell {
-        login_lookup()
-    } else {
-        keitora_tasks::keitora_in_path(&spawn.path()?.to_string_lossy())
+    match login {
+        Some(tools) => tools.keitora_on_path().map(PathBuf::from),
+        None => keitora_core::run::tools::keitora_in_path(&spawn.path()?.to_string_lossy()),
     }
 }
 
@@ -853,8 +889,11 @@ impl State {
             .app_env
             .unwrap_or_else(|| live_app_env(&home.host.spawn));
         let login_path = sessions.as_ref().and_then(|se| se.host().login_path());
-        let live = home
-            .live_flows(app_env)
+        // The live flows exist only with sessions, so only where the home has a server host
+        // (none on an OS that runs no server); they judge by that host's rules.
+        let live = sessions
+            .as_ref()
+            .and_then(|se| home.live_flows(app_env, se.host().rules()))
             .map(|l| l.with_login_path(login_path, home.host.login_shell_path));
         let guard = Arc::new(FlowGuard::new(system_env(&home.host.spawn)).with_live(live));
         let state = Arc::new_cyclic(|me| {
@@ -1075,6 +1114,11 @@ impl State {
         self.home.tools.discover()
     }
 
+    /// Forget the home's discovery misses, so a CLI installed since shows at once.
+    pub(crate) fn forget_discovery_misses(&self) {
+        self.home.tools.forget_misses();
+    }
+
     /// The registry key and configured worktrees of the one registered project resolved
     /// as `resolved`.
     ///
@@ -1147,7 +1191,7 @@ impl State {
         };
         let io = se.io();
         io.processes(&b.pane()).is_ok_and(|procs| {
-            crate::sessions::pane_io::runs_agent_cli(&*io, &procs, cli, b.via_shim)
+            crate::sessions::pane_io::runs_agent_cli(se.flavor(), &*io, &procs, cli, b.via_shim)
         })
     }
 
@@ -1172,15 +1216,17 @@ impl State {
         let Some(shell) = procs.shell_pid else {
             return Foreground::Unknown;
         };
-        let images: Vec<Option<String>> = crate::sessions::pane_io::candidate_pids(&*io, &procs)
-            .into_iter()
-            .map(|pid| io.image_of(pid).map(|i| i.image))
-            .collect();
+        let unix = se.flavor() == crate::server::agent::Flavor::Unix;
+        let images: Vec<Option<String>> =
+            crate::sessions::pane_io::candidate_pids(se.flavor(), &*io, &procs)
+                .into_iter()
+                .map(|pid| io.image_of(pid).map(|i| i.image))
+                .collect();
         if images.is_empty() {
             // On Unix the shell's own pid may be the agent: an image that can't be read
             // leaves that open.
             let unread = || io.image_of(shell).is_none_or(|i| i.image.is_empty());
-            return match cfg!(unix) && unread() {
+            return match unix && unread() {
                 true => Foreground::Unknown,
                 false => Foreground::Bare,
             };
@@ -1188,7 +1234,7 @@ impl State {
         let binary = cli.spec().binary;
         let agent = |image: &str| {
             crate::sessions::pane_io::image_is_binary(image, binary)
-                || (b.via_shim && cfg!(unix))
+                || (b.via_shim && unix)
                 || (b.via_shim
                     && SCRIPT_HOSTS
                         .iter()
@@ -1419,7 +1465,7 @@ impl State {
     /// worktrees", and leaves the last good list in place.
     fn worktrees_now(&self) -> Result<Vec<WtRef>, BackendError> {
         self.activity.try_worktrees(|| {
-            let worktrees = enumerate_worktrees_in(&self.load()?);
+            let worktrees = enumerate_worktrees_in(&self.load()?, self.view.roots());
             let dbs: std::collections::HashSet<&std::path::Path> =
                 worktrees.iter().map(|w| w.db_path.as_path()).collect();
             self.stores.retain(|p| dbs.contains(p));
@@ -1452,8 +1498,8 @@ impl State {
 }
 
 /// The rail's `ProjectChanged` for `user`'s active project.
-pub(crate) fn project_event(user: &UserConfig) -> Event {
-    Event::ProjectChanged(registry::active_summary(user).and_then(|s| map_one(&s)))
+pub(crate) fn project_event(user: &UserConfig, roots: &PathRoots) -> Event {
+    Event::ProjectChanged(registry::active_summary(user, roots).and_then(|s| map_one(&s)))
 }
 
 /// The core's events, as the rail's. Runs on the worker, so its re-reads are inline.
@@ -1461,7 +1507,7 @@ impl EmitSink for State {
     fn emit(&self, event: &str, _payload: serde_json::Value) {
         let event = match event {
             registry::PROJECT_CHANGED => match self.load() {
-                Ok(user) => project_event(&user),
+                Ok(user) => project_event(&user, self.view.roots()),
                 Err(e) => {
                     // Never announce "no project" because a read failed.
                     eprintln!("keitora-app: not announcing the project change: {e}");
@@ -1891,6 +1937,37 @@ pub struct Live {
     pub(crate) diff: Arc<LiveDiff>,
 }
 
+/// Give `git` and `gh` (through `slot`) the `PATH` a run on `host` spawns with: at once
+/// the inherited `PATH` behind the usual tool folders (Homebrew, `/usr/local/bin`,
+/// `~/.local/bin`), then, on a run that asks the login shell, the login shell's `PATH` in
+/// front, worked out off this thread (the shell may take seconds). Only the host that set
+/// the slot's base upgrades it. Returns the thread that asks the shell, if one does.
+#[cfg_attr(not(unix), allow(dead_code))] // the slot is applied on unix only
+fn set_spawn_path(
+    host: &HostEnv,
+    slot: &'static keitora_tasks::SpawnPathSlot,
+) -> Option<std::thread::JoinHandle<()>> {
+    let inherited = host.spawn.path().map(|p| p.to_string_lossy());
+    let base = keitora_tasks::prepend_path_dirs(
+        &keitora_tasks::extra_path_dirs(host.user_home.as_deref()),
+        inherited.as_deref(),
+    );
+    if !slot.set_base(base.into()) {
+        return None;
+    }
+    let tools = host.login_tools().cloned()?;
+    std::thread::Builder::new()
+        .name("keitora-spawn-path".into())
+        .spawn(move || {
+            if tools.login_answer().is_ok() {
+                if let Some(path) = tools.unix_spawn_path() {
+                    slot.upgrade(path.into());
+                }
+            }
+        })
+        .ok()
+}
+
 impl Live {
     /// The live backend over `home`, its sessions on `host`'s server. The host is kept only
     /// on a home with shell lanes: on a registry-only home it is dropped unused, and every
@@ -1907,14 +1984,17 @@ impl Live {
     }
 
     fn open_with(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>, hold: bool) -> Live {
+        #[cfg(unix)]
+        set_spawn_path(&home.host, keitora_tasks::unix_spawn_path_slot());
         let mut parts = SettingsParts::production(&home.host);
         // The shell lanes are quiet: no agent-update schedule probing or fetching.
         if home.real_projects() {
             parts.schedule = false;
         }
         let flows = FlowParts::production(taskkill(&home.host.spawn));
+        let flavor = host.as_ref().map(|h| h.host.rules().flavor());
         let tuning = SessionTuning {
-            live_launcher: live_launcher(&home),
+            live_launcher: live_launcher(&home, flavor),
             hold,
             ..SessionTuning::for_host(&home.host)
         };
@@ -1996,7 +2076,7 @@ impl Live {
     }
 
     /// [`Live::with_health`] whose sessions run on `host` with `tuning`.
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn with_sessions_and_health(
         home: Home,
         opener: Arc<dyn Opener>,

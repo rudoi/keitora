@@ -433,8 +433,9 @@ pub fn check_transfer_pair(from: CliKind, to: CliKind) -> Result<(), String> {
 pub fn resolve_project(
     user: &keitora_tasks::UserConfig,
     name: &str,
+    roots: &keitora_tasks::PathRoots,
 ) -> Result<keitora_tasks::ProjectConfig, String> {
-    user.project_config_by_name(name)
+    user.project_config_by_name(name, roots)
         .ok_or_else(|| format!("project `{name}` not found"))
 }
 
@@ -921,25 +922,27 @@ mod tests {
 
     #[test]
     fn resolve_project_finds_non_active_project() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let user = two_projects(tmp.path());
-        let config = resolve_project(&user, "proj-b").unwrap();
+        let config = resolve_project(&user, "proj-b", &roots).unwrap();
         assert_eq!(config.project.name, "proj-b");
         assert!(config.root.ends_with("proj-b"));
     }
 
     #[test]
     fn resolve_project_unknown_errors_without_fallback() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let user = two_projects(tmp.path());
         assert_eq!(
-            resolve_project(&user, "nope").map(|c| c.project.name),
+            resolve_project(&user, "nope", &roots).map(|c| c.project.name),
             Err("project `nope` not found".to_string())
         );
         // Registry keys are not names.
-        assert!(resolve_project(&user, "key-two").is_err());
+        assert!(resolve_project(&user, "key-two", &roots).is_err());
     }
 
     /// The production half of a source file: everything before its test module.
@@ -1008,10 +1011,6 @@ mod tests {
                 .collect();
             let code = code.join("\n");
             for word in forbidden {
-                // The registry defines the process-wide instance.
-                if name == "registry.rs" && word == concat!("global", "()") {
-                    continue;
-                }
                 assert!(!code.contains(word), "{name} contains `{word}`");
             }
         }
@@ -1242,13 +1241,14 @@ mod tests {
 
     #[test]
     fn source_cli_follows_entry_then_default() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let reg = registry_in(tmp.path());
         two_projects(tmp.path()).save_to(&reg).unwrap();
 
         let user = keitora_tasks::UserConfig::load_from(&reg).unwrap();
-        let config_b = resolve_project(&user, "proj-b").unwrap();
+        let config_b = resolve_project(&user, "proj-b", &roots).unwrap();
         // No entry, no default: Claude.
         assert_eq!(source_cli(&user, &config_b, "alpha"), CliKind::Claude);
         // No entry: the user default.
@@ -1268,7 +1268,7 @@ mod tests {
         )
         .unwrap();
         let user = keitora_tasks::UserConfig::load_from(&reg).unwrap();
-        let config_b = resolve_project(&user, "proj-b").unwrap();
+        let config_b = resolve_project(&user, "proj-b", &roots).unwrap();
         let mut with_default = user.clone();
         with_default.default_cli = Some(CliKind::Codex);
         assert_eq!(

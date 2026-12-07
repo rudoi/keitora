@@ -5,8 +5,8 @@
 //! keys, and formatting.  The pattern mirrors [`crate::discovery::set_project_worktrees_at`].
 //!
 //! **Project setters** operate on `<project_root>/keitora.toml`.
-//! **User setters** operate on the user registry file they are given (the process one is
-//! `user_config_path()`); none resolves it itself.
+//! **User setters** operate on the user registry file they are given (a run's is
+//! `PathRoots::registry_path`); none resolves it itself.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1155,6 +1155,7 @@ mod tests {
 
     #[test]
     fn write_project_settings_writes_all_three_providers_and_omits_empty() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         write_sample_project(tmp.path());
 
@@ -1199,7 +1200,7 @@ mod tests {
             .collect();
         assert_eq!(steps, vec!["/a"]);
         assert!(doc["dispatch"].get("claude_steps").is_none());
-        let cfg = crate::config::ProjectConfig::load(tmp.path()).expect("must load");
+        let cfg = crate::config::ProjectConfig::load(tmp.path(), &roots).expect("must load");
         assert_eq!(cfg.antigravity.path.as_deref(), Some("/usr/bin/agy"));
         assert_eq!(cfg.dispatch.antigravity_steps, vec!["/a"]);
 
@@ -1379,8 +1380,9 @@ mod tests {
         toml: &str,
     ) -> std::result::Result<crate::config::ProjectConfig, String> {
         let tmp = TempDir::new().unwrap();
+        let roots = crate::PathRoots::for_test(&tmp.path().join("roots"));
         std::fs::write(tmp.path().join("keitora.toml"), toml).unwrap();
-        crate::config::ProjectConfig::load(tmp.path()).map_err(|e| e.to_string())
+        crate::config::ProjectConfig::load(tmp.path(), &roots).map_err(|e| e.to_string())
     }
 
     const MINIMAL_PROJECT: &str = "[project]\nname = \"acme\"\n\n[tasks]\ndb_path = \"tasks.db\"\n";
@@ -1423,6 +1425,7 @@ mod tests {
 
     #[test]
     fn write_project_settings_drops_legacy_skip_permissions() {
+        let roots = crate::TempRoots::new();
         // The transactional writer must also clear the legacy alias.
         let tmp = TempDir::new().unwrap();
         std::fs::write(
@@ -1451,7 +1454,7 @@ mod tests {
             !raw.contains("skip_permissions"),
             "legacy skip_permissions must be removed:\n{raw}"
         );
-        let cfg = crate::config::ProjectConfig::load(tmp.path()).expect("must load");
+        let cfg = crate::config::ProjectConfig::load(tmp.path(), &roots).expect("must load");
         assert_eq!(cfg.claude.autonomy, Some(false));
     }
 

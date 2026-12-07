@@ -57,6 +57,7 @@ fn a_home_s_server_inherits_the_process_env_less_its_scrubbed_variables() {
     let (data, exe) = folders(tmp.path());
     let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let spec = LiveShellSpec {
+        rules: keitora_live::server::platform::current(),
         // The panes on the stock environment: no carrier is set.
         server: ServerSettings {
             pane_env: PaneEnv::Stock,

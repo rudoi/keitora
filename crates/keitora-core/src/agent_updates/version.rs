@@ -18,23 +18,17 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// are accepted silently, so a codex without this key is unaffected.
 pub const CODEX_NO_UPDATE_CHECK: [&str; 2] = ["-c", "check_for_update_on_startup=false"];
 
-/// The `PATH` a spawned CLI starts from, and its separator: the login-shell spawn path on
-/// unix (runs the login shell the first time), the process `PATH` on Windows.
-#[allow(clippy::disallowed_methods)] // removed when its last callers take the Run settings' spawn env
-pub fn base_spawn_path() -> (Option<String>, char) {
-    base_spawn_path_from(std::env::var_os("PATH"))
-}
-
-/// [`base_spawn_path`] with `path` as the `PATH` the app's children inherit (the Run
-/// settings' spawn environment): the login-shell spawn path on unix, `path` on Windows.
-pub fn base_spawn_path_from(path: Option<std::ffi::OsString>) -> (Option<String>, char) {
+/// The `PATH` a spawned CLI starts from, and its separator, as the run's `tools` say: their
+/// spawn path on unix (the login shell's first; it is asked until it answers), their `PATH`
+/// on Windows. Nothing without tools.
+pub fn base_spawn_path(tools: Option<&crate::run::ToolEnv>) -> (Option<String>, char) {
     #[cfg(unix)]
     {
-        let _ = path;
-        (keitora_tasks::unix_spawn_path(), ':')
+        (tools.and_then(crate::run::ToolEnv::unix_spawn_path), ':')
     }
     #[cfg(not(unix))]
     {
+        let path = tools.and_then(crate::run::ToolEnv::path);
         (path.map(|s| s.to_string_lossy().into_owned()), ';')
     }
 }
@@ -95,7 +89,7 @@ pub fn starts_with_semver(tok: &str) -> bool {
 pub type VersionCache = Mutex<HashMap<String, (Instant, Option<String>)>>;
 
 /// Cache-aware version lookup: a `Some` is kept per exe until it is invalidated, a `None`
-/// for [`keitora_tasks::DISCOVER_NONE_TTL`] (as CLI discovery does), then retried. `probe`
+/// for [`crate::run::tools::DISCOVER_NONE_TTL`] (as CLI discovery does), then retried. `probe`
 /// runs outside the lock.
 pub fn cached_version_with(
     cache: &VersionCache,
@@ -107,7 +101,7 @@ pub fn cached_version_with(
     if let Some((at, found)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(exe) {
         match found {
             Some(v) => return Some(v.clone()),
-            None if now.saturating_duration_since(*at) < keitora_tasks::DISCOVER_NONE_TTL => {
+            None if now.saturating_duration_since(*at) < crate::run::tools::DISCOVER_NONE_TTL => {
                 return None
             }
             None => {}
@@ -250,7 +244,7 @@ mod tests {
         assert_eq!(cached_version_with(&cache, "x", None, t0, &probe), None);
         assert_eq!(cached_version_with(&cache, "x", None, t0, &probe), None);
         assert_eq!(calls.get(), 1);
-        let later = t0 + keitora_tasks::DISCOVER_NONE_TTL;
+        let later = t0 + crate::run::tools::DISCOVER_NONE_TTL;
         let found = |_: &str, _: Option<&str>| Some("1.2.3".to_string());
         assert_eq!(
             cached_version_with(&cache, "x", None, later, &found).as_deref(),

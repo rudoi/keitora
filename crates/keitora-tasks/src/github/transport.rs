@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use std::time::Duration;
 
 use crate::backend::{BackendError, BackendResult};
-use crate::config::CommandNoWindow;
+use crate::spawn::gh_command;
 
 /// A single `gh` invocation.
 #[derive(Debug, Clone)]
@@ -40,40 +40,6 @@ pub(crate) trait GhTransport: Send + Sync {
 
 /// The remediation string attached to scope/auth failures.
 const SCOPE_REMEDIATION: &str = "run `gh auth refresh -s project`";
-
-/// A `gh` [`tokio::process::Command`] with `.no_window()` applied and an augmented
-/// PATH so the backend finds `gh` whether Keitora is launched from a terminal (full
-/// PATH) or the Dock (minimal PATH without Homebrew). Without the PATH fix, GUI
-/// launches report `gh` "not on PATH".
-///
-/// The PATH augmentation is unix-only: the extra dirs and the `:` PATH separator
-/// are POSIX-specific, and blindly re-joining a Windows `;`-separated PATH (with
-/// `C:\…` entries) on `:` would corrupt it. On non-unix we inherit the
-/// already-correct PATH unchanged.
-#[cfg(unix)]
-fn gh_command() -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("gh");
-    cmd.no_window();
-    // `var_os` + lossy so a non-UTF-8 PATH still augments (rather than dropping the
-    // inherited PATH, which would strip `gh`'s own `git` subprocess resolution).
-    let inherited = std::env::var_os("PATH");
-    let inherited = inherited.as_ref().map(|s| s.to_string_lossy());
-    cmd.env(
-        "PATH",
-        crate::config::prepend_path_dirs(&crate::config::extra_path_dirs(), inherited.as_deref()),
-    );
-    cmd
-}
-
-/// Non-unix: inherit the platform's (already-correct) PATH; see the unix variant.
-/// `.no_window()` suppresses the console window Windows would otherwise flash for
-/// every `gh` spawn from the GUI.
-#[cfg(not(unix))]
-fn gh_command() -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("gh");
-    cmd.no_window();
-    cmd
-}
 
 /// Real [`GhTransport`] over `tokio::process::Command` (program `gh`).
 pub(crate) struct GhCli {

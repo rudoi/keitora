@@ -93,6 +93,7 @@ fn server_of(bin: &Path, home: &Path, life: ServerLife) -> Server {
     .collect();
     let data = home.parent().unwrap().join("data");
     let spec = LiveShellSpec {
+        rules: &keitora_live::server::platform::MacRules,
         server: ServerSettings {
             life,
             pane_env: PaneEnv::Stock,
@@ -443,7 +444,12 @@ fn installers_stop(dir: &Dir, bin: &Path) -> i32 {
         life: ServerLife::Detached,
         ..ServerSettings::for_tests(bin.into(), dir.home())
     };
-    keitora_live::server::installed::stop_on(settings, &vars, Some(Arc::new(RealServerOps)))
+    keitora_live::server::installed::stop_on(
+        &keitora_live::server::platform::MacRules,
+        settings,
+        &vars,
+        Some(Arc::new(RealServerOps)),
+    )
 }
 
 #[test]

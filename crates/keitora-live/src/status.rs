@@ -232,7 +232,7 @@ impl StatusLink {
     }
 
     /// One heartbeat now (tests: the heartbeat thread beats every few seconds).
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn beat(&self, now_ms: i64) {
         self.publisher.beat(now_ms);
     }

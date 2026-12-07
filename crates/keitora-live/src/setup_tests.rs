@@ -66,7 +66,7 @@ fn registry(th: &TestHome) -> UserConfig {
 
 /// Project `key`'s config, as the home resolves it.
 fn config(th: &TestHome, key: &str) -> keitora_tasks::ProjectConfig {
-    keitora_tasks::effective_config(&registry(th).projects[key]).unwrap()
+    keitora_tasks::effective_config(&registry(th).projects[key], &th.path_roots()).unwrap()
 }
 
 /// `pc`'s tracked worktrees as the picker sends them, without `drop`.

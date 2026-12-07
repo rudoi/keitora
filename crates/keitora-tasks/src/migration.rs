@@ -54,15 +54,15 @@ impl LegacyConfig {
 /// `resolve()` to decide what to do.
 ///
 /// Algorithm:
-/// 1. `$KEITORA_SHARED_DIR` takes precedence — return `$KEITORA_SHARED_DIR/task-config.json`
-///    unconditionally (even if it does not exist; the caller checks existence).
+/// 1. `shared_dir` (the CLI's `$KEITORA_SHARED_DIR`) takes precedence — return
+///    `<shared_dir>/task-config.json` unconditionally (even if it does not exist; the
+///    caller checks existence).
 /// 2. Otherwise walk up from the git toplevel (or cwd if not in a repo), up to 8
 ///    levels, trying `<dir>/keitora-worktrees/shared/task-config.json` then
 ///    `<dir>/shared/task-config.json` at each level.
-pub fn find_legacy_config() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("KEITORA_SHARED_DIR") {
-        let candidate = PathBuf::from(dir).join("task-config.json");
-        return Some(candidate);
+pub fn find_legacy_config(shared_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = shared_dir {
+        return Some(dir.join("task-config.json"));
     }
 
     let start = git_toplevel()
@@ -196,14 +196,18 @@ fn deprecation_warning(keitora_toml: &Path) -> String {
 /// On success, prints the deprecation warning to stderr and returns the freshly
 /// loaded [`ProjectConfig`]. Idempotent: if the target `keitora.toml` already
 /// exists, returns the existing config with no warning. The project is registered in
-/// the user registry at `registry`.
-pub fn migrate_legacy(registry: &Path, legacy_path: &Path) -> Result<(ProjectConfig, bool)> {
+/// the user registry at `registry`; the returned config's `~` paths expand under `roots`.
+pub fn migrate_legacy(
+    registry: &Path,
+    legacy_path: &Path,
+    roots: &crate::PathRoots,
+) -> Result<(ProjectConfig, bool)> {
     let project_root = derive_project_root(legacy_path);
     let migrated = migrate_legacy_inner(registry, legacy_path, &project_root)?;
 
     // Load the freshly written (or pre-existing) keitora.toml so resolution returns
     // a fully-canonicalized ProjectConfig.
-    let cfg = ProjectConfig::load(&project_root)
+    let cfg = ProjectConfig::load(&project_root, roots)
         .map_err(|e| Error::Config(format!("loading migrated keitora.toml: {e}")))?;
 
     // `wrote` reflects whether a new keitora.toml was actually written (vs an
@@ -251,6 +255,7 @@ pub fn migrate_legacy_inner(
     let cfg = ProjectConfig {
         root: project_root.to_path_buf(),
         effective_worktrees: None,
+        roots: None,
         project: ProjectMeta {
             name: name.clone(),
             worktrees_dir: Some(default_worktrees_dir()),
@@ -306,6 +311,7 @@ mod tests {
 
     #[test]
     fn migrates_legacy_json_to_toml_and_is_idempotent() {
+        let roots = crate::TempRoots::new();
         // The migration registers in the user registry it is given: a tempdir one.
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().canonicalize().unwrap();
@@ -348,7 +354,7 @@ mod tests {
         assert_eq!(written, project_root.join("keitora.toml"));
 
         // Load and assert each field.
-        let cfg = ProjectConfig::load(&project_root).unwrap();
+        let cfg = ProjectConfig::load(&project_root, &roots).unwrap();
         assert_eq!(
             cfg.project.name, "keitora",
             "name = basename of project_root"

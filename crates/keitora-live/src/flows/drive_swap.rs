@@ -105,7 +105,6 @@ impl SwapRuntime {
 
     /// Shorter timeouts, for tests.
     #[cfg(test)]
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn set_timeouts(&self, confirm: Duration, run: Duration) {
         *lock(&self.timeouts) = Some((confirm, run));
     }

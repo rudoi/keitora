@@ -1324,15 +1324,18 @@ impl LocalStore {
     }
 
     /// Record `worktree`'s finished turn: bumps `turn` (the first is 1) and keeps the
-    /// last message, truncated. Returns the new turn.
+    /// last message, truncated. Returns the new turn. Tests only: hooks record through
+    /// [`Self::record_hook_event`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn session_reply_record(&self, worktree: &str, last_message: &str) -> Result<i64> {
         self.session_reply_record_for_turn(worktree, last_message, None, None)
     }
 
-    /// [`Self::session_reply_record`] for the Stop of turn `turn_id` in agent session
-    /// `session_id`. A repeat of the stored `turn_id` (a Stop that reached the CLI
-    /// twice) does not bump: it only fills a stored empty message with a non-empty
-    /// one, and returns the existing turn. With a `session_id` the stored session
+    /// Record `worktree`'s finished turn for the Stop of turn `turn_id` in agent session
+    /// `session_id`: bumps `turn` (the first is 1), keeps the last message, truncated,
+    /// and returns the new turn. A repeat of the stored `turn_id` (a Stop that reached
+    /// the CLI twice) does not bump: it only fills a stored empty message with a
+    /// non-empty one, and returns the existing turn. With a `session_id` the stored session
     /// must match too, since a new session (after a reset or wake) numbers its turns
     /// afresh; without one the turn id alone decides. Any other call bumps and
     /// stores both ids (`None` clears them).

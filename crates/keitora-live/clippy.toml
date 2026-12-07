@@ -1,37 +1,15 @@
 # The real backend reads and writes only its home's registry file, never the process-wide
-# one: the registry, tools and homes come from RunSettings, and these forms resolve the
-# registry, the active project, Keitora's home or another per-user folder from the
-# process environment. Clippy ignores an entry whose crate is not a dependency and only
-# warns on one naming a missing item, so check its output for "does not refer to".
+# one: the registry, tools and homes come from RunSettings, and these forms resolve a
+# project or a per-user folder from the process environment or working directory. Clippy
+# ignores an entry whose crate is not a dependency and only warns on one naming a missing
+# item, so check its output for "does not refer to".
 disallowed-methods = [
-    { path = "keitora_tasks::UserConfig::load", reason = "use UserConfig::load_from(&home.registry)" },
-    { path = "keitora_tasks::user_config_path", reason = "the registry is the Home's" },
-    { path = "keitora_tasks::resolve_active", reason = "use the registry's active entry" },
-    { path = "keitora_tasks::keitora_home", reason = "resolves from the process environment or the OS profile folder; take the path from RunSettings" },
-    { path = "keitora_tasks::resolve", reason = "resolves the process registry; use the Home's" },
-    { path = "keitora_tasks::Config::find_active", reason = "resolves the process registry" },
+    { path = "keitora_tasks::resolve", reason = "resolves from the process's working directory; use the Home's view" },
     { path = "keitora_tasks::migrate_legacy", reason = "writes a registry and a keitora.toml: through State::registry_for_write" },
-    { path = "keitora_tasks::status_db_path", reason = "the status DB is under the Home" },
-    { path = "keitora_tasks::hook_log::hook_log_dir", reason = "the hook log is under the Home" },
-    { path = "keitora_tasks::hook_log::hook_log_path", reason = "the hook log is under the Home" },
-    { path = "keitora_tasks::ProjectConfig::resolve_sidecar_path", reason = "its default is the process config home" },
-    { path = "keitora_tasks::managed_keitora_bin_dir", reason = "resolves from the process environment or the OS profile folder; take the path from RunSettings" },
     { path = "dirs::config_dir", reason = "resolves from the process environment or the OS profile folder; take the path from RunSettings" },
     { path = "dirs::data_dir", reason = "resolves from the process environment or the OS profile folder; take the path from RunSettings" },
     { path = "dirs::data_local_dir", reason = "resolves from the process environment or the OS profile folder; take the path from RunSettings" },
     { path = "dirs::home_dir", reason = "resolves from the process environment or the OS profile folder; take the path from RunSettings" },
-    { path = "keitora_tasks::keitora_on_path", reason = "the host's PATH: only the hook writer's LivePaths::discover names it" },
-    { path = "keitora_tasks::keitora_on_path_fresh", reason = "the host's PATH: only the hook writer's LivePaths::discover names it" },
-    { path = "keitora_tasks::bundled_cli", reason = "the app's own CLI: only the hook writer's LivePaths::discover names it" },
-    { path = "keitora_tasks::Config::resolved_worktrees", reason = "use resolved_worktrees_with" },
-    { path = "keitora_core::projects::list_projects", reason = "use project_summaries" },
-    { path = "keitora_core::projects::current_project", reason = "use registry::active_summary" },
-    { path = "keitora_core::projects::projects_overview", reason = "use project_overviews" },
-    { path = "keitora_core::projects::worktrees::worktrees", reason = "use worktrees_in_with" },
-    { path = "keitora_core::projects::worktrees::worktrees_in", reason = "use worktrees_in_with" },
-    { path = "keitora_core::projects::worktrees::set_worktrees", reason = "writes the process registry" },
-    { path = "keitora_core::projects::stores::registry", reason = "loads the process registry; use State::load" },
-    { path = "keitora_core::projects::stores::shared", reason = "the process-wide read handles; the backend keeps its own" },
     # Registry and project-config writers: registry and keitora.toml writes go through
     # State::registry_for_write (or the settings' writable), which checks the file
     # round-trips first (the keitora CLI writes it too); the call site allows the ban with
@@ -78,28 +56,12 @@ disallowed-methods = [
     { path = "keitora_tasks::current_worktree", reason = "the process's working directory; the app acts as keitora" },
     { path = "keitora_tasks::current_worktree_in", reason = "runs git; the app acts as keitora" },
     { path = "keitora_tasks::git_toplevel", reason = "the process's working directory" },
-    { path = "keitora_tasks::config_path", reason = "resolves a config from the process's working directory" },
     # herdr environments that resolve the Keitora home from the process.
     { path = "keitora_live::server::herdr::keitora_home", reason = "the herdr environment and the Keitora home come from RunSettings" },
-    { path = "keitora_core::projects::worktrees::create_worktree", reason = "writes the process registry" },
-    { path = "keitora_core::projects::registry::migrate_legacy", reason = "writes the process registry" },
-    { path = "keitora_core::projects::registry::remove_project", reason = "use remove_project_at" },
-    { path = "keitora_core::projects::registry::reorder_projects", reason = "use reorder_projects_at" },
-    { path = "keitora_core::projects::registry::set_active", reason = "use set_active_at" },
-    { path = "keitora_core::projects::registry::onboard", reason = "use onboard_at" },
-    { path = "keitora_core::projects::open::resolve_worktree_dir", reason = "use resolve_worktree_dir_in" },
-    { path = "keitora_core::projects::open::open_worktree_shell", reason = "use the Opener" },
-    # The settings services: tools are found in the Home's own places, and nothing is
-    # cleaned up or pruned under a Keitora home (nothing is installed).
-    { path = "keitora_tasks::discover_cli_cached", reason = "machine discovery; the Home says where tools are" },
-    { path = "keitora_tasks::discover_cli", reason = "machine discovery; the Home says where tools are" },
+    # The settings services: nothing is cleaned up or pruned under a Keitora home (nothing
+    # is installed).
     { path = "keitora_core::deps::tier2::cleanup_staging", reason = "deletes under a Keitora home" },
     { path = "keitora_core::deps::tier2::prune", reason = "deletes under a Keitora home" },
-    # The transfer registry: the backend keeps its own handle, never the process-wide one
-    # (the free trail helpers write to that one).
-    { path = "keitora_core::transfer::registry::TransferRegistry::global", reason = "the process-wide registry; the backend keeps its own" },
-    { path = "keitora_core::transfer::registry::trail", reason = "writes the process-wide registry; use trail_on on the backend's" },
-    { path = "keitora_core::transfer::registry::trail_warn", reason = "writes the process-wide registry; use trail_on on the backend's" },
     # A launch token: only the flow guard makes one, from a vetted CLI.
     { path = "keitora_core::transfer::seams::VettedExe::host_trusted", reason = "only FlowGuard::vet_live_codex makes a launch token" },
     # env reads: as the workspace's clippy.toml (which this file shadows) bans them; the
