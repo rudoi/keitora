@@ -28,7 +28,8 @@ pub struct UpdatesState {
     /// The version whose banner the user dismissed; a different version shows again.
     pub dismissed_version: Option<String>,
     pub current_version: String,
-    /// Installing restarts the app's terminal server, and so its sessions.
+    /// Installing may restart the app's terminal server, and so its sessions (unless the
+    /// update keeps its build, which can't be told before it is downloaded).
     pub restarts_terminals: bool,
 }
 
@@ -198,7 +199,7 @@ pub fn banner_of(state: &UpdatesState) -> Option<UpdateBanner> {
         text: match failed {
             Some(e) => format!("Update failed: {e}"),
             None if state.restarts_terminals => {
-                format!("Keitora {version} is available. Installing restarts the terminals.")
+                format!("Keitora {version} is available. Installing may restart the terminals.")
             }
             None => format!("Keitora {version} is available. Your sessions keep running."),
         },
@@ -535,18 +536,28 @@ mod tests {
         assert_eq!(banner_of(&s), None);
     }
 
-    /// With the app's own terminal server, installing restarts its sessions: the banner
-    /// says so instead of promising they keep running.
+    /// With the app's own terminal server, installing may restart its sessions (on either
+    /// system: an update of the same build keeps it, but that can't be told before the
+    /// download): the banner says so instead of promising they keep running, or that they
+    /// restart.
     #[test]
-    fn the_banner_warns_when_installing_restarts_the_terminals() {
+    fn the_banner_warns_when_installing_may_restart_the_terminals() {
         let s = UpdatesState {
             restarts_terminals: true,
             ..with_status(available())
         };
+        let text = banner_of(&s).unwrap().text;
         assert_eq!(
-            banner_of(&s).unwrap().text,
-            "Keitora 0.4.1 is available. Installing restarts the terminals."
+            text,
+            "Keitora 0.4.1 is available. Installing may restart the terminals."
         );
+        assert!(!text.contains("keep running"), "{text}");
+        // A failure still says only what failed.
+        let failed = UpdatesState {
+            error: Some("no space".into()),
+            ..s
+        };
+        assert_eq!(banner_of(&failed).unwrap().text, "Update failed: no space");
     }
 
     #[test]

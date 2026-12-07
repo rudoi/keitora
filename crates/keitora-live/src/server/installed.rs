@@ -8,6 +8,9 @@
 //! (`--herdr-patched-bin`), else the bundled one beside the app. The exit codes are the NSIS
 //! contract: `0` stopped or nothing to stop, `1` it runs and could not be stopped (`2`, an
 //! older build without the flag, is the installer's own reading of a parse failure).
+//!
+//! [`running_build`] reads, for the same server, which build its launch record says it runs:
+//! an in-app update on macOS leaves a server of the staged build running.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -58,6 +61,25 @@ pub fn installed_server_paths(homes: &Homes) -> ServerPaths {
     )
 }
 
+/// Whether the installer's own `--stop-managed-server`, run with no flags (`bare`: the Run
+/// settings that call resolves), names the server a run on `settings` with `pin` starts: the
+/// same herdr home, sockets and build setting ([`installed_server_paths`]). A pinned build, a
+/// run without a home, or a bare call that resolved none never match: that server is the run's
+/// own to stop.
+pub fn installer_names_server(
+    settings: &RunSettings,
+    pin: Option<&Path>,
+    bare: Option<&RunSettings>,
+) -> bool {
+    if pin.is_some() {
+        return false;
+    }
+    match (&settings.homes, bare.and_then(|b| b.homes.as_ref())) {
+        (Some(run), Some(bare)) => installed_server_paths(run) == installed_server_paths(bare),
+        _ => false,
+    }
+}
+
 /// Stop the home's server for an install: see the module doc. `exe` is the running app.
 pub fn stop_installed(settings: &RunSettings, pin: Option<PathBuf>, exe: Option<&Path>) -> i32 {
     let server = match installed_server(settings, pin, exe) {
@@ -76,6 +98,39 @@ pub fn stop_installed(settings: &RunSettings, pin: Option<PathBuf>, exe: Option<
         settings.spawn_env.pairs(),
         real_ops(),
     )
+}
+
+/// The build the home's server runs, by its launch record, for an update that may spare it
+/// (see [`running_build_on`]): the server [`stop_installed`] would stop, found the same way.
+/// `None` when no home, no build or no launch record names a live server's build. Only reads.
+pub fn running_build(
+    settings: &RunSettings,
+    pin: Option<PathBuf>,
+    exe: Option<&Path>,
+) -> Option<String> {
+    let server = installed_server(settings, pin, exe)
+        .ok()
+        .or_else(|| unnamed_server(settings, exe))?;
+    running_build_on(
+        super::platform::current(),
+        server,
+        settings.spawn_env.pairs(),
+        real_ops(),
+    )
+}
+
+/// The fingerprint the launch record in `server`'s home names, when that record names a
+/// process alive now with the start time it recorded ([`Server::running_build`]), through
+/// `ops` (`None`: this platform starts no server, so none runs). Reads the record and the
+/// process's facts only: nothing is started, stopped or written.
+pub fn running_build_on(
+    rules: &'static dyn super::platform::PlatformRules,
+    server: ServerSettings,
+    vars: &[(OsString, OsString)],
+    ops: Option<Arc<dyn ServerOps>>,
+) -> Option<String> {
+    let home = ServerHome::to_stop(rules, server, vars).ok()?;
+    Server::new(home, ops?).running_build()
 }
 
 /// On a Mac, the home's server when no build is there to name it: one may still run from a

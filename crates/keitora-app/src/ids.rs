@@ -339,6 +339,12 @@ pub const RECOVERY_SPINNER: &str = "recovery-spinner";
 pub const RECOVERY_TEXT: &str = "recovery-text";
 pub const RECOVERY_COUNT: &str = "recovery-count";
 pub const RECOVERY_RESUME: &str = "recovery-resume";
+/// The restart strip (the adopted server's start inputs changed), its text, its Restart
+/// button and its dismiss.
+pub const RESTART_ADVISED_BANNER: &str = "restart-advised-banner";
+pub const RESTART_ADVISED_TEXT: &str = "restart-advised-text";
+pub const RESTART_ADVISED: &str = "restart-advised";
+pub const RESTART_ADVISED_DISMISS: &str = "restart-advised-dismiss";
 /// The app update banner, its text, its buttons and its busy spinner.
 pub const UPDATE_BANNER: &str = "update-banner";
 pub const UPDATE_TEXT: &str = "update-text";

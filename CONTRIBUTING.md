@@ -111,7 +111,7 @@ still running, stop it by PID.
 | Command | What it does |
 | --- | --- |
 | `pwsh scripts/test-home.ps1` | Create a Test home (see above) |
-| `pwsh scripts/bundle.ps1` | Build the installer |
+| `pwsh scripts/bundle.ps1 -SidecarDir <sidecar>` | Build the installer (Windows needs the keitora-herdr sidecar or `-NoSidecar`) |
 | `pwsh scripts/perf.ps1` | Perf regression gate |
 | `cargo test --workspace` | Rust tests |
 | `yarn test` | Release-script tests (Vitest) |

@@ -358,6 +358,10 @@ pub enum Expect<'a> {
     Program(&'a Path),
     /// This user's: a descendant recorded by its PID and start time.
     Descendant,
+    /// This user's, and still reported as running exactly this path (empty: none can be read),
+    /// whatever file is there now: a server adopted by its launch record after an update
+    /// replaced or moved its program's file, so the file can no longer show it.
+    Reported(&'a Path),
 }
 
 /// End the one process `id` (`SIGKILL`), once it is certainly the one meant. The failure of
@@ -396,6 +400,11 @@ pub fn kill(id: ProcessId, expect: Expect<'_>) -> io::Result<()> {
         }
         if !runs_file(id.pid, image) {
             return refuse("its program was replaced");
+        }
+    }
+    if let Expect::Reported(image) = expect {
+        if f.image.as_bytes() != image.as_os_str().as_bytes() {
+            return refuse(&format!("it runs {:?}", f.image));
         }
     }
     match watch.ended(Some(Duration::ZERO)) {

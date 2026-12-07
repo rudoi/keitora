@@ -1214,6 +1214,7 @@ impl Sessions {
                     // As the session list counts them: a lane mid-launch is not yet one.
                     session_count: self.map.all().len() as u32,
                     restartable: true,
+                    restart_advised: st.restart_advised,
                     ..DaemonInfo::never_started()
                 },
                 DaemonStats {

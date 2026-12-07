@@ -52,10 +52,15 @@ The first Windows bundle downloads NSIS 3.09 and its plugins into the user cache
 reuse them. The DMG is made by `hdiutil` (`tools/keitora-bundle/src/dmg.rs`).
 
 ```powershell
-pwsh scripts/bundle.ps1                 # build, package, publish
-pwsh scripts/bundle.ps1 -SkipBuild      # package the release build already there
-pwsh scripts/bundle.ps1 -Jobs 8
+pwsh scripts/bundle.ps1 -SidecarDir target\keitora-herdr\<build id>\sidecar   # build, package, publish
+pwsh scripts/bundle.ps1 -SidecarDir <sidecar> -SkipBuild   # package the release build already there
+pwsh scripts/bundle.ps1 -SidecarDir <sidecar> -Jobs 8
+pwsh scripts/bundle.ps1 -NoSidecar      # development only: an installer without keitora-herdr
 ```
+
+On Windows a bundle without the sidecar is refused unless `-NoSidecar` (`--no-sidecar` on
+`keitora-bundle`) says so. Such an installer never stops the server or touches the installed
+`herdr\`, so it can't half-delete a working install. Never publish one.
 
 On a Mac, build the helper once, then bundle with its folder (a Mac bundle without it is refused):
 
@@ -135,13 +140,23 @@ used or touched.
   fork's `LICENSE` and `NOTICE`, a third-party list with each crate's license files, libghostty-vt
   and the ConPTY runtime's MIT notices) and `build-info.json` (version, commit, file hashes).
 - **Bundled.** `-SidecarDir <that sidecar folder>` (or `KEITORA_SIDECAR_DIR`). The bundle checks
-  the folder is whole and the pinned build, then maps `herdr\` and `licenses\` into the install
+  the folder is whole and the pinned build, then installs `herdr\` and `licenses\` into the install
   folder. Only `herdr\` goes on an agent pane's `PATH`, so the app and its uninstaller never reach
   one. macOS waits for the fork's macOS build.
-- **Installer.** cargo-packager's template plus two marked blocks (`packaging/nsis/`): install and
-  uninstall run the installed app's `--stop-managed-server` after the running-app check, then clear
-  `herdr\`, so the server's locked files can be replaced and no stale file stays beside it. A pristine
-  copy of the template is kept and checked against the packager's own on every Windows bundle.
+- **Build fingerprint.** The bundle hashes the build's identity (its version, protocol and the
+  hash of every file in `build-info.json`, taken before signing) and stages the result as
+  `herdr\build-fingerprint`: the fingerprint on line 1, the version on line 2. Signing changes
+  the exe's bytes but not the fingerprint, so two releases of one fork build match.
+- **Installer.** cargo-packager's template plus marked blocks (`packaging/nsis/`). The bundle
+  renders a copy of the template with the fingerprint and the list of `herdr\` files, and the
+  installer installs `herdr\` itself (it is not one of the packager's resources). After the
+  running-app check it compares the installed `herdr\build-fingerprint` with its own and checks
+  every file is there. If both match it leaves the server running and `herdr\` alone. Otherwise
+  it runs the installed app's `--stop-managed-server`, clears `herdr\` (so the server's locked
+  files can be replaced and no stale file stays beside it) and installs the files. The
+  uninstaller always stops the server and removes `herdr\`. An installer built with
+  `--no-sidecar` never stops the server or touches `herdr\`. A pristine copy of the template is
+  kept and checked against the packager's own on every Windows bundle.
 - **Signed with the app.** cargo-packager Authenticode-signs only the app, the installer and the
   uninstaller, so the bundle packs a copy of the sidecar (in `target\keitora-bundle\bin\sidecar`;
   the build's folder stays as built) and signs its `keitora-herdr.exe` with the same settings
@@ -163,7 +178,7 @@ decide which (`keitora_core::run`). There are no sign-offs and no switches in Se
 - **One terminal server per home.** A lane's shell runs on the home's own keitora-herdr server
   (`<data folder>\live-herdr`), never on your own herdr. The server outlives the app, so lanes
   keep running across a restart, and the next start adopts it only once it passes every
-  ownership check. The installer, and `keitora-app --stop-managed-server`, stop it.
+  ownership check. `keitora-app --stop-managed-server` stops it; the installer runs that only when the bundled build changed.
 - **What the app does on a home.** Everything the app offers works the same on any home: agents
   launch on lanes, projects, worktrees and settings can be edited, tasks change, and dispatch and
   drive requests are served. Requests are served only while no other Keitora app holds the home's
@@ -192,8 +207,12 @@ The installed app updates itself the way the Tauri Keitora did, from the same ch
 - **One unit.** An update replaces everything shipped together: the NSIS installer rewrites the
   whole install folder (the app, the bundled `keitora-herdr` and its `conpty/` files), and the
   macOS update swaps the whole `.app` (which must hold the app and every executable the installed
-  bundle has). The app stops its own managed server before the installer runs. One version names
-  the whole unit.
+  bundle has). One version names the whole unit. The terminal server is kept when it can be: on
+  macOS the app stops its managed server before swapping the bundle unless the new bundle carries
+  the same keitora-herdr build; on Windows the installer stops it only when the build changed.
+  The new app adopts a kept server on its first start. A build with no fingerprint (an older
+  release) counts as changed, so the first update onto a release that carries one restarts the
+  terminals once. The update banner therefore says installing "may" restart them.
 - **How it installs.** Applying only stages the verified installer; the app quits (its windows
   close through their close path) and starts it once its loop has ended:
   `Keitora_<v>_x64-setup.exe /P /R /NS` (passive, relaunch, shortcuts left as they are),
@@ -220,7 +239,8 @@ GitHub release. It publishes only when both platforms built. The tag must name t
 version. A pull request touching the release's files, a manual run or the weekly schedule builds
 both platforms unsigned, as artifacts, and publishes nothing. A manual run with `signed-trial`
 ticked signs and notarizes the Mac app without publishing. The workflow's header comment has the
-details.
+details. While the fork isn't hosted, the unsigned Windows build passes `-NoSidecar`; a
+signed release always carries the sidecar.
 
 **Dry run** (Windows): `pwsh scripts/release-dry-run.ps1 -Fork <keitora-herdr checkout>` (or
 `-NoSidecar`) runs the same steps locally (sidecar, bundle, then `keitora-bundle check-release`,

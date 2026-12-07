@@ -10,6 +10,9 @@
 //!   this process created and the allowlisted stream port.
 //! - [`isolation`], [`job`], [`winproc`]: the process, pipe, marker and Job ownership on
 //!   Windows; `mac`: the process and socket ownership on a Mac.
+//! - [`start_record`], [`launch_record`]: what a start wrote of the process it spawned (the
+//!   start record, a Mac ownership guard; the launch record, which build it ran). The bundled
+//!   build's fingerprint file is `keitora_core::herdr_build`.
 //! - [`lifecycle`]: the [`Server`] (its home, ensure, verbs and stop); [`installed`]: the
 //!   installer's stop of the home's server ([`stop_installed`]); [`gate`]: the checks against the user's own herdr before a lane's pane is made;
 //!   [`agent`]: the vet and launch grammar of the user's own agent CLIs.
@@ -22,6 +25,7 @@ pub mod herdr;
 pub mod installed;
 pub mod isolation;
 pub mod job;
+pub mod launch_record;
 pub mod lifecycle;
 #[cfg(any(test, feature = "test-support"))]
 pub mod live_fakes;

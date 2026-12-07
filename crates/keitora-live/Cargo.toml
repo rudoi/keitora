@@ -33,6 +33,8 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 keitora-term = { path = "../keitora-term", features = ["herdr"] }
 async-channel = "2"
 log = "0.4"
+# The launch record's digest of what the server was started with.
+sha2 = "0.10"
 
 # The flow guard holds a vetted exe open and reads its final path by handle.
 [target.'cfg(windows)'.dependencies]

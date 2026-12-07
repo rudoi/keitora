@@ -772,6 +772,27 @@ fn the_log_records_calls_in_order_even_when_they_fail() {
 }
 
 #[test]
+fn restart_advice_is_told_only_while_connected_and_any_stop_clears_it() {
+    let (m, _) = mock("normal");
+    let mut rx = m.subscribe();
+    assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
+    m.set_restart_advised(true);
+    let d = block_on(m.daemon_status()).unwrap();
+    assert!(d.restart_advised && d.state == DaemonState::Connected);
+    assert!(matches!(&drain(&mut rx)[..], [Event::DaemonStatus(d)] if d.restart_advised));
+    // A user restart stops the server: nothing is left to apply.
+    block_on(m.daemon_restart()).unwrap();
+    assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
+    // Nor after a shutdown; and a stopped server is never told.
+    m.tick();
+    m.set_restart_advised(true);
+    block_on(m.daemon_shutdown()).unwrap();
+    assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
+    m.set_restart_advised(true);
+    assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
+}
+
+#[test]
 fn daemon_restart_walks_through_recovery() {
     let (m, _) = mock("offline");
     let mut rx = m.subscribe();

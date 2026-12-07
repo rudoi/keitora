@@ -2408,6 +2408,69 @@ fn a_stale_exit_tells_recovery_nothing() {
     assert_eq!(se.daemon_info().state, DaemonState::Connected);
 }
 
+/// A start that adopts a server started with other inputs says, while it runs, that a
+/// restart would apply them; a stop, an exit, a failed start and a start afresh clear it.
+#[test]
+fn the_daemon_info_says_restart_advised_after_an_adopt_with_drift_and_clears_on_stop() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (_tmp, sb) = test_home();
+    let b = backend(&sb, &Arc::new(FakeHost::default()));
+    let host = Arc::new(FakeHost::default());
+    let (se, _rx) = recorded(&b, &host);
+    let adopt_drifted = || {
+        host.leave_running();
+        host.adopt_drifted.store(true, SeqCst);
+    };
+    let advised = || {
+        // Only ever said while connected.
+        let info = se.daemon_info();
+        if info.restart_advised {
+            assert_eq!(info.state, DaemonState::Connected, "{info:?}");
+        }
+        info.restart_advised
+    };
+    // A start afresh, and an adoption with the same inputs: nothing to apply.
+    se.boot(b.state()).unwrap();
+    assert!(!advised());
+    host.leave_running();
+    se.recovery_start(b.state(), false).unwrap();
+    assert!(!advised());
+
+    // Adopted with other inputs: said while it runs.
+    adopt_drifted();
+    se.recovery_start(b.state(), false).unwrap();
+    assert!(advised());
+    assert!(se.daemon_info().restartable);
+    // A user restart stops it and starts it afresh.
+    se.recovery_start(b.state(), true).unwrap();
+    assert!(!advised());
+
+    // A stop on purpose.
+    adopt_drifted();
+    se.recovery_start(b.state(), false).unwrap();
+    assert!(advised());
+    se.stopped("stopped on purpose");
+    assert_eq!(se.daemon_info().state, DaemonState::Disconnected);
+    assert!(!se.daemon_info().restart_advised);
+
+    // An exit.
+    adopt_drifted();
+    se.recovery_start(b.state(), false).unwrap();
+    assert!(advised());
+    let (epoch, _) = se.server_for_test();
+    se.server_gone(b.state(), epoch, "test exit");
+    assert_eq!(se.daemon_info().state, DaemonState::Disconnected);
+    assert!(!se.daemon_info().restart_advised);
+
+    // A failed start.
+    adopt_drifted();
+    se.recovery_start(b.state(), false).unwrap();
+    assert!(advised());
+    host.set_occupied(true);
+    assert!(se.recovery_start(b.state(), false).is_err());
+    assert!(!se.daemon_info().restart_advised);
+}
+
 /// Two starts never name the same instance, even on a host that reuses the server's pid
 /// (recovery drops a death of the instance it last saw die).
 #[test]

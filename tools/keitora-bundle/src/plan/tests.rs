@@ -313,21 +313,59 @@ fn the_macos_build_targets_macos_12() {
     );
 }
 
-#[test]
-fn a_macos_bundle_needs_the_helper() {
-    let e = require_sidecar(Host::MacOs, None).unwrap_err();
-    assert!(e.contains("--sidecar-dir"), "{e}");
-    let given = Sidecar {
+/// A sidecar as `plan::sidecar` returns it, for the refusal rules (its fields aren't read).
+fn given_sidecar() -> Sidecar {
+    Sidecar {
         dir: abs("sidecar"),
         version: WANT.into(),
-    };
+        info: Default::default(),
+        fingerprint: String::new(),
+    }
+}
+
+#[test]
+fn a_macos_bundle_needs_the_helper() {
+    let e = require_sidecar(Host::MacOs, None, false).unwrap_err();
+    assert!(e.contains("--sidecar-dir"), "{e}");
+    let given = given_sidecar();
     for host in [Host::MacOs, Host::Windows] {
         assert_eq!(
-            require_sidecar(host, Some(given.clone())),
+            require_sidecar(host, Some(given.clone()), false),
             Ok(Some(given.clone()))
         );
     }
-    assert_eq!(require_sidecar(Host::Windows, None), Ok(None));
+}
+
+#[test]
+fn a_windows_bundle_without_a_sidecar_is_refused_unless_it_opts_out() {
+    let e = require_sidecar(Host::Windows, None, false).unwrap_err();
+    for says in [
+        "keitora-herdr",
+        "--sidecar-dir",
+        env::SIDECAR_DIR,
+        "--no-sidecar",
+    ] {
+        assert!(e.contains(says), "{says}: {e}");
+    }
+    assert_eq!(require_sidecar(Host::Windows, None, true), Ok(None));
+}
+
+#[test]
+fn a_macos_bundle_cannot_opt_out() {
+    let e = require_sidecar(Host::MacOs, None, true).unwrap_err();
+    assert!(e.contains("--sidecar-dir"), "{e}");
+    assert!(e.contains("Windows dry runs only"), "{e}");
+    // Without the flag the error doesn't mention it.
+    let e = require_sidecar(Host::MacOs, None, false).unwrap_err();
+    assert!(!e.contains("--no-sidecar"), "{e}");
+}
+
+#[test]
+fn opting_out_and_giving_a_sidecar_together_is_refused() {
+    for host in [Host::Windows, Host::MacOs] {
+        let e = require_sidecar(host, Some(given_sidecar()), true).unwrap_err();
+        assert!(e.contains("both given"), "{e}");
+    }
 }
 
 #[cfg(unix)]
@@ -417,6 +455,34 @@ fn signing_settings_reach_the_config() {
 
 const WANT: &str = "0.9.5-keitora.0123456789ab";
 
+/// The SHA-256 of an empty file: every fixture's herdr files are empty.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// `build-info.json` as `scripts/herdr-fork-build.py` writes it, listing `files` (paths relative
+/// to the sidecar root) as empty files.
+fn build_info(version: &str, files: &[String]) -> String {
+    let files: serde_json::Map<String, serde_json::Value> = files
+        .iter()
+        .map(|f| (f.clone(), EMPTY_SHA256.into()))
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": version,
+        "build_id": "0123456789ab",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "protocol": 3,
+        "zig": "0.14.1",
+        "files": files,
+    }))
+    .unwrap()
+}
+
+/// The herdr files of a Windows sidecar, relative to its root.
+fn windows_herdr_files() -> Vec<String> {
+    std::iter::once("herdr/keitora-herdr.exe".to_string())
+        .chain(CONPTY_SET.iter().map(|f| format!("herdr/{f}")))
+        .collect()
+}
+
 /// A sidecar folder as `scripts/herdr-fork-build.py` writes it.
 fn sidecar_dir(version: &str) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
@@ -425,14 +491,118 @@ fn sidecar_dir(version: &str) -> tempfile::TempDir {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, body).unwrap();
     };
-    put("herdr/keitora-herdr.exe", "");
-    for f in CONPTY_SET {
-        put(&format!("herdr/{f}"), "");
+    for f in windows_herdr_files() {
+        put(&f, "");
     }
     put("licenses/keitora-herdr/LICENSE", "Apache-2.0");
     put("licenses/keitora-herdr/NOTICE", "a fork");
-    put("build-info.json", &format!(r#"{{"version":"{version}"}}"#));
+    put(
+        "build-info.json",
+        &build_info(version, &windows_herdr_files()),
+    );
     tmp
+}
+
+#[test]
+fn a_sidecar_lists_its_files_and_a_fingerprint() {
+    let tmp = sidecar_dir(WANT);
+    let s = sidecar(tmp.path(), Host::Windows, WANT).unwrap();
+    let listed: Vec<String> = s.info.files.keys().cloned().collect();
+    let mut want = windows_herdr_files();
+    want.sort();
+    assert_eq!(listed, want);
+    assert!(s.info.files.values().all(|h| h == EMPTY_SHA256));
+    assert_eq!(s.info.version, WANT);
+    assert_eq!(s.info.protocol, 3);
+    assert_eq!(
+        s.fingerprint,
+        crate::fingerprint::fingerprint(&s.info, false)
+    );
+    assert_eq!(s.fingerprint.len(), 64);
+    // The same on macOS: the build alone.
+    let mac = mac_sidecar_dir(WANT);
+    let m = sidecar(mac.path(), Host::MacOs, WANT).unwrap();
+    assert_eq!(
+        m.info.files.keys().collect::<Vec<_>>(),
+        ["herdr/keitora-herdr"]
+    );
+    assert_ne!(m.fingerprint, s.fingerprint);
+}
+
+#[test]
+fn a_sidecar_whose_files_differ_from_its_build_info_is_refused() {
+    let refused = |tmp: &tempfile::TempDir| {
+        let e = sidecar(tmp.path(), Host::Windows, WANT).unwrap_err();
+        assert!(e.contains("doesn't match its files"), "{e}");
+    };
+    // A file whose bytes aren't the ones hashed.
+    let changed = sidecar_dir(WANT);
+    std::fs::write(changed.path().join("herdr/keitora-herdr.exe"), b"other").unwrap();
+    refused(&changed);
+    // A file the build info doesn't list.
+    let extra = sidecar_dir(WANT);
+    std::fs::write(extra.path().join("herdr/stray.dll"), "").unwrap();
+    refused(&extra);
+    // A file it lists that isn't there (outside the ConPTY set, which is checked first).
+    let missing = sidecar_dir(WANT);
+    let mut listed = windows_herdr_files();
+    listed.push("herdr/keitora-herdr.pdb".into());
+    std::fs::write(
+        missing.path().join("build-info.json"),
+        build_info(WANT, &listed),
+    )
+    .unwrap();
+    refused(&missing);
+    // A build info that lists nothing is refused too.
+    let none = sidecar_dir(WANT);
+    std::fs::write(none.path().join("build-info.json"), build_info(WANT, &[])).unwrap();
+    assert!(sidecar(none.path(), Host::Windows, WANT).is_err());
+    // An older build info (no files, no protocol) is no longer a sidecar.
+    let old = sidecar_dir(WANT);
+    std::fs::write(
+        old.path().join("build-info.json"),
+        format!(r#"{{"version":"{WANT}"}}"#),
+    )
+    .unwrap();
+    assert!(sidecar(old.path(), Host::Windows, WANT).is_err());
+}
+
+#[test]
+fn the_staged_sidecar_gets_a_fingerprint_file_and_the_source_does_not() {
+    let built = sidecar_dir(WANT);
+    let s = sidecar(built.path(), Host::Windows, WANT).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let to = scratch.path().join("sidecar");
+    let staged = crate::run::stage_sidecar(&s, &to, false).unwrap();
+    assert_eq!(staged.dir, to);
+    assert_eq!(staged.fingerprint, s.fingerprint);
+    let file = |dir: &Path| dir.join("herdr").join(crate::fingerprint::FILE);
+    assert_eq!(
+        std::fs::read_to_string(file(&to)).unwrap(),
+        format!("{}\n{WANT}", s.fingerprint)
+    );
+    // A bundle that signs keitora-herdr.exe ships another fingerprint for the same build, in
+    // its file and its installer block alike.
+    let signed = crate::run::stage_sidecar(&s, &to, true).unwrap();
+    assert_ne!(signed.fingerprint, s.fingerprint);
+    assert_eq!(
+        signed.fingerprint,
+        crate::fingerprint::fingerprint(&s.info, true)
+    );
+    assert_eq!(
+        std::fs::read_to_string(file(&to)).unwrap(),
+        format!("{}\n{WANT}", signed.fingerprint)
+    );
+    assert_eq!(
+        HerdrBlock::of_staged(&signed).fingerprint,
+        signed.fingerprint
+    );
+    assert!(
+        !file(built.path()).exists(),
+        "the build's folder is untouched"
+    );
+    // The source still checks out against its build info.
+    assert!(sidecar(built.path(), Host::Windows, WANT).is_ok());
 }
 
 #[test]
@@ -455,18 +625,14 @@ fn a_sidecar_lands_in_the_install_s_herdr_folder_with_its_licenses() {
             other => panic!("{other:?}"),
         })
         .collect();
+    // `herdr\` is installed by the rendered template's own block (skipped for the same build);
+    // the licenses always land through the packager.
     assert_eq!(
         mapped,
-        [
-            (
-                tmp.path().join("herdr").to_string_lossy().into_owned(),
-                PathBuf::from("herdr")
-            ),
-            (
-                tmp.path().join("licenses").to_string_lossy().into_owned(),
-                PathBuf::from("licenses")
-            ),
-        ]
+        [(
+            tmp.path().join("licenses").to_string_lossy().into_owned(),
+            PathBuf::from("licenses")
+        )]
     );
     assert_eq!(c.external_binaries, None, "never beside the app");
     assert!(
@@ -511,7 +677,10 @@ fn mac_sidecar_dir(version: &str) -> tempfile::TempDir {
     }
     put("licenses/keitora-herdr/LICENSE", "Apache-2.0");
     put("licenses/keitora-herdr/NOTICE", "a fork");
-    put("build-info.json", &format!(r#"{{"version":"{version}"}}"#));
+    put(
+        "build-info.json",
+        &build_info(version, &["herdr/keitora-herdr".to_string()]),
+    );
     tmp
 }
 
@@ -564,19 +733,140 @@ fn the_installer_template_is_upstream_plus_the_marked_additions() {
     let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap();
     let (vendored, upstream) = (read(NSIS_TEMPLATE), read(NSIS_UPSTREAM));
     assert!(template_is_upstream_plus_additions(&vendored, &upstream));
-    // Both sections stop the server and clear herdr\.
-    assert_eq!(vendored.matches("--stop-managed-server").count(), 2);
-    assert_eq!(vendored.matches(r#"RMDir /r "$INSTDIR\herdr""#).count(), 2);
+    // Only the uninstall section stops the server and clears herdr\ as written; the install
+    // section's stop is in the block that replaces the marker.
+    assert_eq!(vendored.matches("--stop-managed-server").count(), 1);
+    assert_eq!(vendored.matches(r#"RMDir /r "$INSTDIR\herdr""#).count(), 1);
+    assert_eq!(
+        vendored.lines().filter(|l| *l == NSIS_HERDR_MARKER).count(),
+        1
+    );
     // An unmarked change is caught.
     let drifted = vendored.replace("SetOutPath $INSTDIR", "SetOutPath $TEMP");
     assert!(!template_is_upstream_plus_additions(&drifted, &upstream));
     assert!(!template_is_upstream_plus_additions(&upstream, &upstream));
-    // The config uses it.
+    // The config uses the copy each bundle renders from it.
     let c = config(Host::Windows, "0.1.0", &paths(), &Signing::default(), None);
+    assert_eq!(c.nsis.unwrap().template, Some(paths().nsis_template()));
     assert_eq!(
-        c.nsis.unwrap().template,
-        Some(paths().repo.join(NSIS_TEMPLATE))
+        paths().nsis_template(),
+        abs("target/keitora-bundle/installer.nsi")
     );
+}
+
+/// A fingerprint and file list for rendering tests (the source folder is a placeholder).
+fn block() -> HerdrBlock {
+    HerdrBlock {
+        fingerprint: EMPTY_SHA256.into(),
+        files: vec![
+            "herdr/build-fingerprint".into(),
+            "herdr/keitora-herdr.exe".into(),
+        ],
+        source: abs("target/keitora-bundle/bin/sidecar"),
+    }
+}
+
+#[test]
+fn the_marker_must_occur_exactly_once() {
+    let once = format!("Section Install\n{NSIS_HERDR_MARKER}\nSectionEnd\n");
+    for herdr in [None, Some(&block())] {
+        let r = render_installer(&once, herdr).unwrap();
+        assert!(!r.contains(NSIS_HERDR_MARKER), "{r}");
+        assert!(
+            r.starts_with("Section Install\n") && r.ends_with("\nSectionEnd\n"),
+            "{r}"
+        );
+    }
+    let twice = format!("{NSIS_HERDR_MARKER}\n{once}");
+    let none = "Section Install\nSectionEnd\n";
+    // Indented otherwise, or with trailing text, it isn't the marker.
+    let other = once.replace(NSIS_HERDR_MARKER, &format!("  {NSIS_HERDR_MARKER} x"));
+    for bad in [twice.as_str(), none, other.as_str()] {
+        for herdr in [None, Some(&block())] {
+            let e = render_installer(bad, herdr).unwrap_err();
+            assert!(e.contains("once"), "{e}");
+        }
+    }
+    // A CRLF template keeps its line endings.
+    let crlf = once.replace('\n', "\r\n");
+    let r = render_installer(&crlf, Some(&block())).unwrap();
+    assert!(!r.replace("\r\n", "").contains('\n'), "{r:?}");
+}
+
+#[test]
+fn a_herdr_path_with_a_dollar_sign_or_quote_is_refused() {
+    let t = format!("{NSIS_HERDR_MARKER}\n");
+    for bad in [
+        "herdr/a$b.dll",
+        "herdr/a\"b.dll",
+        "herdr/{{x}}.dll",
+        "herdr\\keitora-herdr.exe",
+        "herdr/../keitora-app.exe",
+        "licenses/LICENSE",
+    ] {
+        let mut b = block();
+        b.files.push(bad.into());
+        assert!(render_installer(&t, Some(&b)).is_err(), "{bad}");
+    }
+    let mut b = block();
+    b.source = abs("$PLUGINSDIR/sidecar");
+    assert!(render_installer(&t, Some(&b)).is_err());
+    let mut b = block();
+    b.files.clear();
+    assert!(render_installer(&t, Some(&b)).is_err());
+    let mut b = block();
+    b.fingerprint = EMPTY_SHA256.to_uppercase();
+    assert!(render_installer(&t, Some(&b)).is_err());
+}
+
+#[test]
+fn the_rendered_check_needs_one_file_line_per_staged_file() {
+    let t = format!("Section Install\n{NSIS_HERDR_MARKER}\nSectionEnd\n");
+    let b = block();
+    let ok = render_installer(&t, Some(&b)).unwrap();
+    assert_eq!(check_rendered_installer(&ok, &b.files), Ok(()));
+    // A File line missing.
+    let missing: String = ok
+        .lines()
+        .filter(|l| !l.contains("/oname=herdr\\keitora-herdr.exe"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(check_rendered_installer(&missing, &b.files).is_err());
+    // A file staged that the script doesn't install.
+    let mut more = b.files.clone();
+    more.push("herdr/conpty/conpty.dll".into());
+    assert!(check_rendered_installer(&ok, &more).is_err());
+    // The marker left in.
+    assert!(check_rendered_installer(&t, &[]).is_err());
+    // Without a sidecar: nothing installed into herdr\, and HERDR_KEEP defined.
+    let keep = render_installer(&t, None).unwrap();
+    assert_eq!(check_rendered_installer(&keep, &[]), Ok(()));
+    assert!(check_rendered_installer(&keep, &b.files).is_err());
+    assert!(check_rendered_installer(&ok, &[]).is_err());
+}
+
+#[test]
+fn a_staged_sidecar_renders_an_installer_that_installs_every_staged_file() {
+    let built = sidecar_dir(WANT);
+    let s = sidecar(built.path(), Host::Windows, WANT).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let staged = crate::run::stage_sidecar(&s, &scratch.path().join("sidecar"), false).unwrap();
+    let b = HerdrBlock::of_staged(&staged);
+    let mut want = windows_herdr_files();
+    want.push("herdr/build-fingerprint".into());
+    want.sort();
+    assert_eq!(b.files, want);
+    assert_eq!(b.fingerprint, s.fingerprint);
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let vendored = std::fs::read_to_string(repo.join(NSIS_TEMPLATE)).unwrap();
+    let r = crate::run::render_installer_for(&vendored, Some(&staged)).unwrap();
+    assert!(r.contains(&format!("!define HERDR_FP \"{}\"", s.fingerprint)));
+    // A file appearing in the staged folder after rendering is caught by the check.
+    std::fs::write(staged.dir.join("herdr/late.dll"), "").unwrap();
+    assert!(check_rendered_installer(&r, &staged_herdr_files(&staged.dir)).is_err());
+    // No sidecar: the HERDR_KEEP variant, which installs nothing into herdr\.
+    let keep = crate::run::render_installer_for(&vendored, None).unwrap();
+    assert!(keep.contains("!define HERDR_KEEP"));
 }
 
 #[test]
@@ -681,7 +971,7 @@ fn a_sidecar_ships_from_a_copy_that_can_be_signed_in_place() {
     let scratch = tempfile::tempdir().unwrap();
     let to = scratch.path().join("sidecar");
     std::fs::create_dir_all(to.join("stale")).unwrap();
-    let staged = stage_sidecar(&s, &to).unwrap();
+    let staged = stage_sidecar(&s, &to, false).unwrap();
     assert_eq!(staged.dir, to);
     assert_eq!(staged.version, WANT);
     assert!(!to.join("stale").exists(), "a fresh copy");

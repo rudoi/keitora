@@ -94,6 +94,110 @@ fn sessions_host_contract() {
     the_fake_host_keeps_the_contract();
 }
 
+/// The build the host's running server runs by its launch record (`record`: the record's
+/// text, none: no record; unless `alive`, the server ended), over the fake's server.
+fn running_build_with(record: Option<&str>, alive: bool) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let fake = crate::server::lifecycle::tests::running_with_launch(record, alive);
+        LiveHost::new(fake.server).running_build()
+    }
+    #[cfg(unix)]
+    {
+        LiveHost::new(crate::server::lifecycle::mac_tests::running_with_launch(
+            record, alive,
+        ))
+        .running_build()
+    }
+}
+
+#[cfg(unix)]
+use crate::server::lifecycle::mac_tests::RUNNING;
+#[cfg(windows)]
+use crate::server::lifecycle::tests::RUNNING;
+
+use crate::server::lifecycle::test_support::FP as RUNNING_FP;
+
+/// The record of a launch of `id` with `fingerprint`.
+fn launch_text(id: crate::server::isolation::ProcessId, fingerprint: Option<&str>) -> String {
+    let inputs = Some("a".repeat(64));
+    crate::server::lifecycle::test_support::launch_text(id, fingerprint, inputs)
+}
+
+/// A launch record that names the live server gives its build, whoever started it.
+#[test]
+fn running_build_reads_the_launch_record_of_a_live_server() {
+    let record = launch_text(RUNNING, Some(RUNNING_FP));
+    assert_eq!(
+        running_build_with(Some(&record), true).as_deref(),
+        Some(RUNNING_FP)
+    );
+}
+
+/// Anything else says nothing about the running build: no record, one with no fingerprint
+/// (a dev or pinned build's), one that can't be read, one of another process (another PID,
+/// or the same PID started at another time) and one of a server that ended.
+#[test]
+fn running_build_ignores_a_record_of_another_or_a_dead_process() {
+    use crate::server::isolation::ProcessId;
+    let reused = ProcessId {
+        start_time: RUNNING.start_time + 1,
+        ..RUNNING
+    };
+    let other = ProcessId {
+        pid: RUNNING.pid + 1,
+        ..RUNNING
+    };
+    let cases = [
+        ("no record", None, true),
+        ("no fingerprint", Some(launch_text(RUNNING, None)), true),
+        ("unreadable", Some("not a launch record".to_string()), true),
+        (
+            "a reused pid",
+            Some(launch_text(reused, Some(RUNNING_FP))),
+            true,
+        ),
+        (
+            "another pid",
+            Some(launch_text(other, Some(RUNNING_FP))),
+            true,
+        ),
+        ("ended", Some(launch_text(RUNNING, Some(RUNNING_FP))), false),
+    ];
+    for (what, record, alive) in cases {
+        assert_eq!(running_build_with(record.as_deref(), alive), None, "{what}");
+    }
+}
+
+/// A start that adopts a server started with other inputs says so in its status; one with
+/// the same inputs, a fresh start and a status read never do.
+#[test]
+fn the_status_of_a_start_carries_restart_advised() {
+    for drifted in [false, true] {
+        #[cfg(windows)]
+        let fake = crate::server::lifecycle::tests::adopting_server(drifted);
+        #[cfg(windows)]
+        let host = LiveHost::new(fake.server);
+        #[cfg(unix)]
+        let host = LiveHost::new(crate::server::lifecycle::mac_tests::adopting_server(
+            drifted,
+        ));
+        let up = host.start().unwrap();
+        assert_eq!(up.how, HostStart::Adopted, "{drifted}");
+        assert_eq!(up.restart_advised, drifted, "{up:?}");
+        assert!(!host.status().unwrap().restart_advised, "{drifted}");
+    }
+    #[cfg(windows)]
+    let fake = crate::server::lifecycle::tests::fake_server();
+    #[cfg(windows)]
+    let host = LiveHost::new(fake.server);
+    #[cfg(unix)]
+    let host = LiveHost::new(crate::server::lifecycle::mac_tests::fake_server().0);
+    let up = host.start().unwrap();
+    assert_eq!(up.how, HostStart::Started);
+    assert!(!up.restart_advised);
+}
+
 /// Where no server runs, no server host is built: without one a home has no sessions and
 /// so no live flows, which is what keeps them off such a system.
 #[cfg(not(any(windows, target_os = "macos")))]

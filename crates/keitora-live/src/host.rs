@@ -169,6 +169,12 @@ impl LiveHost {
         self.server.stop_found().map(drop)
     }
 
+    /// The build of the home's running server by its launch record, whoever started it:
+    /// `None` when nothing names a live process's build ([`Server::running_build`]).
+    pub fn running_build(&self) -> Option<String> {
+        self.server.running_build()
+    }
+
     /// What the running server's start learned; `None` while none runs.
     pub fn started(&self) -> Option<Started> {
         lock(&self.watch.started).clone()
@@ -239,6 +245,7 @@ impl SessionHost for LiveHost {
             pid: Some(started.pid),
             version: started.version.clone(),
             how,
+            restart_advised: started.inputs_changed,
         };
         *lock(&self.watch.started) = Some(started);
         *lock(&self.watch.gone) = None;
@@ -253,6 +260,7 @@ impl SessionHost for LiveHost {
             pid: lock(&self.watch.started).as_ref().map(|s| s.pid),
             version: s.version,
             how: HostStart::default(),
+            restart_advised: false,
         })
     }
 

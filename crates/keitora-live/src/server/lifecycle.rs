@@ -51,6 +51,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use keitora_core::herdr_build::{self, BuildId};
 use keitora_core::locks::lock;
 use std::time::Duration;
 
@@ -74,6 +75,7 @@ use crate::server::isolation::{
     parse_marker, parse_status, server_command, EndpointProbe, IsolatedTarget, IsolationError,
     ProcessFacts, ProcessId, ServerProcess, SocketPaths,
 };
+use crate::server::launch_record::{self, Launch, LaunchRecord};
 use crate::server::ops::ServerOps;
 use crate::server::owned::OwnedPanes;
 use crate::server::paths::ServerPaths;
@@ -325,7 +327,7 @@ fn hand_user_xdg(env: &mut HerdrEnv, vars: &[(OsString, OsString)]) {
 
 /// Whether an inherited variable is dropped from the server's environment: every Keitora
 /// and git setting of the process that starts it (the pane's own are set afresh).
-fn is_scrubbed(name: &str) -> bool {
+pub(crate) fn is_scrubbed(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     up.starts_with("KEITORA_") || up.starts_with("GIT_")
 }
@@ -584,6 +586,18 @@ impl ServerHome {
         start_record::path(&self.env.home)
     }
 
+    /// Where the launch record is ([`launch_record`]).
+    pub fn launch_record(&self) -> PathBuf {
+        launch_record::path(&self.env.home)
+    }
+
+    /// The bundled build, as the `build-fingerprint` file beside the bundled server names it;
+    /// `None` when there is no such file or it names nothing (dev and pinned builds), which is
+    /// "unknown" and never another build.
+    fn bundled_build(&self, ops: &dyn ServerOps) -> Option<BuildId> {
+        herdr_build::read_beside(self.bin().parent()?, |f| ops.read_file(f))
+    }
+
     /// The `PATH` the server starts with, when it isn't the one it inherits.
     pub fn login_path(&self) -> Option<&LoginPath> {
         self.login_path.as_ref()
@@ -650,6 +664,29 @@ impl ServerHome {
     /// Every variable the server is given on top of what it inherits.
     pub fn server_env(&self) -> &[(String, OsString)] {
         &self.env.set
+    }
+
+    /// The server's `config.toml`, as every start writes it.
+    fn config_text(&self) -> String {
+        self.rules.server_config(&self.shell)
+    }
+
+    /// The digest of what a start of this home's server is given that is fixed for this app
+    /// build and home ([`launch_record::inputs_digest`]): the config text and the
+    /// [`launch_record::INPUT_ENV`] variables set on it, a Mac's server context among them.
+    /// Nothing copied from the launching process counts, so two launches of one app on one
+    /// home agree.
+    pub fn start_inputs_digest(&self) -> String {
+        let mut env: Vec<(&str, &OsStr)> = self
+            .env
+            .set
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        if self.by_peers() && self.life == ServerLife::Detached {
+            env.push((MAC_CONTEXT.0, OsStr::new(MAC_CONTEXT.1)));
+        }
+        launch_record::inputs_digest(&self.config_text(), &env)
     }
 
     /// The server's own process: `<bin> server`. It inherits the app's env (the user's own
@@ -911,6 +948,10 @@ pub struct Started {
     /// The process's start time, in the system's own unit ([`ProcessFacts::start_time`]).
     pub start_time: u64,
     pub version: Option<String>,
+    /// An adopted server was started with other inputs than this app would start it with
+    /// (its launch record's digest differs): a restart would apply them. Never set by a
+    /// fresh start, nor when the record can't tell.
+    pub inputs_changed: bool,
 }
 
 impl Started {
@@ -1072,6 +1113,10 @@ pub struct Server {
     /// Each live pane's worktree and the agent its `PATH` was built for (`None`: a plain
     /// shell), by pane id: a live run is only ever the agent its pane was made for.
     live_panes: Mutex<HashMap<String, LivePane>>,
+    /// The server adopted by its launch record rather than by its program's file, and the
+    /// image the system reported for it then (possibly empty): it is ended by that image
+    /// ([`ServerOps::kill_recorded`]), since the bundled path no longer names its program.
+    record_adopted: Mutex<Option<(ProcessId, String)>>,
 }
 
 /// What a live pane was made for.
@@ -1091,6 +1136,7 @@ impl Server {
             last_stop: Mutex::new(None),
             last_exclusive: Mutex::new(None),
             live_panes: Mutex::new(HashMap::new()),
+            record_adopted: Mutex::new(None),
         }
     }
 
@@ -1204,7 +1250,8 @@ impl Server {
                     return Err(ServerError::NotOurs(why))
                 }
                 (ServerLife::Detached, _) => {
-                    if let Some(s) = self.adopt()? {
+                    if let Some(mut s) = self.adopt()? {
+                        s.inputs_changed = self.inputs_changed(s.id());
                         let held = Held::Detached {
                             id: s.id(),
                             adopted: true,
@@ -1247,6 +1294,8 @@ impl Server {
                 };
                 match self.verify_detached(pid, spawned.as_ref()) {
                     Ok(started) => {
+                        // Only a verified start is recorded: a failed one leaves nothing.
+                        self.write_launch(started.id());
                         let held = Held::Detached {
                             id: started.id(),
                             adopted: false,
@@ -1305,12 +1354,26 @@ impl Server {
                 if self.still_ours(id) {
                     let _ = self.end(id);
                 }
+                self.forget_record(|r| r == id && self.ended(r));
             }
         }
     }
 
-    /// End the process `id`, which the ops check again first ([`ServerOps::kill`]).
+    /// End the process `id`, which the ops check again first ([`ServerOps::kill`]). A server
+    /// adopted by its launch record ([`Self::check_program`]) no longer runs the file at the
+    /// bundled path, so that path would refuse it: it is ended by the image the system
+    /// reported for it at the adoption instead ([`ServerOps::kill_recorded`]), with the same
+    /// user and start-time checks. An empty image stays an exact expectation (the system must
+    /// still read no path for it), which is never looser than its PID and start time alone,
+    /// and never any program at all.
     fn end(&self, id: ProcessId) -> io::Result<()> {
+        let recorded = lock(&self.record_adopted)
+            .as_ref()
+            .filter(|(adopted, _)| *adopted == id)
+            .map(|(_, image)| image.clone());
+        if let Some(image) = recorded {
+            return self.ops.kill_recorded(id, Path::new(&image));
+        }
         let image = self.ops.kernel_path(self.home.bin())?;
         self.ops.kill(id, &image)
     }
@@ -1349,8 +1412,73 @@ impl Server {
         Record::of(self.ops.read_file(&self.home.start_record()))
     }
 
-    /// Delete the start record, when there is one and `gone` says what it names is.
+    /// The launch record as it is now.
+    fn launch(&self) -> LaunchRecord {
+        LaunchRecord::of(self.ops.read_file(&self.home.launch_record()))
+    }
+
+    /// The build fingerprint of the server running in this home now, as its launch record
+    /// names it: only when the record names a process that is alive with the start time it
+    /// recorded. `None` for no record, an unreadable one, one with no fingerprint (dev and
+    /// pinned builds), or one whose process has ended or whose PID now belongs to another.
+    /// It never shows the process is this home's server, so it may only ever spare a stop of
+    /// a server whose build it names, never start or adopt one.
+    pub fn running_build(&self) -> Option<String> {
+        let LaunchRecord::Names(launch) = self.launch() else {
+            return None;
+        };
+        let facts = self.ops.process(launch.id.pid)?;
+        if !facts.alive || facts.start_time != launch.id.start_time {
+            return None;
+        }
+        launch.fingerprint
+    }
+
+    /// Note which build the verified start `id` runs. The record is advisory (its absence
+    /// means "unknown"), so a failure to write it is logged and the start goes on.
+    fn write_launch(&self, id: ProcessId) {
+        let launch = Launch {
+            id,
+            fingerprint: self.home.bundled_build(&*self.ops).map(|b| b.fingerprint),
+            inputs: Some(self.home.start_inputs_digest()),
+        };
+        let path = self.home.launch_record();
+        if let Err(e) = self.ops.replace_file(&path, &launch_record::text(&launch)) {
+            log::warn!(
+                target: "keitora::server",
+                "the launch record {} wasn't written: {e}",
+                path.display()
+            );
+        }
+    }
+
+    /// Whether the adopted server `id` was started with other inputs than this app's: its
+    /// launch record names it and holds a digest unlike [`ServerHome::start_inputs_digest`].
+    /// A record with no digest (an older build's), of another process or unreadable says
+    /// nothing, and nothing changed.
+    fn inputs_changed(&self, id: ProcessId) -> bool {
+        let changed = self
+            .launch()
+            .naming(id)
+            .and_then(|l| l.inputs.as_deref())
+            .is_some_and(|i| i != self.home.start_inputs_digest());
+        if changed {
+            log::info!(
+                target: "keitora::server",
+                "the adopted server {} was started with other settings; a restart applies them",
+                id.pid
+            );
+        }
+        changed
+    }
+
+    /// Delete the records of a server that ended: the launch record (on every system) and the
+    /// start record (where sockets' peers show whose a server is), each when there is one and
+    /// `gone` says what it names is.
     fn forget_record(&self, gone: impl Fn(ProcessId) -> bool) {
+        if matches!(self.launch(), LaunchRecord::Names(l) if gone(l.id)) {
+            let _ = self.ops.remove(&self.home.launch_record());
+        }
         if !self.home.by_peers() {
             return;
         }
@@ -1463,38 +1591,101 @@ impl Server {
             pid: a.pid,
             start_time: facts.start_time,
             version: None,
+            inputs_changed: false,
         })
     }
 
     /// Whether `facts` are of a process of the user `me` running the bundled build: `true`
     /// when it runs the file at the bundled path now, `false` when it passes every check but
     /// that file has since been replaced (an earlier build's server).
+    ///
+    /// A server whose launch record shows it runs this very build
+    /// ([`Self::same_build_by_record`]) counts as running the file at the bundled path even
+    /// when the system now names its program otherwise (none, or another path to a file of
+    /// the same name), as after an update swapped the app bundle under it. Its ownership is
+    /// still shown by the private folders, both sockets' one peer, the user and the start
+    /// record ([`Self::check_peers`]).
     fn check_program(&self, pid: u32, facts: &ProcessFacts, me: u32) -> Result<bool, String> {
         if facts.uid != Some(me) {
             return Err(format!("{pid} runs as another user"));
         }
-        let bin = match self.ops.kernel_path(self.home.bin()) {
-            Ok(bin) if !facts.image.is_empty() => bin,
-            _ => return Err(moved(pid)),
+        let bin = self
+            .ops
+            .kernel_path(self.home.bin())
+            .map_err(|_| moved(pid))?;
+        let same = !facts.image.is_empty()
+            && self
+                .home
+                .rules
+                .same_image(&facts.image, &bin.to_string_lossy());
+        let id = ProcessId {
+            pid,
+            start_time: facts.start_time,
         };
-        if !self
-            .home
-            .rules
-            .same_image(&facts.image, &bin.to_string_lossy())
-        {
-            return Err(format!("{pid} runs {}, not the bundled build", facts.image));
+        let by_record = self.same_build_by_record(id);
+        if !same {
+            let named =
+                facts.image.is_empty() || Path::new(&facts.image).file_name() == bin.file_name();
+            if !(named && by_record) {
+                return Err(match facts.image.is_empty() {
+                    true => moved(pid),
+                    false => format!("{pid} runs {}, not the bundled build", facts.image),
+                });
+            }
         }
-        let current = self.ops.runs_file(pid, &bin);
+        let by_file = same && self.ops.runs_file(pid, &bin);
         if facts.start_time == 0 {
             return Err(format!("{pid} has no readable start time"));
         }
-        Ok(current)
+        // Remember how it passed: one that passed by its record alone is ended by the image
+        // the system reports for it now ([`Self::end`]).
+        let mut adopted = lock(&self.record_adopted);
+        if !by_file && by_record {
+            *adopted = Some((id, facts.image.clone()));
+        } else if adopted.as_ref().is_some_and(|(a, _)| *a == id) {
+            *adopted = None;
+        }
+        Ok(by_file || by_record)
     }
 
-    /// Stop `id`, this app's server from an earlier build (its start record names it, its
-    /// program's file was replaced since): its own `server stop` over its socket, made by the
-    /// bundled build as every call is, then a bounded wait for it to end and both sockets to
-    /// go. It is never signalled or ended by PID here; any failure refuses, saying why.
+    /// Whether the launch record shows `id` runs the bundled build: the bundled build has a
+    /// fingerprint, and the record names `id` (its PID and start time) with that fingerprint.
+    fn same_build_by_record(&self, id: ProcessId) -> bool {
+        let Some(bundled) = self.home.bundled_build(&*self.ops) else {
+            return false;
+        };
+        self.recorded_fingerprint(id)
+            .is_some_and(|f| f == bundled.fingerprint)
+    }
+
+    /// The fingerprint the launch record gives the process `id`: `None` when the record
+    /// names another process or no fingerprint.
+    fn recorded_fingerprint(&self, id: ProcessId) -> Option<String> {
+        self.launch().naming(id).and_then(|l| l.fingerprint.clone())
+    }
+
+    /// Whether the adopted server `id`, which reports `version`, runs another build than the
+    /// bundled one (where markers show whose a server is); its server is then retired and a
+    /// fresh one started. Unknown is the bundled build: a build with no fingerprint (dev and
+    /// pinned), and a server whose record says nothing and whose version is unknown or the
+    /// bundled one. Otherwise the launch record's fingerprint decides, then the version.
+    fn runs_another_build(&self, id: ProcessId, version: Option<&str>) -> bool {
+        let Some(bundled) = self.home.bundled_build(&*self.ops) else {
+            return false;
+        };
+        match self.recorded_fingerprint(id) {
+            Some(f) => f != bundled.fingerprint,
+            None => version.is_some_and(|v| v != bundled.version),
+        }
+    }
+
+    /// Stop `id`, this app's server from an earlier build (on a Mac: its start record names
+    /// it, its program's file was replaced since; on Windows: its launch record or version
+    /// names another build, [`Self::runs_another_build`]): its own `server stop` over its socket,
+    /// made by the bundled build as every call is, then a bounded wait for it to end and both
+    /// sockets to go. It is never signalled or ended by PID here; any failure refuses, saying
+    /// why. A new bundled build whose protocol the old server doesn't speak can fail the stop,
+    /// which then refuses as any failure does.
     fn retire_old_build(&self, id: ProcessId) -> Result<(), ServerError> {
         let fail = |why: String| ServerError::NotOurs(old_build(id.pid, &why));
         let cmd = self.home.command(&["server".into(), "stop".into()])?;
@@ -1606,15 +1797,22 @@ impl Server {
             }
         }
         self.ops
-            .write_file(
-                &self.home.config_path(),
-                &self.home.rules.server_config(&self.home.shell),
-            )
+            .write_file(&self.home.config_path(), &self.home.config_text())
             .map_err(|e| io("writing the config", e))?;
         for path in self.home.session_paths() {
             self.ops
                 .remove(&path)
                 .map_err(|e| io("deleting the session files", e))?;
+        }
+        // A fresh start follows, so any launch record is stale. It only ever informs, so one
+        // that can't be deleted holds nothing back (the start's own record replaces it).
+        let launch = self.home.launch_record();
+        if let Err(e) = self.ops.remove(&launch) {
+            log::warn!(
+                target: "keitora::server",
+                "a stale launch record {} wasn't deleted: {e}",
+                launch.display()
+            );
         }
         // A server that crashed never removed its markers; nothing answers its pipes now, so
         // they are stale, and the start must wait for the child's own. (On a Mac the paths are
@@ -1648,6 +1846,7 @@ impl Server {
             pid,
             start_time,
             version,
+            inputs_changed: false,
         })
     }
 
@@ -1686,16 +1885,18 @@ impl Server {
             pid,
             start_time,
             version,
+            inputs_changed: false,
         })
     }
 
     /// Adopt the detached server answering our pipes: its pipe's PID runs the bundled build,
     /// both markers name that PID and were written after it started (on a Mac: see
     /// [`Self::check_peers`]), and the status answers on our socket. Any doubt refuses, and
-    /// nothing is ended. Where the socket's peer shows whose server it is, this app's server
-    /// of an earlier build (it passes every check but runs a file since replaced, and the
-    /// start record names it) is stopped instead ([`Self::retire_old_build`]): `None`, and
-    /// the home is then empty.
+    /// nothing is ended. This app's server of an earlier build is stopped instead
+    /// ([`Self::retire_old_build`]): `None`, and the home is then empty. On a Mac that is one
+    /// that passes every check but runs a file since replaced, and the start record names it;
+    /// on Windows, one whose launch record or reported version names another build than the
+    /// bundled one ([`Self::runs_another_build`]).
     fn adopt(&self) -> Result<Option<Started>, ServerError> {
         if self.home.by_peers() {
             return match self.check_peers(None, None) {
@@ -1742,10 +1943,18 @@ impl Server {
             }
         }
         let version = self.verify_status()?;
+        let id = ProcessId {
+            pid,
+            start_time: facts.start_time,
+        };
+        if self.runs_another_build(id, version.as_deref()) {
+            return self.retire_old_build(id).map(|()| None);
+        }
         Ok(Some(Started {
             pid,
             start_time: facts.start_time,
             version,
+            inputs_changed: false,
         }))
     }
 
@@ -2559,6 +2768,7 @@ pub use real::RealServerOps;
 #[cfg(windows)]
 mod real {
     use super::*;
+    use crate::migrate::files::replace_private;
     use crate::server::herdr::run_bounded;
     use crate::server::isolation::{pipe_server_pid, ExitWaiter, IsolationOs, Peer, RealOs};
 
@@ -2588,6 +2798,15 @@ mod real {
 
         fn create_dir_all(&self, path: &Path) -> io::Result<()> {
             RealOs.create_dir_all(path)
+        }
+
+        /// Make `path`'s folder, then [`replace_private`] it: `path` is never left
+        /// half-written.
+        fn replace_file(&self, path: &Path, text: &str) -> io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            replace_private(path, text.as_bytes(), false)
         }
 
         fn remove(&self, path: &Path) -> io::Result<()> {
@@ -2683,6 +2902,9 @@ pub(crate) mod tests;
 
 #[cfg(all(test, unix))]
 pub(crate) mod mac_tests;
+
+#[cfg(test)]
+pub(crate) mod test_support;
 
 #[cfg(test)]
 mod rules_tests;

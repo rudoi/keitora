@@ -37,6 +37,9 @@ pub struct HostStatus {
     pub version: Option<String>,
     /// How the last start found it.
     pub how: HostStart,
+    /// The last start adopted a server started with other inputs than this app would start
+    /// it with: a restart would apply them. A status read never sets it.
+    pub restart_advised: bool,
 }
 
 /// Why a host call failed.

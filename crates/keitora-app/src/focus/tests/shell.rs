@@ -687,25 +687,44 @@ mod update_quit {
     use keitora_updater::testing::RecordingRunner;
 
     use super::*;
-    use crate::updates::{ManagedServer, UpdateQuit};
+    use crate::state_file::tests::TempDir;
+    use crate::updates::tests::mac_staged;
+    use crate::updates::{ManagedServer, StagedHerdr, UpdateQuit};
 
-    /// A managed server that stops (or refuses to), counting the stops.
+    const FP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER_FP: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    /// A managed server running the build `running` (none: no known build) that stops (or
+    /// refuses to) when the app's own decision says it must, counting the stops and noting
+    /// what each update staged.
     struct Server {
         ok: bool,
+        running: Option<&'static str>,
         stops: Rc<RefCell<u32>>,
+        staged: Rc<RefCell<Vec<StagedHerdr>>>,
     }
 
     impl ManagedServer for Server {
-        fn stop_for_update(&self) -> Result<(), String> {
-            *self.stops.borrow_mut() += 1;
-            if self.ok {
-                Ok(())
-            } else {
-                Err("the terminal server didn't stop".into())
-            }
+        fn stop_for_update(&self, staged: &StagedHerdr) -> Result<(), String> {
+            self.staged.borrow_mut().push(staged.clone());
+            // The default home: the installer's own stop names this server.
+            crate::managed_stop::stop_for(
+                staged,
+                true,
+                || self.running.map(Into::into),
+                || {
+                    *self.stops.borrow_mut() += 1;
+                    if self.ok {
+                        Ok(())
+                    } else {
+                        Err("the terminal server didn't stop".into())
+                    }
+                },
+            )
         }
     }
 
+    /// A Windows update: the installer is staged.
     fn staged() -> Pending {
         let pending = Pending::default();
         pending.stage(InstallCommand::nsis(std::path::Path::new(
@@ -714,15 +733,34 @@ mod update_quit {
         pending
     }
 
-    fn set_quit(
+    /// A macOS update: a bundle staged in `dir` whose bundled herdr's fingerprint is `FP`.
+    fn staged_bundle(dir: &TempDir) -> Pending {
+        mac_staged(&dir.0, Some(&format!("{FP}\n0.9.5-keitora.0123456789ab\n")))
+    }
+
+    struct Quit {
+        stops: Rc<RefCell<u32>>,
+        staged: Rc<RefCell<Vec<StagedHerdr>>>,
+        runner: Arc<RecordingRunner>,
+    }
+
+    fn set_quit(cx: &mut TestAppContext, pending: &Pending, ok: bool) -> Quit {
+        set_quit_running(cx, pending, ok, None)
+    }
+
+    fn set_quit_running(
         cx: &mut TestAppContext,
         pending: &Pending,
         ok: bool,
-    ) -> (Rc<RefCell<u32>>, Arc<RecordingRunner>) {
+        running: Option<&'static str>,
+    ) -> Quit {
         let stops = Rc::new(RefCell::new(0));
+        let staged = Rc::new(RefCell::new(Vec::new()));
         let server = Server {
             ok,
+            running,
             stops: stops.clone(),
+            staged: staged.clone(),
         };
         let pending = pending.clone();
         let runner = Arc::new(RecordingRunner::default());
@@ -734,42 +772,115 @@ mod update_quit {
                 runner: quit_runner,
             })
         });
-        (stops, runner)
+        Quit {
+            stops,
+            staged,
+            runner,
+        }
     }
 
-    /// The managed server stops first; then the install is committed and the window goes.
-    /// (macOS runs the committed install as it quits, since its loop never returns to `main`.)
-    #[gpui::test]
-    fn the_server_stops_then_the_install_is_committed(cx: &mut TestAppContext) {
-        let r = open(cx, "normal");
-        r.guard(cx);
-        let pending = staged();
-        let (stops, runner) = set_quit(cx, &pending, true);
-        let windows = r.open_windows(cx);
-        let quit = cx.update(crate::shell::close::quit_for_update);
-        cx.run_until_parked();
-        assert_eq!(quit, Ok(()));
-        assert_eq!(*stops.borrow(), 1);
+    /// The quit went: the install was committed (macOS runs it as it quits, since its loop
+    /// never returns to `main`; elsewhere it waits for `main`) and the window is gone.
+    fn assert_committed_and_gone(
+        cx: &mut TestAppContext,
+        r: &Rig,
+        pending: &Pending,
+        quit: &Quit,
+        windows: usize,
+    ) {
         if cfg!(target_os = "macos") {
-            assert_eq!(runner.runs().len(), 1, "run as the app quits");
+            assert_eq!(quit.runner.runs().len(), 1, "run as the app quits");
         } else {
             assert!(pending.take_committed().is_some(), "committed for main");
         }
         assert_eq!(r.open_windows(cx), windows - 1);
     }
 
+    /// Windows: the installer decides about the server, so the app stops nothing; the install
+    /// is committed and the window goes.
+    #[gpui::test]
+    fn a_windows_update_stops_nothing_and_commits_the_install(cx: &mut TestAppContext) {
+        let r = open(cx, "normal");
+        r.guard(cx);
+        let pending = staged();
+        // Whatever runs, even a server that wouldn't stop.
+        let q = set_quit_running(cx, &pending, false, Some(OTHER_FP));
+        let windows = r.open_windows(cx);
+        let quit = cx.update(crate::shell::close::quit_for_update);
+        cx.run_until_parked();
+        assert_eq!(quit, Ok(()));
+        assert_eq!(*q.stops.borrow(), 0);
+        assert_eq!(*q.staged.borrow(), [StagedHerdr::Installer]);
+        assert_committed_and_gone(cx, &r, &pending, &q, windows);
+    }
+
+    /// macOS: the staged bundle carries another build than the server runs, so the server
+    /// stops first; then the install is committed and the window goes.
+    #[gpui::test]
+    fn a_mac_update_of_another_build_stops_the_server_then_commits(cx: &mut TestAppContext) {
+        let r = open(cx, "normal");
+        r.guard(cx);
+        let tmp = TempDir::new("quit-other-build");
+        let pending = staged_bundle(&tmp);
+        let q = set_quit_running(cx, &pending, true, Some(OTHER_FP));
+        let windows = r.open_windows(cx);
+        let quit = cx.update(crate::shell::close::quit_for_update);
+        cx.run_until_parked();
+        assert_eq!(quit, Ok(()));
+        assert_eq!(*q.stops.borrow(), 1);
+        assert_eq!(*q.staged.borrow(), [StagedHerdr::Build(FP.into())]);
+        assert_committed_and_gone(cx, &r, &pending, &q, windows);
+    }
+
+    /// macOS: the staged bundle carries the build the server runs, so it keeps running (the
+    /// new app adopts it); the install is committed and the window goes.
+    #[gpui::test]
+    fn a_mac_update_of_the_same_build_keeps_the_server_and_commits(cx: &mut TestAppContext) {
+        let r = open(cx, "normal");
+        r.guard(cx);
+        let tmp = TempDir::new("quit-same-build");
+        let pending = staged_bundle(&tmp);
+        let q = set_quit_running(cx, &pending, false, Some(FP));
+        let windows = r.open_windows(cx);
+        let quit = cx.update(crate::shell::close::quit_for_update);
+        cx.run_until_parked();
+        assert_eq!(quit, Ok(()));
+        assert_eq!(*q.stops.borrow(), 0);
+        assert_committed_and_gone(cx, &r, &pending, &q, windows);
+    }
+
+    /// Nothing staged: the quit is refused before any stop, and nothing is committed.
+    #[gpui::test]
+    fn a_quit_with_nothing_staged_stops_nothing(cx: &mut TestAppContext) {
+        let r = open(cx, "normal");
+        r.guard(cx);
+        let pending = Pending::default();
+        let q = set_quit(cx, &pending, true);
+        let windows = r.open_windows(cx);
+        let quit = cx.update(crate::shell::close::quit_for_update);
+        cx.run_until_parked();
+        assert_eq!(quit, Err("No update is staged.".into()));
+        assert_eq!(*q.stops.borrow(), 0);
+        assert!(q.staged.borrow().is_empty());
+        assert_eq!(pending.take_committed(), None);
+        assert_eq!(r.open_windows(cx), windows);
+    }
+
     /// A server that won't stop fails the quit: nothing is committed, the window stays,
-    /// and a later close asks as usual.
+    /// and a later close asks as usual. (A macOS update whose server runs no known build,
+    /// so the stop runs.)
     #[gpui::test]
     fn a_server_that_won_t_stop_keeps_the_app_open(cx: &mut TestAppContext) {
         let r = open(cx, "normal");
         r.guard(cx);
-        let pending = staged();
-        set_quit(cx, &pending, false);
+        let tmp = TempDir::new("quit-wont-stop");
+        let pending = staged_bundle(&tmp);
+        let q = set_quit(cx, &pending, false);
         let windows = r.open_windows(cx);
         let quit = cx.update(crate::shell::close::quit_for_update);
         cx.run_until_parked();
         assert_eq!(quit, Err("the terminal server didn't stop".into()));
+        assert_eq!(*q.stops.borrow(), 1);
         assert_eq!(pending.take_committed(), None);
         assert!(pending.is_staged(), "still staged, uncommitted");
         assert_eq!(r.open_windows(cx), windows);
@@ -779,13 +890,15 @@ mod update_quit {
     }
 
     /// The server won't stop after an apply: the install fails with its reason, the
-    /// updater goes back to Ready (so Install can be retried), and the window stays.
+    /// updater goes back to Ready (so Install can be retried), and the window stays. (A
+    /// macOS update whose server runs no known build, so the stop runs.)
     #[gpui::test]
     fn a_failed_quit_after_an_apply_can_be_retried(cx: &mut TestAppContext) {
         let r = open(cx, "normal");
         r.guard(cx);
-        let pending = staged();
-        set_quit(cx, &pending, false);
+        let tmp = TempDir::new("quit-retry");
+        let pending = staged_bundle(&tmp);
+        let q = set_quit(cx, &pending, false);
         let full = Some(UpdateProgress {
             downloaded: 10,
             total: Some(10),
@@ -803,6 +916,7 @@ mod update_quit {
             state.error.as_deref(),
             Some("the terminal server didn't stop")
         );
+        assert_eq!(*q.stops.borrow(), 1);
         assert_eq!(r.open_windows(cx), windows);
         let banner = cx
             .read(|cx| crate::updates::store(cx).read(cx).banner())

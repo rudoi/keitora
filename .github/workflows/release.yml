@@ -265,7 +265,7 @@ jobs:
       - name: Bundle the app (unsigned)
         shell: pwsh
         run: |
-          $sidecar = @()
+          $sidecar = @('-NoSidecar')
           if (Test-Path sidecar) { $sidecar = @('-SidecarDir', (Resolve-Path sidecar).Path) }
           pwsh scripts/bundle.ps1 -Jobs 4 @sidecar
 

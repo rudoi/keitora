@@ -244,6 +244,45 @@ fn a_refused_or_cancelled_restart_is_not_watched(cx: &mut TestAppContext) {
     );
 }
 
+/// The restart strip's Restart is the Settings drawer's: the model's confirm (a cancel
+/// restarts nothing), then the watched restart and its toast; the restarted server is no
+/// longer advised, so the strip goes.
+#[gpui::test]
+fn the_restart_strip_restarts_through_the_settings_path(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    cx.update(|cx| cx.set_reduce_motion(true));
+    r.activate(cx);
+    r.mock.set_restart_advised(true);
+    cx.run_until_parked();
+    r.settle(cx);
+    assert!(r.exists(cx, ids::RESTART_ADVISED_BANNER));
+    r.mock.clear_log();
+
+    r.click(cx, ids::RESTART_ADVISED);
+    assert!(r.exists(cx, ids::CONFIRM_OK), "the restart confirm opens");
+    r.click(cx, ids::CONFIRM_CANCEL);
+    r.settle(cx);
+    assert!(!r.watched(cx));
+    assert!(r.actions().is_empty(), "a cancel restarts nothing");
+    assert!(r.exists(cx, ids::RESTART_ADVISED_BANNER));
+
+    r.click(cx, ids::RESTART_ADVISED);
+    assert!(r.exists(cx, ids::CONFIRM_OK));
+    r.click(cx, ids::CONFIRM_OK);
+    r.settle(cx);
+    assert_eq!(r.actions(), vec![Action::DaemonRestart]);
+    assert!(r.watched(cx), "the watched restart, as from Settings");
+    assert!(!r.exists(cx, ids::RESTART_ADVISED_BANNER));
+    for _ in 0..2 {
+        r.mock.tick();
+        cx.run_until_parked();
+    }
+    r.settle(cx);
+    assert_eq!(r.notice_body(cx).as_deref(), Some(RESTARTED));
+    assert!(!r.watched(cx));
+    assert!(!r.exists(cx, ids::RESTART_ADVISED_BANNER));
+}
+
 /// Stop asks inline with the session count; Confirm shuts the daemon down; Cancel doesn't.
 #[gpui::test]
 fn stop_asks_inline_then_shuts_down(cx: &mut TestAppContext) {

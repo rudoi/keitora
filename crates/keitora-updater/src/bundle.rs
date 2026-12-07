@@ -35,9 +35,11 @@ pub const EXECUTABLE: &[&str] = &[
 ];
 /// Where a bundle keeps its programs.
 const PROGRAMS_DIR: &str = "Contents/MacOS";
+/// Where a bundle keeps its bundled keitora-herdr (and that build's `build-fingerprint`).
+pub const HERDR_DIR: &str = "Contents/Resources/herdr";
 /// The folders whose every installed file an update must carry: the app's executables and the
 /// bundled keitora-herdr's folder.
-const KEPT_DIRS: [&str; 2] = [PROGRAMS_DIR, "Contents/Resources/herdr"];
+const KEPT_DIRS: [&str; 2] = [PROGRAMS_DIR, HERDR_DIR];
 
 /// The bundle `exe` runs from (`<X>.app/Contents/MacOS/<exe>` → `<X>.app`).
 pub fn bundle_of(exe: &Path) -> Option<PathBuf> {

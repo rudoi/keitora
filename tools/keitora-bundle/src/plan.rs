@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use cargo_packager::config::{Binary, MacOsConfig, NsisConfig, Resource, WindowsConfig};
 use cargo_packager::{Config, PackageFormat};
 
+use crate::fingerprint::{self, BuildInfo};
+
 pub use brand::PUBLISHER;
 
 /// The app's own names, shared with it and its `build.rs`.
@@ -59,10 +61,13 @@ pub const CONPTY_SET: [&str; 4] = [
     "conpty/herdr-conpty.json",
     "conpty/x64/OpenConsole.exe",
 ];
-/// The installer template: cargo-packager's, plus stopping the managed server and clearing
-/// `herdr\` before an install or uninstall, and naming its exe in the uninstall entry as a
-/// Tauri install does (`packaging/nsis`).
+/// The installer template: cargo-packager's, plus the herdr block's marker (see
+/// [`render_installer`]), stopping the managed server and clearing `herdr\` before an uninstall,
+/// and naming its exe in the uninstall entry as a Tauri install does (`packaging/nsis`). A bundle
+/// renders it to [`Paths::nsis_template`] and packages that copy.
 pub const NSIS_TEMPLATE: &str = "packaging/nsis/installer.nsi";
+/// The line of [`NSIS_TEMPLATE`]'s install section that [`render_installer`] replaces.
+pub const NSIS_HERDR_MARKER: &str = "  ;@keitora-herdr-block@";
 /// The template it is made from, kept as published to check the additions against.
 pub const NSIS_UPSTREAM: &str = "packaging/nsis/installer.upstream.nsi";
 /// The timestamp server when none is named.
@@ -322,13 +327,34 @@ pub fn build_env(host: Host) -> Vec<(&'static str, &'static str)> {
     }
 }
 
-/// The sidecar `given` for a bundle on `host`: a macOS bundle can't start a terminal without
-/// one, so it is refused.
-pub fn require_sidecar(host: Host, given: Option<Sidecar>) -> Result<Option<Sidecar>, String> {
-    if host == Host::MacOs && given.is_none() {
-        return Err(format!(
+/// The sidecar `given` for a bundle on `host`. A bundle without one is refused unless it opts
+/// out (`no_sidecar`, Windows dry runs only): a macOS bundle can't start a terminal without one,
+/// and a Windows installer without one can't replace the installed build. An installer made
+/// without one leaves the installed `herdr\` and its running server alone.
+pub fn require_sidecar(
+    host: Host,
+    given: Option<Sidecar>,
+    no_sidecar: bool,
+) -> Result<Option<Sidecar>, String> {
+    if given.is_some() && no_sidecar {
+        return Err("`--no-sidecar` and a sidecar folder were both given".into());
+    }
+    if given.is_none() && host == Host::MacOs {
+        let mut e = format!(
             "a macOS bundle must ship the helper: build it with \
              `python3 scripts/herdr-fork-build.py` and pass `--sidecar-dir` (or set `{}`)",
+            env::SIDECAR_DIR
+        );
+        if no_sidecar {
+            e.push_str("; `--no-sidecar` is for Windows dry runs only");
+        }
+        return Err(e);
+    }
+    if given.is_none() && host == Host::Windows && !no_sidecar {
+        return Err(format!(
+            "a Windows bundle must ship keitora-herdr: build it with \
+             `python3 scripts/herdr-fork-build.py` and pass `--sidecar-dir` (or set `{}`), \
+             or pass `--no-sidecar` for a dry run that ships none",
             env::SIDECAR_DIR
         ));
     }
@@ -353,6 +379,11 @@ pub struct Sidecar {
     pub dir: PathBuf,
     /// The build it is (`build-info.json`).
     pub version: String,
+    /// Its `build-info.json`, whose file hashes the folder was checked against.
+    pub info: BuildInfo,
+    /// The build's fingerprint ([`fingerprint::fingerprint`] of `info`): as an unsigned bundle
+    /// ships it, until [`stage_sidecar`] sets the one of the bundle's own signing.
+    pub fingerprint: String,
 }
 
 /// The version `scripts/herdr-fork.json` pins: the only sidecar this app may ship.
@@ -366,7 +397,8 @@ pub fn pinned_version(pin_json: &str) -> Result<String, String> {
 
 /// Check the sidecar folder `dir` for `host`: the build (`host.sidecar_exe()`), on Windows with
 /// exactly [`CONPTY_SET`] beside it and on macOS runnable with no ConPTY at all, its licenses, and a
-/// `build-info.json` naming `want` (the pinned build).
+/// `build-info.json` naming `want` (the pinned build) whose `files` are exactly the files under
+/// `herdr/`, each with its listed hash. This runs on the unsigned build, before it is staged.
 pub fn sidecar(dir: &Path, host: Host, want: &str) -> Result<Sidecar, String> {
     let herdr = dir.join(SIDECAR_DIR);
     let exe = dir.join(host.sidecar_exe());
@@ -397,29 +429,58 @@ pub fn sidecar(dir: &Path, host: Host, want: &str) -> Result<Sidecar, String> {
             return Err(format!("the sidecar has no {f}"));
         }
     }
-    let info = std::fs::read_to_string(dir.join("build-info.json"))
+    let json = std::fs::read_to_string(dir.join("build-info.json"))
         .map_err(|e| format!("the sidecar's build-info.json: {e}"))?;
-    let version = pinned_version(&info).map_err(|e| format!("build-info.json: {e}"))?;
-    if version != want {
+    let info = fingerprint::parse_build_info(&json)?;
+    if info.version != want {
         return Err(format!(
-            "the sidecar is keitora-herdr {version}, but this app pins {want}"
+            "the sidecar is keitora-herdr {}, but this app pins {want}",
+            info.version
         ));
     }
+    check_build_files(dir, &info)?;
     Ok(Sidecar {
         dir: dir.to_path_buf(),
-        version,
+        version: info.version.clone(),
+        fingerprint: fingerprint::fingerprint(&info, false),
+        info,
     })
 }
 
-/// A fresh copy of `s` at `to`, to be signed and packed there: the build's own folder stays as
-/// it was built.
-pub fn stage_sidecar(s: &Sidecar, to: &Path) -> Result<Sidecar, String> {
+/// Whether the files under `dir/herdr` are exactly `info.files`, each with its listed hash.
+fn check_build_files(dir: &Path, info: &BuildInfo) -> Result<(), String> {
+    let mismatch =
+        |what: String| format!("the sidecar's build-info.json doesn't match its files: {what}");
+    let mut found = Vec::new();
+    list_files(&dir.join(SIDECAR_DIR), dir, &mut found);
+    found.sort();
+    let listed: Vec<String> = info.files.keys().cloned().collect();
+    if found != listed {
+        return Err(mismatch(format!(
+            "herdr/ holds {found:?}, build-info.json lists {listed:?}"
+        )));
+    }
+    for (path, want) in &info.files {
+        let got = crate::summary::sha256_file(&dir.join(path))
+            .map_err(|e| mismatch(format!("{path}: {e}")))?;
+        if &got != want {
+            return Err(mismatch(format!("{path} hashes to {got}, not {want}")));
+        }
+    }
+    Ok(())
+}
+
+/// A fresh copy of `s` at `to`, to be signed and packed there, with the fingerprint of a bundle
+/// that Authenticode-signs its `keitora-herdr.exe` (`signed`) or not: the build's own folder
+/// stays as it was built.
+pub fn stage_sidecar(s: &Sidecar, to: &Path, signed: bool) -> Result<Sidecar, String> {
     if to.exists() {
         std::fs::remove_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
     }
     copy_dir(&s.dir, to).map_err(|e| format!("copy the sidecar to {}: {e}", to.display()))?;
     Ok(Sidecar {
         dir: to.to_path_buf(),
+        fingerprint: fingerprint::fingerprint(&s.info, signed),
         ..s.clone()
     })
 }
@@ -477,6 +538,236 @@ pub fn template_is_upstream_plus_additions(vendored: &str, upstream: &str) -> bo
     !skipping && kept == norm(upstream) && vendored != upstream
 }
 
+/// What the installer's herdr block installs: the bundled build, by fingerprint and file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HerdrBlock {
+    /// The build's fingerprint, as `herdr/build-fingerprint`'s first line holds it.
+    pub fingerprint: String,
+    /// Every file under the staged `herdr/`, `/`-separated and relative to the sidecar root,
+    /// sorted (`herdr/build-fingerprint` among them).
+    pub files: Vec<String>,
+    /// The staged sidecar folder the installer compiler copies the files from.
+    pub source: PathBuf,
+}
+
+impl HerdrBlock {
+    /// The block for the staged (fingerprinted) sidecar `s`: the files are listed from disk.
+    pub fn of_staged(s: &Sidecar) -> HerdrBlock {
+        HerdrBlock {
+            fingerprint: s.fingerprint.clone(),
+            files: staged_herdr_files(&s.dir),
+            source: s.dir.clone(),
+        }
+    }
+}
+
+/// Every file under `sidecar_dir/herdr`, `/`-separated and relative to `sidecar_dir`, sorted.
+pub fn staged_herdr_files(sidecar_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    list_files(&sidecar_dir.join(SIDECAR_DIR), sidecar_dir, &mut files);
+    files.sort();
+    files
+}
+
+/// Characters that would change an NSIS line or the packager's handlebars rendering.
+fn nsis_unsafe(s: &str) -> bool {
+    s.contains('$') || s.contains('"') || s.contains("{{") || s.contains("}}")
+}
+
+/// A herdr path as the installer writes it: relative to the install folder, `\`-separated.
+fn install_path(rel: &str) -> String {
+    rel.replace('/', "\\")
+}
+
+/// The vendored installer `template` with its [`NSIS_HERDR_MARKER`] line replaced, for a bundle
+/// that ships `herdr` (a sidecar) or none.
+///
+/// With a sidecar, the install compares the installed `herdr\build-fingerprint` with this build's
+/// and checks that every file of it is there. When both hold, it neither stops the managed server
+/// nor touches `herdr\`: the running server is this build and the new app adopts it. Otherwise it
+/// stops the server, clears `herdr\` and installs every file, as before. A server that won't stop
+/// still aborts the install before `herdr\` is cleared, so a changed build's locked files are
+/// never half-replaced. Only the file names are checked, never their bytes (NSIS can't hash).
+///
+/// Without one, it defines `HERDR_KEEP` and never stops the server or touches `herdr\`.
+///
+/// Refused: a marker that isn't there exactly once; a fingerprint that isn't 64 lowercase hex;
+/// no files; a file outside `herdr/`, or with `$`, `"`, `{{` or `\`; a source folder with
+/// `$`, `"` or `{{`.
+pub fn render_installer(template: &str, herdr: Option<&HerdrBlock>) -> Result<String, String> {
+    let lines: Vec<&str> = template.split_inclusive('\n').collect();
+    let is_marker = |l: &str| l.trim_end_matches(['\r', '\n']) == NSIS_HERDR_MARKER;
+    let found = lines.iter().filter(|l| is_marker(l)).count();
+    if found != 1 {
+        return Err(format!(
+            "the installer template must hold the line {NSIS_HERDR_MARKER:?} once, not {found} times"
+        ));
+    }
+    let block = match herdr {
+        Some(h) => herdr_block(h)?,
+        None => vec![
+            "  ; This installer ships no keitora-herdr: the installed herdr\\ and its running server are left alone.".into(),
+            "  !define HERDR_KEEP".into(),
+        ],
+    };
+    let mut out = String::with_capacity(template.len() + 4096);
+    for line in lines {
+        if !is_marker(line) {
+            out.push_str(line);
+            continue;
+        }
+        let eol = if line.ends_with("\r\n") {
+            "\r\n"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        for (i, generated) in block.iter().enumerate() {
+            out.push_str(generated);
+            if i + 1 < block.len() || !eol.is_empty() {
+                out.push_str(if eol.is_empty() { "\n" } else { eol });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The sidecar variant of the installer's herdr block, one line each.
+fn herdr_block(h: &HerdrBlock) -> Result<Vec<String>, String> {
+    if !fingerprint::is_sha256_hex(&h.fingerprint) {
+        return Err(format!(
+            "the herdr fingerprint {:?} is not a SHA-256",
+            h.fingerprint
+        ));
+    }
+    if h.files.is_empty() {
+        return Err("the installer's herdr block lists no files".into());
+    }
+    let prefix = format!("{SIDECAR_DIR}/");
+    for f in &h.files {
+        if !f.starts_with(&prefix) || f.contains('\\') || f.contains("..") || nsis_unsafe(f) {
+            return Err(format!(
+                "the herdr file {f:?} can't be written into the installer"
+            ));
+        }
+    }
+    let source = h.source.to_string_lossy().replace('/', "\\");
+    if nsis_unsafe(&source) {
+        return Err(format!(
+            "the staged sidecar folder {source:?} can't be written into the installer"
+        ));
+    }
+    let source = source.trim_end_matches('\\');
+    let mut b: Vec<String> = vec![
+        format!("  !define HERDR_FP \"{}\"", h.fingerprint),
+        "  StrCpy $R7 \"\"".into(),
+        "  ${If} ${FileExists} \"$INSTDIR\\herdr\\build-fingerprint\"".into(),
+        "    FileOpen $R8 \"$INSTDIR\\herdr\\build-fingerprint\" r".into(),
+        "    FileRead $R8 $R7".into(),
+        "    FileClose $R8".into(),
+        "    ; line 1 keeps its terminator: strip trailing CR/LF".into(),
+        "    ${Do}".into(),
+        "      StrCpy $R6 $R7 1 -1".into(),
+        "      ${If} $R6 == \"$\\n\"".into(),
+        "      ${OrIf} $R6 == \"$\\r\"".into(),
+        "        StrCpy $R7 $R7 -1".into(),
+        "      ${Else}".into(),
+        "        ${ExitDo}".into(),
+        "      ${EndIf}".into(),
+        "    ${Loop}".into(),
+        "  ${EndIf}".into(),
+        "  ; HerdrSame: the same build, and every file of it is there".into(),
+        "  StrCpy $R5 \"1\"".into(),
+    ];
+    for f in &h.files {
+        b.push(format!(
+            "  ${{IfNot}} ${{FileExists}} \"$INSTDIR\\{}\"",
+            install_path(f)
+        ));
+        b.push("    StrCpy $R5 \"0\"".into());
+        b.push("  ${EndIf}".into());
+    }
+    b.extend([
+        "  ${If} $R5 == \"1\"".to_string(),
+        "  ${AndIf} $R7 == \"${HERDR_FP}\"".into(),
+        "    ; same build: no stop, no clear, no herdr files".into(),
+        "  ${Else}".into(),
+        "    ; stop this install's managed terminal server (the bundled keitora-herdr holds herdr\\".into(),
+        "    ; locked while it runs) and clear herdr\\, so no stale file is left beside it. A server".into(),
+        "    ; that won't stop aborts the install here, before herdr\\ is cleared.".into(),
+        "    ${If} ${FileExists} \"$INSTDIR\\${MAINBINARYNAME}.exe\"".into(),
+        "      nsExec::Exec '\"$INSTDIR\\${MAINBINARYNAME}.exe\" --stop-managed-server'".into(),
+        "      Pop $R0".into(),
+        "      ; 1: it runs and could not be stopped (2 is an older build without the flag: none runs).".into(),
+        "      ${If} $R0 == 1".into(),
+        "        Abort \"${PRODUCTNAME}'s terminal server is still running and could not be stopped. Close ${PRODUCTNAME} and try again.\"".into(),
+        "      ${EndIf}".into(),
+        "    ${EndIf}".into(),
+        "    RMDir /r \"$INSTDIR\\herdr\"".into(),
+    ]);
+    let mut dirs = std::collections::BTreeSet::new();
+    for f in &h.files {
+        let mut parent = Path::new(f).parent();
+        while let Some(p) = parent.filter(|p| !p.as_os_str().is_empty()) {
+            dirs.insert(p.to_string_lossy().replace('\\', "/"));
+            parent = p.parent();
+        }
+    }
+    // Sorted, a folder comes before the folders inside it.
+    for d in &dirs {
+        b.push(format!(
+            "    CreateDirectory \"$INSTDIR\\{}\"",
+            install_path(d)
+        ));
+    }
+    // The fingerprint file goes last: an install that stops partway must not leave a matching
+    // fingerprint beside a missing or truncated file, or the next install of this build would
+    // take it for whole and skip the repair.
+    let fingerprint_file = format!("{SIDECAR_DIR}/{}", fingerprint::FILE);
+    let (last, rest): (Vec<&String>, Vec<&String>) =
+        h.files.iter().partition(|f| **f == fingerprint_file);
+    for f in rest.into_iter().chain(last) {
+        let to = install_path(f);
+        b.push(format!("    File /a \"/oname={to}\" \"{source}\\{to}\""));
+    }
+    b.push("  ${EndIf}".into());
+    Ok(b)
+}
+
+/// Whether the `rendered` installer script installs exactly `staged` (the files under the staged
+/// `herdr/`, as [`staged_herdr_files`] lists them; empty for a bundle without a sidecar): one
+/// `File /a "/oname=herdr\…"` line per file and no other, and no marker left. No tool here reads
+/// a built installer's file list, so every Windows bundle checks the script it compiles.
+pub fn check_rendered_installer(rendered: &str, staged: &[String]) -> Result<(), String> {
+    if rendered
+        .lines()
+        .any(|l| l.trim_end_matches('\r') == NSIS_HERDR_MARKER)
+    {
+        return Err("the rendered installer still holds the herdr marker".into());
+    }
+    let prefix = format!("File /a \"/oname={SIDECAR_DIR}\\");
+    let mut installed: Vec<String> = rendered
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix(prefix.as_str()))
+        .filter_map(|rest| rest.split_once('"').map(|(name, _)| name))
+        .map(|name| format!("{SIDECAR_DIR}/{}", name.replace('\\', "/")))
+        .collect();
+    installed.sort();
+    let mut want = staged.to_vec();
+    want.sort();
+    if installed != want {
+        return Err(format!(
+            "the rendered installer installs {installed:?} into herdr\\, but the staged sidecar holds {want:?}"
+        ));
+    }
+    if staged.is_empty() && !rendered.lines().any(|l| l.trim() == "!define HERDR_KEEP") {
+        return Err("an installer without keitora-herdr must define HERDR_KEEP".into());
+    }
+    Ok(())
+}
+
 /// Where a bundle's files go, all absolute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -499,6 +790,12 @@ impl Paths {
     /// The packager's output.
     pub fn out_dir(&self) -> PathBuf {
         self.root().join("out")
+    }
+
+    /// The installer template rendered for this bundle ([`render_installer`]); the packager
+    /// compiles it. Outside `bin/` and `out/` (which each bundle clears) and the published set.
+    pub fn nsis_template(&self) -> PathBuf {
+        self.root().join("installer.nsi")
     }
 
     /// The published set for `version`.
@@ -567,19 +864,23 @@ pub fn config(
     ]);
     // The bundled build and its licenses land as `herdr/…` and `licenses/…`: in the install
     // folder on Windows, under `Contents/Resources` in a macOS app (where the packager signs
-    // every executable it finds, deepest first, before the app).
+    // every executable it finds, deepest first, before the app). On Windows `herdr/` is
+    // installed by the rendered template's own block instead (`render_installer`), which skips
+    // it when the installed build is this one; the licenses are always rewritten.
     c.resources = sidecar.map(|s| {
         let mapped = |from: &str, to: &str| Resource::Mapped {
             src: s.dir.join(from).to_string_lossy().into_owned(),
             target: PathBuf::from(to),
         };
-        vec![
-            mapped(SIDECAR_DIR, SIDECAR_DIR),
-            mapped("licenses", "licenses"),
-        ]
+        let mut r = Vec::new();
+        if host != Host::Windows {
+            r.push(mapped(SIDECAR_DIR, SIDECAR_DIR));
+        }
+        r.push(mapped("licenses", "licenses"));
+        r
     });
     let mut nsis = NsisConfig::new();
-    nsis.template = Some(paths.repo.join(NSIS_TEMPLATE));
+    nsis.template = Some(paths.nsis_template());
     nsis.installer_icon = Some(icons.join("icon.ico"));
     nsis.languages = Some(vec!["English".into()]);
     // Removed only when the user ticks the uninstaller's box.

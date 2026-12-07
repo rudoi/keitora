@@ -577,6 +577,10 @@ impl FocusShell {
             |this, _, ev: &BannerStackEvent, window, cx| match ev {
                 BannerStackEvent::Resized => cx.notify(),
                 BannerStackEvent::AgentUpdate(cli) => this.open_agent_update(*cli, window, cx),
+                // The one restart path: the model's confirm, then its watched restart.
+                BannerStackEvent::RestartServer => {
+                    this.model.update(cx, |m, cx| m.restart_daemon(true, cx));
+                }
             },
         );
         // A new look swaps every pane's palette; System follows the OS appearance.
