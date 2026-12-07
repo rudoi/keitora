@@ -60,7 +60,7 @@ use serde_json::Value;
 use crate::login_env::LoginPath;
 pub use crate::server::agent::{
     agent_pane_path, check_live_agent_path, is_plain_drive_dir, live_agent_forbidden, live_tail_ok,
-    pane_path_front, resume_id, vet_live_agent, CliDir, LiveAgentPath, LiveAgents,
+    pane_path_front, resume_id, vet_live_agent, CliDir, Flavor, LiveAgentPath, LiveAgents,
     AGENT_EXIT_SUFFIX, AGENT_METACHARS, LIVE_AGENT_STEMS, RESUME_ID_MAX,
 };
 use crate::server::agent::{has_relative_part, says_utf8};
@@ -78,7 +78,7 @@ use crate::server::ops::ServerOps;
 use crate::server::owned::OwnedPanes;
 use crate::server::paths::ServerPaths;
 pub use crate::server::platform::windows_rules::{server_config, PIPE_MAX};
-use crate::server::platform::{self, OwnershipProof, PlatformRules};
+use crate::server::platform::{OwnershipProof, PlatformRules};
 use crate::server::scratch_source::OwnedPort;
 use crate::server::settings::{PaneEnv, ServerLife, ServerSettings};
 use crate::server::start_record::{self, Record};
@@ -160,7 +160,7 @@ fn from_herdr(e: HerdrError) -> ServerError {
 /// spelled with an 8.3 short name, a link or another case is still the same folder). Only
 /// ever used to refuse, so where the rules say so ([`PlatformRules::overlap_folds_case`]),
 /// case never counts, whatever the disk does.
-pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
+pub(crate) fn overlaps(rules: &dyn PlatformRules, a: &Path, b: &Path) -> bool {
     use keitora_tasks::path_key::{disk_key, under};
     let either = |a: &str, b: &str| is_under(a, b) || is_under(b, a);
     let (ta, tb) = (a.to_string_lossy(), b.to_string_lossy());
@@ -168,10 +168,7 @@ pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
         either(&ta.to_lowercase(), &tb.to_lowercase())
             || either(&disk_key(a).to_lowercase(), &disk_key(b).to_lowercase())
     };
-    either(&ta, &tb)
-        || under(a, b)
-        || under(b, a)
-        || (platform::current().overlap_folds_case() && any_case())
+    either(&ta, &tb) || under(a, b) || under(b, a) || (rules.overlap_folds_case() && any_case())
 }
 
 /// What a server's home serves: a pane only in one of the `allowed` worktrees (or an agent
@@ -183,6 +180,23 @@ pub struct HomeScope {
     allowed: Vec<PathBuf>,
     gate: LiveGate,
     agents: LiveAgents,
+}
+
+impl HomeScope {
+    /// A scope with no lane: no folder is allowed, the live machine is never read
+    /// ([`NoLanes`]) and no agent is vetted against anything but `flavor`.
+    pub(crate) fn empty(flavor: Flavor) -> HomeScope {
+        HomeScope {
+            allowed: Vec::new(),
+            gate: LiveGate::new(Arc::new(NoLanes)),
+            agents: LiveAgents {
+                flavor,
+                forbidden: Vec::new(),
+                server_path: None,
+                update_home: None,
+            },
+        }
+    }
 }
 
 /// The variable an agent update pane gets set to `1`: `cmd` then never looks for a typed
@@ -208,13 +222,18 @@ impl LiveGate {
         LiveGate { reads }
     }
 
-    /// The gate for a lane in `cwd`: cmd's AutoRun unset (where there is one), and no live pane in or above it.
-    fn check(&self, cwd: &Path) -> Result<crate::server::gate::LaneFacts, ServerError> {
+    /// The gate for a lane in `cwd`: cmd's AutoRun unset (where there is one), and no live pane in or above it,
+    /// with folders compared by `rules`.
+    fn check(
+        &self,
+        rules: &dyn PlatformRules,
+        cwd: &Path,
+    ) -> Result<crate::server::gate::LaneFacts, ServerError> {
         let reads = self.reads.as_ref();
         if reads.has_autorun() {
             crate::server::gate::autorun_clear(reads).map_err(refused)?;
         }
-        crate::server::gate::lane_gate(reads, cwd).map_err(refused)
+        crate::server::gate::lane_gate(rules, reads, cwd).map_err(refused)
     }
 }
 
@@ -263,6 +282,9 @@ const NO_LANES: &str = "a home built to stop its server opens no pane";
 /// variables (`pane_vars`). A lane may run the user's own CLI, never from the app's install
 /// folder (`app_dir`) or any folder of the run.
 pub struct LiveShellSpec<'a> {
+    /// The system rules the home is built and judged by: the host's own in production
+    /// ([`crate::server::platform::current`]), whichever set a test needs otherwise.
+    pub rules: &'static dyn PlatformRules,
     pub server: ServerSettings,
     pub data_dir: &'a Path,
     pub allowed: Vec<PathBuf>,
@@ -346,6 +368,7 @@ impl ServerHome {
         spec: LiveShellSpec<'_>,
     ) -> Result<Self, ServerError> {
         let LiveShellSpec {
+            rules,
             server,
             data_dir,
             allowed,
@@ -357,7 +380,6 @@ impl ServerHome {
             cli_dir,
             login_path,
         } = spec;
-        let rules = platform::current();
         if let Some(a) = allowed.iter().find(|a| !rules.is_lane(a)) {
             return Err(refused(format!(
                 "the lane folder {} is not a plain absolute path",
@@ -373,12 +395,14 @@ impl ServerHome {
         check_pane_vars(&pane_vars)?;
         // The set the backend's launcher vets against too.
         let forbidden = live_agent_forbidden(
+            rules.flavor(),
             data_dir,
             Some(&server.bin),
             app_dir.as_deref(),
             profiles(rules, vars).next().map(Path::new),
         );
         let agents = LiveAgents {
+            flavor: rules.flavor(),
             forbidden,
             server_path: lookup(vars, "PATH").map(OsStr::to_os_string),
             update_home,
@@ -399,28 +423,13 @@ impl ServerHome {
     /// (the installer's and the updater's stop): the same checks as a lane's home, but no
     /// lane, so no pane can be made in it and the live machine is never read.
     pub fn to_stop(
+        rules: &'static dyn PlatformRules,
         settings: ServerSettings,
         vars: &[(OsString, OsString)],
     ) -> Result<Self, ServerError> {
-        Self::assemble_with(
-            platform::current(),
-            true,
-            settings,
-            &[],
-            vars,
-            Vec::new(),
-            || {
-                Ok(HomeScope {
-                    allowed: Vec::new(),
-                    gate: LiveGate::new(Arc::new(NoLanes)),
-                    agents: LiveAgents {
-                        forbidden: Vec::new(),
-                        server_path: None,
-                        update_home: None,
-                    },
-                })
-            },
-        )
+        Self::assemble_with(rules, true, settings, &[], vars, Vec::new(), || {
+            Ok(HomeScope::empty(rules.flavor()))
+        })
     }
 
     /// The checks and the env of the server `settings` describe, by `rules`. Its `scope` is
@@ -435,7 +444,7 @@ impl ServerHome {
         pane_vars: Vec<(String, OsString)>,
         scope: impl FnOnce() -> Result<HomeScope, ServerError>,
     ) -> Result<Self, ServerError> {
-        let paths = ServerPaths::new(&settings);
+        let paths = ServerPaths::new(rules, &settings);
         let ServerSettings {
             bin,
             home,
@@ -467,7 +476,7 @@ impl ServerHome {
         #[allow(clippy::disallowed_methods)]
         // the live Keitora home this server must stay clear of, from its spawn env
         forbidden.extend(keitora_home(vars));
-        if let Some(f) = forbidden.iter().find(|f| overlaps(&home, f)) {
+        if let Some(f) = forbidden.iter().find(|f| overlaps(rules, &home, f)) {
             return Err(refused(format!(
                 "the server's home {} overlaps the live home {}",
                 home.display(),
@@ -477,7 +486,7 @@ impl ServerHome {
         let bin_dir = bin
             .parent()
             .ok_or_else(|| refused("the bundled binary has no folder"))?;
-        if overlaps(&home, bin_dir) {
+        if overlaps(rules, &home, bin_dir) {
             return Err(refused(
                 "the server's folder and the bundled build's folder overlap",
             ));
@@ -678,7 +687,7 @@ impl ServerHome {
     /// place a call's process is built (the server itself comes from [`server_command`]).
     pub fn command(&self, args: &[String]) -> Result<Command, ServerError> {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
-        classify_call(&words).map_err(from_herdr)?;
+        classify_call(self.rules, &words).map_err(from_herdr)?;
         let mut cmd = Command::new(&self.env.exe);
         cmd.args(args);
         self.env.apply(&mut cmd);
@@ -732,10 +741,9 @@ fn value(s: &str) -> Option<&str> {
     (!s.is_empty() && !s.starts_with('-') && !s.chars().any(char::is_control)).then_some(s)
 }
 
-/// A typed agent run: exactly a line this build's rules make
-/// ([`PlatformRules::is_run_line`]).
-fn quoted(s: &str) -> Option<&str> {
-    platform::current().is_run_line(s).then_some(s)
+/// A typed agent run: exactly a line `rules` make ([`PlatformRules::is_run_line`]).
+fn quoted<'a>(rules: &dyn PlatformRules, s: &'a str) -> Option<&'a str> {
+    rules.is_run_line(s).then_some(s)
 }
 
 /// Text `pane send-text` may type: non-empty, at most [`SEND_TEXT_MAX`] bytes, no control
@@ -757,15 +765,18 @@ fn read_lines(s: &str) -> Option<u32> {
 }
 
 /// The server call an argv is, when it is one of the exact server shapes (a typed agent run
-/// in the live grammar).
-pub fn classify_call<'a>(args: &[&'a str]) -> Result<ServerCall<'a>, HerdrError> {
+/// in the live grammar, as `rules` make it).
+pub fn classify_call<'a>(
+    rules: &dyn PlatformRules,
+    args: &[&'a str],
+) -> Result<ServerCall<'a>, HerdrError> {
     let call = match *args {
         ["status", "server", "--json"] => Some(ServerCall::Status),
         ["pane", "list"] => Some(ServerCall::List),
         ["agent", "list"] => Some(ServerCall::Agents),
         ["server", "stop"] => Some(ServerCall::Stop),
         ["pane", "close", pane] => value(pane).map(|pane| ServerCall::Close { pane }),
-        ["pane", "run", pane, typed] => match (value(pane), quoted(typed)) {
+        ["pane", "run", pane, typed] => match (value(pane), quoted(rules, typed)) {
             (Some(pane), Some(typed)) => Some(ServerCall::Run { pane, typed }),
             _ => None,
         },
@@ -1104,7 +1115,7 @@ impl Server {
         &self,
         cwd: &Path,
     ) -> Result<crate::server::gate::LaneFacts, ServerError> {
-        self.home.scope.gate.check(cwd)
+        self.home.scope.gate.check(self.home.rules, cwd)
     }
 
     /// What the last live lane's gate found, for the report.
@@ -2251,7 +2262,7 @@ impl Server {
                 ))
             }
         };
-        let facts = scope.gate.check(cwd)?;
+        let facts = scope.gate.check(self.home.rules, cwd)?;
         *lock(&self.last_exclusive) = Some(facts);
         // Past every check: the managed CLI's folder first on a real-projects pane's `PATH`
         // (an agent's folder next), then the server's own. Without it a plain shell keeps the
@@ -2265,7 +2276,7 @@ impl Server {
             .home
             .cli_dir
             .as_ref()
-            .and_then(|(d, p)| Some((d.get()?, login.as_ref().or(p.as_ref()))));
+            .and_then(|(d, p)| Some((d.get(self.home.rules)?, login.as_ref().or(p.as_ref()))));
         let live_agent = match (live_agent, cli) {
             (Some((path, dir, server_path)), cli) => {
                 let front: Vec<&str> = cli
@@ -2275,14 +2286,22 @@ impl Server {
                     .collect();
                 env.push((
                     "PATH".into(),
-                    pane_path_front(&front, login.as_deref().or(server_path.as_deref())),
+                    pane_path_front(
+                        self.home.rules.flavor(),
+                        &front,
+                        login.as_deref().or(server_path.as_deref()),
+                    ),
                 ));
                 Some(path)
             }
             (None, Some((c, server_path))) => {
                 env.push((
                     "PATH".into(),
-                    pane_path_front(&[c], server_path.map(OsString::as_os_str)),
+                    pane_path_front(
+                        self.home.rules.flavor(),
+                        &[c],
+                        server_path.map(OsString::as_os_str),
+                    ),
                 ));
                 None
             }
@@ -2343,7 +2362,7 @@ impl Server {
             )));
         }
         // The gate again: a live pane may have opened in the worktree since the create.
-        let facts = self.home.scope.gate.check(&made.cwd)?;
+        let facts = self.home.scope.gate.check(self.home.rules, &made.cwd)?;
         *lock(&self.last_exclusive) = Some(facts);
         let out = self.call(&["pane", "run", pane_id, &typed], QUICK_DEADLINE)?;
         interpret_json(&out).map_err(ServerError::Herdr)?;
@@ -2656,10 +2675,14 @@ mod real {
     }
 }
 
-// The fixtures are Windows paths, so the tests run on Windows only; `mac_tests` holds the Mac
-// twins.
+// The fixtures are Windows paths, which a Unix `Path` doesn't split, so these tests run on
+// Windows only. `mac_tests` holds the twins with a Mac's rules over POSIX fixtures and a fake
+// system: they run on every Unix, Linux included.
 #[cfg(all(test, windows))]
 pub(crate) mod tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, unix))]
 pub(crate) mod mac_tests;
+
+#[cfg(test)]
+mod rules_tests;

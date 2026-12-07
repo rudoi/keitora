@@ -73,7 +73,9 @@ impl Rig {
     fn group_renders(&self, cx: &mut TestAppContext) -> u64 {
         cx.read(|cx| {
             let rail = self.rail.read(cx);
-            rail.store()
+            rail.model()
+                .read(cx)
+                .store()
                 .props()
                 .iter()
                 .filter_map(|p| rail.group(&p.group.key))
@@ -97,7 +99,7 @@ impl Rig {
 #[gpui::test]
 fn groups_stay_cached_unless_a_uia_client_reads_the_tree(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let groups = cx.read(|cx| r.rail.read(cx).store().props().len() as u64);
+    let groups = cx.read(|cx| r.model.read(cx).store().props().len() as u64);
     let before = r.group_renders(cx);
     for _ in 0..3 {
         r.redraw(cx);
@@ -291,7 +293,7 @@ fn the_cost_under_a_screen_reader_is_measured(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.force_a11y(cx, true);
     r.output_batch(cx, 0);
-    let groups = cx.read(|cx| r.rail.read(cx).store().props().len() as u64);
+    let groups = cx.read(|cx| r.model.read(cx).store().props().len() as u64);
     let before = r.group_renders(cx);
     for n in 1..=10 {
         r.output_batch(cx, n);
@@ -598,7 +600,7 @@ fn f6_is_inert_during_a_keyboard_reorder(cx: &mut TestAppContext) {
     r.act(cx, |w, cx| w.focus(&grip, cx));
     r.press(cx, "space");
     let dragging = |cx: &mut TestAppContext| {
-        cx.read(|cx| r.rail.read(cx).store().drag().is_some_and(|d| d.keyboard))
+        cx.read(|cx| r.model.read(cx).store().drag().is_some_and(|d| d.keyboard))
     };
     assert!(dragging(cx), "picked up");
     for key in ["f6", "shift-f6"] {
@@ -617,7 +619,7 @@ fn the_regions_are_named(cx: &mut TestAppContext) {
     use gpui_kit::Role;
     let r = open(cx, "normal");
     let wt = cx
-        .read(|cx| r.rail.read(cx).store().focus_target().worktree)
+        .read(|cx| r.model.read(cx).store().focus_target().worktree)
         .expect("a selected worktree");
     let (rail, stage) = r.win(cx, |w, cx| {
         w.render_frame(cx);
@@ -750,7 +752,7 @@ fn enter_and_space_on_a_view_button_switch_the_view(cx: &mut TestAppContext) {
         let stop = r.view_stop(cx, view);
         r.act(cx, |w, cx| w.focus(&stop, cx));
         r.press(cx, key);
-        assert_eq!(cx.read(|cx| r.shell.read(cx).view()), view, "{key}");
+        assert_eq!(cx.read(|cx| r.shell.read(cx).view(cx)), view, "{key}");
         assert!(r.pane_has_focus(cx), "{key}: the pane has the keyboard");
     }
 }

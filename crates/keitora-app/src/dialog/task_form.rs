@@ -15,7 +15,6 @@
 pub mod rules;
 
 use std::future::Future;
-use std::sync::Arc;
 
 use crate::dialog::task_form::rules::{
     apply_tag, current_token, parse_tags, tag_suggestions, validate_title, FormMode,
@@ -33,13 +32,14 @@ use gpui_kit::{
     Subscription, TestSupportExt, Window,
 };
 use keitora_surfaces::tasks::{Priority, TaskUpdatePatch};
-use keitora_surfaces::Tasks;
 
 use super::frame::{
     error_line, footer, frame, on, section_label, Button, Frame, Tone, CARD_RADIUS, CHIP_RADIUS,
 };
 use super::{Ctl, Host, Keys, Reply};
 use crate::assets::UI_FONT;
+use crate::board::controller::BoardController;
+use crate::board::task_calls::{fold, TaskCall};
 use crate::ids;
 use crate::theme::{hsla, RailTheme};
 
@@ -82,7 +82,7 @@ impl Seed {
 /// Open the form; true once the task was saved.
 pub fn ask(
     host: &Host,
-    tasks: Arc<dyn Tasks>,
+    controller: BoardController,
     seed: Seed,
     cx: &mut App,
 ) -> impl Future<Output = bool> {
@@ -93,7 +93,7 @@ pub fn ask(
             let mode = seed.mode();
             let keys = Keys::new();
             let k = keys.clone();
-            let form = cx.new(|cx| Form::new(tasks, seed, reply, ctl.clone(), k, window, cx));
+            let form = cx.new(|cx| Form::new(controller, seed, reply, ctl.clone(), k, window, cx));
             let focus = form.read(cx).title.read(cx).focus_handle(cx);
             keys.open_dialog(window, cx, move |dialog, _, cx| {
                 let f = Frame::new(mode.title(), WIDTH).description(mode.description());
@@ -131,7 +131,7 @@ pub struct Form {
     highlight: Option<usize>,
     busy: bool,
     err: Option<SharedString>,
-    tasks: Arc<dyn Tasks>,
+    controller: BoardController,
     reply: Reply<bool>,
     ctl: Ctl,
     keys: Keys,
@@ -140,7 +140,7 @@ pub struct Form {
 
 impl Form {
     fn new(
-        tasks: Arc<dyn Tasks>,
+        controller: BoardController,
         seed: Seed,
         reply: Reply<bool>,
         ctl: Ctl,
@@ -197,7 +197,7 @@ impl Form {
             highlight: None,
             busy: false,
             err: None,
-            tasks,
+            controller,
             reply,
             ctl,
             keys,
@@ -311,44 +311,42 @@ impl Form {
             .and_then(|v| PRIORITIES.iter().find(|p| p.as_str() == *v).copied())
             .unwrap_or_default();
         let description = self.description.read(cx).value().trim().to_string();
-        let save = match self.edit {
-            None => {
-                let tags = parse_tags(&self.tags_value(cx));
-                let fut = self.tasks.task_new(&title, &description, priority, tags);
-                cx.background_executor()
-                    .spawn(async move { fut.await.map(|_| ()) })
-            }
-            Some(id) => {
-                let patch = TaskUpdatePatch {
+        let call = match self.edit {
+            None => TaskCall::Create {
+                title,
+                description,
+                priority,
+                tags: parse_tags(&self.tags_value(cx)),
+            },
+            Some(id) => TaskCall::Update {
+                id,
+                patch: TaskUpdatePatch {
                     title: Some(title),
                     description: Some(description),
                     priority: Some(priority),
                     ..Default::default()
-                };
-                let fut = self.tasks.task_update(id, patch);
-                cx.background_executor().spawn(fut)
-            }
+                },
+            },
         };
+        let save = cx.background_executor().spawn(self.controller.call(&call));
         self.busy = true;
         self.err = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = save.await;
+            let done = save.await;
             let _ = this.update(cx, |f, cx| {
                 f.busy = false;
                 // Closed meanwhile: the write landed; the board follows its event.
                 if !f.ctl.is_current() {
                     return;
                 }
-                match result {
-                    Ok(()) => {
-                        f.reply.send(true);
-                        f.ctl.close(cx);
-                    }
-                    Err(e) => {
-                        f.err = Some(e.message().to_string().into());
-                        cx.notify();
-                    }
+                let out = fold(&call, done, false);
+                if out.close_form {
+                    f.reply.send(true);
+                    f.ctl.close(cx);
+                } else {
+                    f.err = out.error.map(Into::into);
+                    cx.notify();
                 }
             });
         })

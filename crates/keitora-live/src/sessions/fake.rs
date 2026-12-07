@@ -28,6 +28,7 @@ use keitora_core::transfer::transcript::encoded_cwd_dir_name;
 
 use super::host::{AgentArgs, HostError, HostPane, HostStart, HostStatus, SessionHost};
 use super::pane_io::{PaneIo, PaneKey, PaneProcesses, ProcessImage};
+use crate::server::platform::PlatformRules;
 
 /// A create's cwd and pane env.
 pub(crate) type Created = (PathBuf, Vec<(String, OsString)>);
@@ -156,6 +157,15 @@ pub struct FakeHost {
     leaving: Mutex<BTreeMap<String, (u32, u64)>>,
     /// Pane list reads begun so far.
     list_reads: AtomicU64,
+    /// The rules the host's sessions judge its panes by (`None`: the build's own family's,
+    /// which is the world this fake plays).
+    rules: Option<&'static dyn PlatformRules>,
+}
+
+/// The rules a fake host plays by unless told otherwise: the build's own family's, as its
+/// images and paths are.
+pub(crate) fn build_rules() -> &'static dyn PlatformRules {
+    crate::server::platform::current()
 }
 
 /// The first server start's pid; each later start reports the next one (unless the host
@@ -170,6 +180,15 @@ fn pids_of(pane: &HostPane) -> (u32, u32) {
 }
 
 impl FakeHost {
+    /// This host, its sessions judging its panes by `rules` (only the rules change: its
+    /// images and paths still follow the build's own family).
+    pub fn with_rules(self, rules: &'static dyn PlatformRules) -> FakeHost {
+        FakeHost {
+            rules: Some(rules),
+            ..self
+        }
+    }
+
     /// A host that plays Claude over the transcripts in `dir` (a Claude projects folder).
     pub fn with_claude_projects(dir: PathBuf) -> FakeHost {
         FakeHost {
@@ -296,7 +315,6 @@ impl FakeHost {
     }
 
     /// The agent prompts sent into panes, as `(pane id, text)`.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))] // used by the real-projects tests
     pub(crate) fn prompts(&self) -> Vec<(String, String)> {
         lock(&self.prompts).clone()
     }
@@ -407,6 +425,10 @@ fn write_transcript(dir: &Path, id: &str) {
 }
 
 impl SessionHost for FakeHost {
+    fn rules(&self) -> &'static dyn PlatformRules {
+        self.rules.unwrap_or_else(build_rules)
+    }
+
     fn start(&self) -> Result<HostStatus, HostError> {
         lock(&self.attempts).push("start".into());
         // Another server answers the home's pipe: this one can't start there.
@@ -801,7 +823,7 @@ pub fn agent_tuning(
         trust_file: base.join("antigravity-cli").join("settings.json"),
     };
     super::SessionTuning {
-        live_launcher: crate::real::live_launcher(home),
+        live_launcher: crate::real::live_launcher(home, Some(build_rules().flavor())),
         hook_live: std::sync::Arc::new(move || crate::hooks::LivePaths {
             on_path: Some(bin.clone()),
             agy: Some(agy.clone()),

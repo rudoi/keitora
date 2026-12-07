@@ -144,6 +144,23 @@ impl TaskWithDeps {
     pub fn is_blocked(&self) -> bool {
         !self.blocked_by.is_empty()
     }
+
+    /// The task store's refusal for reserving this task to `worktree` (a dispatch's
+    /// assign): held by another worktree, blocked, or not `open`.
+    pub fn reserve_refusal(&self, worktree: &str) -> Option<String> {
+        keitora_tasks::rules::reserve_refusal(
+            self.id,
+            self.status.as_str(),
+            self.assigned_to.as_deref(),
+            &self.blocked_by,
+            worktree,
+        )
+    }
+
+    /// The task store's refusal for releasing this task: done, cancelled or backlog.
+    pub fn release_refusal(&self) -> Option<String> {
+        keitora_tasks::rules::release_refusal(self.id, self.status.as_str())
+    }
 }
 
 impl Deref for TaskWithDeps {

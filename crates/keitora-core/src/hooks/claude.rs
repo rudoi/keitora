@@ -274,7 +274,7 @@ impl KeitoraBinSources {
             p.clone().filter(|p| {
                 bin_is_quotable(p)
                     && (!Path::new(p).is_absolute()
-                        || keitora_tasks::is_executable_file(Path::new(p)))
+                        || crate::run::tools::is_executable_file(Path::new(p)))
             })
         };
         KeitoraBinSources {

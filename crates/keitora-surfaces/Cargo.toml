@@ -13,16 +13,14 @@ serde_json = "1"
 keitora-terminal = { path = "../keitora-terminal" }
 keitora-term = { path = "../keitora-term" }
 async-channel = "2"
-# The task store's refusal words, which the contract suite pins at the seam.
-keitora-tasks = { path = "../keitora-tasks", optional = true }
-
-[dev-dependencies]
+# The task store's rules: the board decides with them (`TaskWithDeps::reserve_refusal`),
+# and the contract suite pins their words at the seam.
 keitora-tasks = { path = "../keitora-tasks" }
 
 [features]
 # The contract suite (`contract` module and one macro per Surface), for the worlds'
 # tests. On under this crate's own tests.
-contract = ["dep:keitora-tasks"]
+contract = []
 
 [lints]
 workspace = true

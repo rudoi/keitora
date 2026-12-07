@@ -231,7 +231,7 @@ fn project_problems(
     if !out.is_empty() {
         return out;
     }
-    match keitora_tasks::effective_config(pref) {
+    match keitora_tasks::effective_config(pref, &keitora_tasks::PathRoots::under(root)) {
         Ok(pc) => {
             for (what, path) in pc.referenced_paths(registry) {
                 if !inside(root, &path) {

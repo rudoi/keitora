@@ -13,8 +13,11 @@
 //!   is the session row's, and every path its project resolves to (its task store among
 //!   them) must lie inside the Test home.
 //! - Each call opens the store, writes, and drops it (checking the store again), so the
-//!   file is never held. A Stop writes its reply before the state, as the CLI does. Any
-//!   failure is appended to `<name>.hooks` beside the fake; a hook never breaks its agent.
+//!   file is never held. Every write goes through `LocalStore::record_hook_event`, the
+//!   recorder `keitora session` calls, so a Stop writes its reply before the state exactly
+//!   as the CLI does; the fake has no payload, so its events carry no session or turn id.
+//!   Any failure is appended to `<name>.hooks` beside the fake; a hook never breaks its
+//!   agent.
 //! - Like an agent's herdr integration, it also reports its state to the terminal server
 //!   that runs its pane (`HERDR_BIN_PATH pane report-agent HERDR_PANE_ID`, from the pane's
 //!   own env, so never another server): idle, working, then idle again. That server's agent
@@ -24,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keitora_tasks::path_key::{disk_key, is_within};
-use keitora_tasks::{LocalStore, UserConfig};
+use keitora_tasks::{HookEvent, HookReply, LocalStore, UserConfig};
 
 /// Where hook failures are logged: `<name>.hooks` beside the fake.
 pub(crate) struct HookLog(PathBuf);
@@ -206,7 +209,7 @@ impl Hooks {
 
     /// A prompt was submitted: `busy`.
     pub(crate) fn prompt(&mut self) {
-        self.write("busy", |local, me| upsert(local, me, "busy"));
+        self.write("busy", |local, me| record(local, me, &event("busy", None)));
         self.report("working");
     }
 
@@ -218,7 +221,9 @@ impl Hooks {
 
     /// The agent exited: `offline`.
     pub(crate) fn end(&mut self) {
-        self.write("offline", |local, me| upsert(local, me, "offline"));
+        self.write("offline", |local, me| {
+            record(local, me, &event("offline", None))
+        });
     }
 
     /// `idle`, after recording `reply` when a turn ended, in another wall-clock second than
@@ -236,14 +241,7 @@ impl Hooks {
                 Duration::from_secs(1) - Duration::from_nanos(t.subsec_nanos().into()),
             );
         }
-        self.write("idle", |local, me| {
-            if let Some(reply) = reply {
-                local
-                    .session_reply_record(me, reply)
-                    .map_err(|e| e.to_string())?;
-            }
-            upsert(local, me, "idle")
-        });
+        self.write("idle", |local, me| record(local, me, &event("idle", reply)));
         self.last_idle = Some(now().as_secs());
     }
 
@@ -264,11 +262,24 @@ impl Hooks {
     }
 }
 
-/// The session row of `me`, with its active task, as the CLI writes it.
-fn upsert(local: &LocalStore, me: &str, state: &str) -> Result<(), String> {
-    let task = local.active_task_id(me).ok().flatten();
+/// The event the fake's hook for `state` reports, ending a turn with `reply` when given.
+/// The fake reads no payload, so it never names a session or a turn.
+fn event<'a>(state: &'a str, reply: Option<&'a str>) -> HookEvent<'a> {
+    HookEvent {
+        state,
+        session_id: None,
+        reply: reply.map(|message| HookReply {
+            message,
+            turn_id: None,
+        }),
+    }
+}
+
+/// Record `event` for `me` through the recorder the CLI uses.
+fn record(local: &LocalStore, me: &str, event: &HookEvent<'_>) -> Result<(), String> {
     local
-        .session_upsert(me, state, task, None)
+        .record_hook_event(me, event)
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
@@ -280,16 +291,18 @@ fn open_store(db: &Path) -> Result<LocalStore, String> {
 /// The task store and worktree name of the lane at `cwd`, from the Test home's registry at
 /// `registry`: exactly one worktree of a registered project inside `root` with its own
 /// `keitora.toml`, every path of whose project (its task store among them) lies inside
-/// `root`. Resolving a project reads no home: the live-path guard is off in this process
-/// only once its env passed [`env_refusal`].
+/// `root`. Its `~` paths resolve under the Test home's own folders (`home`, `config` and
+/// `user` under `root`), never the user's; the live-path guard is off in this process only
+/// once its env passed [`env_refusal`].
 fn lane(root: &Path, registry: &Path, cwd: &Path) -> Result<(PathBuf, String), String> {
     let user = UserConfig::load_from(registry).map_err(|e| format!("the registry: {e}"))?;
+    let roots = keitora_tasks::PathRoots::under(root);
     let mut found = Vec::new();
     for (key, pref) in &user.projects {
         if !within(&pref.path, root) || !pref.path.join("keitora.toml").is_file() {
             continue;
         }
-        let Ok(pc) = keitora_tasks::effective_config(pref) else {
+        let Ok(pc) = keitora_tasks::effective_config(pref, &roots) else {
             continue;
         };
         for name in pc.worktrees() {
@@ -319,6 +332,7 @@ fn lane(root: &Path, registry: &Path, cwd: &Path) -> Result<(PathBuf, String), S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keitora_tasks::{SqliteBackend, TaskBackend};
 
     #[test]
     fn only_the_test_home_s_own_folders_pass() {
@@ -350,5 +364,118 @@ mod tests {
         assert!(env_refusal(&root, None, Some(&config), false, &[])
             .unwrap()
             .contains("unset"));
+    }
+
+    /// What a hook leaves for `me`, heartbeat and timestamps aside: state, active task,
+    /// session id, and the reply's turn and message.
+    type Rows = (
+        Option<(String, Option<i64>)>,
+        Option<String>,
+        Option<(i64, String)>,
+    );
+
+    fn rows(db: &Path, me: &str) -> Rows {
+        let local = open_store(db).unwrap();
+        let row = local
+            .sessions_list()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.worktree == me)
+            .map(|s| (s.state, s.current_task_id));
+        let sid = local.session_ids().unwrap().get(me).cloned();
+        let reply = local
+            .session_reply_get(me)
+            .unwrap()
+            .map(|r| (r.turn, r.last_message));
+        (row, sid, reply)
+    }
+
+    /// A task claimed by `me` in the store at `db`.
+    fn claim(db: &Path, me: &str) -> i64 {
+        futures::executor::block_on(async {
+            let b = SqliteBackend::open(&db.to_string_lossy()).unwrap();
+            let t = b.create(me, "work", "", "normal", &[], None).await.unwrap();
+            b.claim(t.id, me).await.unwrap();
+            t.id
+        })
+    }
+
+    /// A project whose task store and worktrees sit under `~/.keitora` resolves them under
+    /// the Test home's own Keitora home.
+    #[test]
+    fn a_lane_s_keitora_paths_resolve_under_the_test_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("th");
+        let repo = root.join("repos").join("proj");
+        let alpha = root.join("home").join("proj").join("alpha");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::write(
+            repo.join("keitora.toml"),
+            "[project]
+name = \"proj\"
+worktrees_dir = \"~/.keitora/proj\"
+
+             [tasks]
+db_path = \"~/.keitora/proj/tasks.db\"
+worktrees = [\"alpha\"]
+",
+        )
+        .unwrap();
+        let registry = root.join("config").join("keitora").join("keitora.toml");
+        std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        let mut user = UserConfig::default();
+        user.projects
+            .insert("proj".into(), keitora_tasks::ProjectRef::new(repo));
+        #[allow(clippy::disallowed_methods)] // this test's own registry
+        user.save_to(&registry).unwrap();
+        let (db, me) = lane(&root, &registry, &alpha).unwrap();
+        assert_eq!(me, "alpha");
+        assert!(
+            db.starts_with(root.join("home").join("proj")),
+            "{}",
+            db.display()
+        );
+    }
+
+    #[test]
+    fn fake_and_cli_write_the_same_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("th");
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_db = root.join("tasks.db");
+        let cli_db = tmp.path().join("cli.db");
+        let me = "alpha";
+        open_store(&fake_db).unwrap();
+        open_store(&cli_db).unwrap();
+        let task = claim(&fake_db, me);
+        assert_eq!(claim(&cli_db, me), task);
+
+        let mut hooks = Hooks {
+            herdr: None,
+            root: root.clone(),
+            lane: Some((fake_db.clone(), me.to_string())),
+            log: HookLog::new(tmp.path(), "fake"),
+            last_idle: None,
+        };
+        type Step = (fn(&mut Hooks), HookEvent<'static>);
+        let steps: [Step; 5] = [
+            (|h| h.prompt(), event("busy", None)),
+            (|h| h.stop("hello"), event("idle", Some("hello"))),
+            (|h| h.prompt(), event("busy", None)),
+            (|h| h.stop(""), event("idle", Some(""))),
+            (|h| h.end(), event("offline", None)),
+        ];
+        let cli = open_store(&cli_db).unwrap();
+        for (n, (hook, event)) in steps.into_iter().enumerate() {
+            hook(&mut hooks);
+            cli.record_hook_event(me, &event).unwrap();
+            let got = rows(&fake_db, me);
+            assert_eq!(got, rows(&cli_db, me), "step {n}");
+            assert_eq!(got.1, None, "step {n}: the fake names no session");
+            assert_eq!(got.0.unwrap().1, Some(task), "step {n}: the active task");
+        }
+        assert_eq!(rows(&fake_db, me).2, Some((2, String::new())));
+        assert!(!tmp.path().join("fake.hooks").exists(), "no hook failed");
     }
 }

@@ -162,7 +162,10 @@ mod tests {
         assert!(r.sockets_missing());
         assert_eq!(r.pipe_probe(), PipeProbe::Absent);
         assert_eq!(live_server(&r), Ok(None));
-        assert!(lane_gate(&r, tmp.path()).unwrap().server.is_none());
+        assert!(lane_gate(&MacRules, &r, tmp.path())
+            .unwrap()
+            .server
+            .is_none());
     }
 
     #[test]
@@ -173,7 +176,7 @@ mod tests {
         std::fs::create_dir_all(api.parent().unwrap()).unwrap();
         let _api = UnixListener::bind(&api).unwrap();
         // Only one of the two.
-        assert!(lane_gate(&r, tmp.path())
+        assert!(lane_gate(&MacRules, &r, tmp.path())
             .unwrap_err()
             .contains("client socket"));
         let _client = UnixListener::bind(&r.sockets.client).unwrap();
@@ -181,7 +184,7 @@ mod tests {
         let me = std::process::id();
         assert_eq!(r.api_peer().map(|p| p.pid), Some(me));
         assert_eq!(r.client_peer().and_then(|p| p.uid), r.user());
-        let e = lane_gate(&r, tmp.path()).unwrap_err();
+        let e = lane_gate(&MacRules, &r, tmp.path()).unwrap_err();
         assert!(
             e.contains(&format!("the process {me} on the live socket is not herdr")),
             "{e}"

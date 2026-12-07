@@ -81,8 +81,11 @@ fn the_snapshot_follows_a_project_switch() {
 
 #[test]
 fn the_snapshot_is_not_found_without_an_active_project() {
-    let m = mock("normal");
-    block_on(m.remove_project("my-game")).unwrap();
+    let world = keitora_surfaces::World::standard().with_active(None);
+    let m = Demo::new(
+        crate::Scenario::from_world(&world),
+        Arc::new(ManualTimer::new()),
+    );
     let err = block_on(m.get_settings()).unwrap_err();
     assert!(matches!(err, BackendError::NotFound(_)), "{err:?}");
 }

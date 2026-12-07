@@ -114,22 +114,18 @@ pub mod pane_io;
 pub(crate) mod recovery;
 pub(crate) mod resume;
 
-// Another crate's tests run the backend over it too; some of it serves only the
-// Windows-only launch tests.
+// Another crate's tests run the backend over it too, and use only part of it.
 #[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(
-    any(not(test), not(any(windows, target_os = "macos"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub mod fake;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 mod actor_tests;
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 mod claim_tests;
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 mod concurrent_tests;
 #[cfg(test)]
 mod poller_tests;
@@ -661,7 +657,7 @@ impl Sessions {
     }
 
     /// Run later launches under `policy` instead of [`LAUNCH_SEEN`].
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn set_launch_seen(&self, policy: LaunchSeen) {
         *lock(&self.launch_seen) = policy;
     }
@@ -678,8 +674,13 @@ impl Sessions {
         Arc::clone(&self.io)
     }
 
+    /// Whose rules this host's panes are judged by: its host's.
+    pub(crate) fn flavor(&self) -> crate::server::agent::Flavor {
+        self.host.rules().flavor()
+    }
+
     /// The pane poller the launches share.
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn poller(&self) -> &Arc<pane_io::PanePoller> {
         &self.poller
     }
@@ -1625,7 +1626,15 @@ impl Sessions {
         let mut waiter = self.poller.watch(&pane.pane_id);
         let policy = *lock(&self.launch_seen);
         let watched = decision != ResumeDecision::Fresh;
-        let seen = pane_io::wait_seen(&*self.io, Some(&mut waiter), pane, path, SEEN_CAP, still);
+        let seen = pane_io::wait_seen(
+            self.flavor(),
+            &*self.io,
+            Some(&mut waiter),
+            pane,
+            path,
+            SEEN_CAP,
+            still,
+        );
         drop(waiter);
         match seen {
             Seen::Runs => keitora_probe_counters::stamps::stamp("wait_seen"),
@@ -2128,13 +2137,13 @@ impl Sessions {
     }
 
     /// A new server epoch, as a start or a stop makes, for tests that play one mid-check.
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn bump_epoch_for_test(&self) {
         lock(&self.server).epoch += 1;
     }
 
     /// Run `f` in every later terminate right after it tells recovery (tests).
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn after_terminate_told(&self, f: impl Fn(&Sessions) + Send + 'static) {
         *lock(&self.after_terminate_told) = Some(Box::new(f));
     }

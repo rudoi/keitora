@@ -87,7 +87,7 @@ impl Inner {
 /// What the session views publisher and the health checks read of the last pass.
 impl TurnEngine {
     /// The last pass's view of every hosted lane (sorted by key), and its wall time.
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn views(&self) -> (Vec<(SessionKey, View)>, i64) {
         let inner = lock(&self.inner);
         let mut views: Vec<_> = inner
@@ -102,7 +102,7 @@ impl TurnEngine {
     /// Whether `key`'s turn isn't this engine's to judge: an open delivery whose baseline
     /// names no server, or another one, or a project whose evidence couldn't be read on the
     /// last pass. Its turn is the Stop hook's to report.
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn unjudged(&self, key: &SessionKey) -> bool {
         unjudged_in(&lock(&self.inner), key)
     }
@@ -134,7 +134,7 @@ impl TurnEngine {
 
     /// How the last `agent list` read went: `None` before any, its wall ms when it
     /// answered, or why it failed.
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn last_read(&self) -> Option<Result<i64, String>> {
         lock(&self.inner).last_read.clone()
     }

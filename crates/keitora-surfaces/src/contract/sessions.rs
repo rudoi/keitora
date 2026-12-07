@@ -982,7 +982,8 @@ pub fn a_drive_change_tells_the_rail(make: Make) {
 /// builds.
 ///
 /// `launches:` marks the cases that launch a session or run the live switch and inject flows
-/// (`#[cfg(windows)]` for a world that runs them only there).
+/// over the world's sessions (with the real backend, over `FakeHost` on every OS); give a
+/// `#[cfg(..)]` for a world that can run them only on some.
 ///
 /// `fakes:` marks the cases that drive the world's fakes (an import, the update pane, the
 /// drives a CLI binds, an installer): `#[cfg(any())]` leaves them out for a world built

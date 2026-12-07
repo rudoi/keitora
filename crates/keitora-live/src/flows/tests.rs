@@ -3,37 +3,28 @@
 //! the pane seam's own files type into a pane.
 
 use keitora_surfaces::Sessions as _;
-#[cfg(any(windows, target_os = "macos"))]
 use keitora_surfaces::{AgentUpdates as _, Events as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(any(windows, target_os = "macos"))]
 use std::time::Duration;
 
 use futures::executor::block_on;
-#[cfg(any(windows, target_os = "macos"))]
 use keitora_core::agent_updates::fakes::Call;
-#[cfg(any(windows, target_os = "macos"))]
 use keitora_core::agent_updates::UpdatePane;
 use keitora_core::session::SessionKey;
-#[cfg(any(windows, target_os = "macos"))]
 use keitora_core::transfer::PaneError;
 use keitora_core::transfer::{TransferFailure, TransferOutcome};
 use keitora_surfaces::transfer::TransferOutcome as ModelOutcome;
 use keitora_surfaces::CliKind;
 use keitora_surfaces::{BackendError, World};
-#[cfg(any(windows, target_os = "macos"))]
 use keitora_tasks::UserConfig;
 
 use super::fakes::FakeLauncher;
 use super::transfer::map_outcome;
-#[cfg(any(windows, target_os = "macos"))]
 use super::FlowParts;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::opener::RecordingOpener;
 use crate::real::tests::flows::{backend, fixture, Fakes, Fixture, THREAD};
 use crate::real::Live;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::test_util::unavailable;
 
 /// The text before a file's test module.
@@ -170,6 +161,69 @@ fn flow_and_fake_code_never_runs_or_copies_a_system_binary() {
             for bad in ["System32", "ComSpec", "cmd.exe", "powershell", "where.exe"] {
                 assert!(!line.contains(bad), "{rel} copies a system binary: {line}");
             }
+        }
+    }
+}
+
+/// The test files that run on every OS, Linux included, never name a real terminal server:
+/// no real server's operations, no real server host, no real build and no variable naming
+/// one. A test that needs one stays gated to Windows and macOS. (The needles are split so
+/// this file doesn't match itself.)
+#[test]
+fn ungated_tests_never_name_a_real_server() {
+    let files = [
+        ("sessions/tests.rs", include_str!("../sessions/tests.rs")),
+        (
+            "sessions/live_flow_tests.rs",
+            include_str!("../sessions/live_flow_tests.rs"),
+        ),
+        (
+            "sessions/hold_tests.rs",
+            include_str!("../sessions/hold_tests.rs"),
+        ),
+        (
+            "sessions/moved_tests.rs",
+            include_str!("../sessions/moved_tests.rs"),
+        ),
+        (
+            "sessions/actor_tests.rs",
+            include_str!("../sessions/actor_tests.rs"),
+        ),
+        (
+            "sessions/claim_tests.rs",
+            include_str!("../sessions/claim_tests.rs"),
+        ),
+        (
+            "sessions/concurrent_tests.rs",
+            include_str!("../sessions/concurrent_tests.rs"),
+        ),
+        (
+            "sessions/poller_tests.rs",
+            include_str!("../sessions/poller_tests.rs"),
+        ),
+        ("flows/tests.rs", include_str!("tests.rs")),
+        ("tasks_tests.rs", include_str!("../tasks_tests.rs")),
+        ("real/tests.rs", include_str!("../real/tests.rs")),
+        (
+            "tests/live_canary.rs",
+            include_str!("../../tests/live_canary.rs"),
+        ),
+    ];
+    let needles = [
+        concat!("RealServer", "Ops"),
+        concat!("home_", "host("),
+        concat!("keitora-", "herdr"),
+        concat!("KEITORA_TEST_", "HERDR_BIN"),
+    ];
+    for (rel, text) in files {
+        for needle in needles {
+            let hits: Vec<usize> = text
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| l.contains(needle))
+                .map(|(i, _)| i + 1)
+                .collect();
+            assert!(hits.is_empty(), "{rel} names {needle} at lines {hits:?}");
         }
     }
 }
@@ -398,18 +452,13 @@ fn a_world_s_drives_are_seeded_in_the_test_home() {
 
 // ── The Test home's sessions: the send rule, the hold, launch by CLI ──────────
 
-#[cfg(any(windows, target_os = "macos"))]
 use crate::real::tests::flows::backend_on_sessions;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::sessions::fake::FakeHost;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::sessions::fake::{Procs, BARE_SHELL, CMD_IMAGE};
-#[cfg(any(windows, target_os = "macos"))]
 use crate::sessions::{HostError, PaneProcesses};
 
 /// A backend whose flows type into and read the Test home's sessions on a fake host (the
 /// strict send rule included); imports run straight through.
-#[cfg(any(windows, target_os = "macos"))]
 fn on_sessions(f: &Fixture) -> (Arc<Live>, Arc<FakeHost>, Fakes) {
     let fakes = Fakes::new(FakeLauncher::new(THREAD));
     let host = Arc::new(FakeHost::default());
@@ -418,7 +467,6 @@ fn on_sessions(f: &Fixture) -> (Arc<Live>, Arc<FakeHost>, Fakes) {
 
 /// Enter failing after the handoff was typed clears the typed line (Escape), so a retry
 /// doesn't type it twice; the write fails.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_failed_enter_clears_the_typed_line() {
     let f = fixture(&World::standard());
@@ -459,7 +507,6 @@ fn no_panes_keeps_no_resume_record() {
 
 /// A launch runs the worktree's registry CLI found in the home's agents folder; without it
 /// the launch is refused before any pane, naming the CLI.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_launch_runs_the_cli_in_the_agents_folder_or_names_it_missing() {
     let f = fixture(&World::standard());
@@ -483,7 +530,6 @@ fn a_launch_runs_the_cli_in_the_agents_folder_or_names_it_missing() {
 }
 
 /// A pane never seen running the vetted fake is closed and the launch fails.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_pane_never_seen_running_its_fake_is_closed() {
     let f = fixture(&World::standard());
@@ -509,7 +555,6 @@ fn launches_require_seeing_the_fake_by_default() {
 }
 
 /// `b`'s launches keep a pane whose process list names no process, unsendable.
-#[cfg(any(windows, target_os = "macos"))]
 fn keep_unsendable(b: &Live) {
     b.sessions_for_test()
         .unwrap()
@@ -518,7 +563,6 @@ fn keep_unsendable(b: &Live) {
 
 /// Under `KeepUnsendable`, a missing process list keeps the pane too; one whose pids run
 /// another image is still closed and the launch fails.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn keep_unsendable_keeps_a_missing_list_and_closes_other_images() {
     let f = fixture(&World::standard());
@@ -552,7 +596,6 @@ fn keep_unsendable_keeps_a_missing_list_and_closes_other_images() {
 }
 
 /// Under `Require` (today's), a seen binding is sendable.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_seen_launch_is_sendable() {
     let f = fixture(&World::standard());
@@ -572,16 +615,14 @@ fn a_seen_launch_is_sendable() {
 // ── The prompt watch ─────────────────────────────────────────────────────────
 
 /// Codex's own update screen, as a read shows it.
-#[cfg(any(windows, target_os = "macos"))]
 const UPDATE_SCREEN: &str =
     "  Update available! 0.1.0 -> 0.2.0\n  1. Update now\n  2. Skip\n  3. Skip until next version\n";
 
 /// `alpha` set to Codex in the Test home's registry.
-#[cfg(any(windows, target_os = "macos"))]
 fn alpha_on_codex(f: &Fixture) {
     let config = UserConfig::load_from(&f.sb.registry())
         .unwrap()
-        .project_config_by_name(PROJECT)
+        .project_config_by_name(PROJECT, &f.sb.path_roots())
         .unwrap();
     #[allow(clippy::disallowed_methods)] // the test sandbox's own registry
     keitora_core::transfer::persist::persist_worktree_cli_at(
@@ -595,7 +636,6 @@ fn alpha_on_codex(f: &Fixture) {
 }
 
 /// A Codex launch whose pane shows the update screen tells the rail once.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_codex_launch_on_its_update_screen_tells_the_rail_once() {
     use keitora_surfaces::Event;
@@ -628,7 +668,6 @@ fn a_codex_launch_on_its_update_screen_tells_the_rail_once() {
 /// Codex's update screen parks the agent and never ends it: a Codex launch that comes
 /// back to its conversation and sits on that screen is no early exit. It runs once, falls
 /// back to nothing, and the screen is left to the prompt watch.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_codex_update_screen_is_no_early_exit() {
     use keitora_surfaces::Event;
@@ -673,7 +712,6 @@ fn a_codex_update_screen_is_no_early_exit() {
 }
 
 /// A launch of a worktree that isn't on Codex starts no watch.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_non_codex_launch_starts_no_watch() {
     let f = fixture(&World::standard());
@@ -689,7 +727,6 @@ fn a_non_codex_launch_starts_no_watch() {
 
 /// The watch stops without telling on a new generation, on a terminate, on a failed read,
 /// and once the backend is gone; it reads no more than its count.
-#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn the_watch_stops_on_a_new_generation_a_terminate_a_failed_read_or_no_backend() {
     use super::agent_update::{watch_prompt_now, WatchTimes};
@@ -828,7 +865,6 @@ fn a_transfer_preview_refuses_a_name_two_projects_resolve_to() {
 
 // ── Transfers, handoffs and holds on the home ────────────────────────────────
 
-#[cfg(any(windows, target_os = "macos"))]
 mod on_the_home {
     use std::time::Instant;
 
@@ -848,7 +884,7 @@ mod on_the_home {
     fn persisted_cli(f: &Fixture, worktree: &str) -> Option<keitora_tasks::CliKind> {
         UserConfig::load_from(&f.sb.registry())
             .unwrap()
-            .project_config_by_name(PROJECT)
+            .project_config_by_name(PROJECT, &f.sb.path_roots())
             .unwrap()
             .worktree_entry(worktree)
             .and_then(|e| e.cli)
@@ -1116,7 +1152,7 @@ mod on_the_home {
         assert!(fakes.launcher.calls().contains(&"spawn".to_string()));
         let entry = UserConfig::load_from(&f.sb.registry())
             .unwrap()
-            .project_config_by_name(PROJECT)
+            .project_config_by_name(PROJECT, &f.sb.path_roots())
             .unwrap()
             .worktree_entry(MAIN)
             .unwrap();
@@ -1497,20 +1533,24 @@ mod on_the_home {
         })));
     }
 
-    /// Without the home's sessions a handoff can't be typed: none pending is `false`, a
-    /// pending one is refused and its file kept.
+    /// Without the home's sessions (no server host) there are no live flows: a handoff is
+    /// refused by name, pending or not, and its file kept.
     #[test]
     fn inject_without_sessions_is_unavailable() {
         let f = fixture(&World::standard());
         let (with, _host, _fakes) = on_sessions(&f);
         let file = write_handoff(&with, "carry on");
         let fakes = Fakes::new(FakeLauncher::new(THREAD));
-        let b = backend(&f, &fakes, false);
-        assert!(!block_on(b.inject_handoff_summary(PROJECT, MAIN)).unwrap());
+        let b = crate::real::tests::flows::backend_with(&f, &fakes, false, None);
+        let refused = "injecting the handoff summary runs only on the home's live lanes";
+        assert_eq!(
+            unavailable(block_on(b.inject_handoff_summary(PROJECT, MAIN))),
+            refused
+        );
         b.state().admit_handoff(&key());
         assert_eq!(
             unavailable(block_on(b.inject_handoff_summary(PROJECT, MAIN))),
-            "live lanes need the app's own sessions"
+            refused
         );
         assert!(file.is_file());
     }
@@ -1912,9 +1952,10 @@ mod on_the_home {
         assert!(fakes.pane.calls().contains(&Call::Kill(1)));
     }
 
-    /// The update pane is bound late: before it is set a run is refused, after it runs.
+    /// Without a server host there are no live flows: an update run is refused by name,
+    /// before or after a pane is bound, and nothing is typed.
     #[test]
-    fn the_late_bound_pane_runs_once_set() {
+    fn without_a_host_an_update_run_is_refused_with_or_without_a_pane() {
         let f = fixture(&World::standard());
         let fakes = Fakes::new(FakeLauncher::new(THREAD));
         let parts = crate::real::tests::settings::parts(Arc::default());
@@ -1938,14 +1979,18 @@ mod on_the_home {
             },
             tuning,
         );
+        let refused = "running an agent update runs only on the home's live lanes";
         assert_eq!(
             unavailable(block_on(b.agent_update_run(CliKind::Codex))),
-            crate::flows::agent_update::NO_PANE
+            refused
         );
         let p: Arc<dyn UpdatePane> = fakes.pane.clone();
         assert!(cell.set(p).is_ok());
-        block_on(b.agent_update_run(CliKind::Codex)).unwrap();
-        assert_eq!(fakes.pane.typed().len(), 1);
+        assert_eq!(
+            unavailable(block_on(b.agent_update_run(CliKind::Codex))),
+            refused
+        );
+        assert!(fakes.pane.typed().is_empty());
     }
 
     /// The live sessions of a CLI are the home's running sessions whose worktree runs it;

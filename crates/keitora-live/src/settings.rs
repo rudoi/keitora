@@ -84,6 +84,9 @@ pub(crate) struct Tools {
     pub(crate) herdr_bin: Option<PathBuf>,
     /// Where the agent CLIs are found.
     pub(crate) discover: Discovery,
+    /// The run's tool discovery ([`keitora_core::run::ToolEnv`]), which machine discovery
+    /// goes through; `None`: no run's (a test's home), and machine discovery finds nothing.
+    pub(crate) tool_env: Option<keitora_core::run::ToolEnv>,
 }
 
 impl Tools {
@@ -116,9 +119,25 @@ impl Tools {
                 let bin = bin.clone();
                 Arc::new(move |cli| in_bin(&bin, cli.spec().binary))
             }
-            #[allow(clippy::disallowed_methods)] // the machine's discovery, as the settings say
-            Discovery::Machine => Arc::new(keitora_tasks::discover_cli_cached),
+            Discovery::Machine => match self.tool_env.clone() {
+                Some(tools) => Arc::new(move |cli| tools.discover_cli_cached(cli)),
+                None => Arc::new(|_| None),
+            },
             Discovery::Nothing => Arc::new(|_| None),
+        }
+    }
+
+    /// The run's tool discovery when the agent CLIs are found on the machine.
+    fn machine_tools(&self) -> Option<&keitora_core::run::ToolEnv> {
+        self.tool_env
+            .as_ref()
+            .filter(|_| matches!(self.discover, Discovery::Machine))
+    }
+
+    /// Forget the machine discovery's misses, so a CLI installed since shows at once.
+    pub(crate) fn forget_misses(&self) {
+        if let Some(tools) = self.machine_tools() {
+            tools.forget_misses();
         }
     }
 }
@@ -170,13 +189,23 @@ pub(crate) trait Versions: Send + Sync {
     fn invalidate(&self, cli: keitora_tasks::CliKind, exe: &str);
 }
 
-/// The real probes, cached per executable (a miss for a while), one cache per CLI.
+/// The real probes, cached per executable (a miss for a while), one cache per CLI, on the
+/// run's tools' `PATH`.
 #[derive(Default)]
 pub(crate) struct MachineVersions {
     caches: [VersionCache; keitora_tasks::CLI_COUNT],
+    tools: Option<keitora_core::run::ToolEnv>,
 }
 
 impl MachineVersions {
+    /// The probes on `tools`' `PATH`.
+    pub(crate) fn new(tools: Option<keitora_core::run::ToolEnv>) -> MachineVersions {
+        MachineVersions {
+            tools,
+            ..MachineVersions::default()
+        }
+    }
+
     fn cache(&self, cli: keitora_tasks::CliKind) -> &VersionCache {
         &self.caches[keitora_tasks::CliKind::ALL
             .iter()
@@ -187,17 +216,23 @@ impl MachineVersions {
 
 /// The `PATH` a version is asked on, and its separator.
 #[cfg(unix)]
-fn version_base_path(guard: &FlowGuard) -> (Option<String>, char) {
+fn version_base_path(
+    guard: &FlowGuard,
+    tools: Option<&keitora_core::run::ToolEnv>,
+) -> (Option<String>, char) {
     match guard.live_flows().and_then(|l| l.probe_path()) {
         Some(path) => (Some(path), ':'),
-        None => base_spawn_path(),
+        None => base_spawn_path(tools),
     }
 }
 
 /// The `PATH` a version is asked on, and its separator.
 #[cfg(not(unix))]
-fn version_base_path(_: &FlowGuard) -> (Option<String>, char) {
-    base_spawn_path()
+fn version_base_path(
+    _: &FlowGuard,
+    tools: Option<&keitora_core::run::ToolEnv>,
+) -> (Option<String>, char) {
+    base_spawn_path(tools)
 }
 
 impl Versions for MachineVersions {
@@ -213,7 +248,7 @@ impl Versions for MachineVersions {
             keitora_tasks::CliKind::Codex => parse_codex_version_output,
             _ => update_model::parse_first_semver,
         };
-        let (base, sep) = version_base_path(guard);
+        let (base, sep) = version_base_path(guard, self.tools.as_ref());
         let path = path_for_exe(exe, base.as_deref(), sep);
         cached_version_with(
             self.cache(cli),
@@ -567,7 +602,7 @@ impl SettingsParts {
                 fs: Box::new(RealFs),
             }),
             fetch: Arc::new(http_fetch),
-            versions: Arc::new(MachineVersions::default()),
+            versions: Arc::new(MachineVersions::new(host.tools.clone())),
             platform: Platform::current(),
             schedule: true,
             pane: PaneCell::default(),
@@ -585,6 +620,8 @@ pub(crate) struct Settings {
     deps: Option<DepsService>,
     registry: Registry,
     discover: Discover,
+    /// Where the home finds tools (its discovery's misses are forgotten through it).
+    tools: Tools,
     /// The update pane, once there is one.
     pane: PaneCell,
     /// The backend, for its running sessions.
@@ -687,6 +724,7 @@ impl Settings {
             deps,
             registry,
             discover,
+            tools,
             pane: parts.pane,
             state,
             _stop_schedule: stop,
@@ -795,9 +833,12 @@ impl Settings {
     /// home's discovery. Claude always.
     pub(crate) fn available_providers(&self) -> BackendFuture<ByCli<bool>> {
         let (registry, discover) = (self.registry.clone(), Arc::clone(&self.discover));
+        let machine = self.tools.machine_tools().cloned();
         self.on_worker(move || {
             // A CLI installed since the last miss shows at once.
-            keitora_tasks::invalidate_discovery_misses();
+            if let Some(tools) = &machine {
+                tools.forget_misses();
+            }
             let user = registry.load().map_err(BackendError::Failed)?;
             let project = active_config(&registry.0, &user);
             let found =
@@ -957,8 +998,28 @@ mod tests {
             "claude"
         };
         std::fs::write(bin.join(exe), "").unwrap();
+        // The run's machine discovery would find Codex, and would ask the login shell.
+        let machine = tmp.path().join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        for name in ["codex", "codex.cmd"] {
+            std::fs::write(machine.join(name), "").unwrap();
+        }
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&asked);
+        let login = machine.to_string_lossy().into_owned();
+        let tool_env = keitora_core::run::ToolEnv::from_parts(
+            Some(machine.clone().into_os_string()),
+            None,
+            None,
+            None,
+            move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Some(login.clone())
+            },
+        );
         let tools = super::Tools {
             discover: super::Discovery::Only(bin.clone()),
+            tool_env: Some(tool_env),
             ..super::Tools::default()
         };
         let discover = tools.discover();
@@ -968,6 +1029,11 @@ mod tests {
         );
         assert_eq!(discover(keitora_tasks::CliKind::Codex), None);
         assert_eq!(discover(keitora_tasks::CliKind::Antigravity), None);
+        tools.forget_misses();
+        assert!(
+            !asked.load(std::sync::atomic::Ordering::SeqCst),
+            "the run's machine discovery is untouched"
+        );
     }
 
     use super::*;

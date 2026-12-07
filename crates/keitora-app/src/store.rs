@@ -22,10 +22,11 @@ use crate::banners::recovery::{can_restart_now, show_rail_restart};
 use crate::board::lane_state::{PendingAction, WorktreeMenuItem};
 use crate::board::store::{board_inputs, BoardInputs};
 use crate::drag::{track, DragState, DropGeometry};
+use crate::model::View;
 use crate::rail::announce::Announcer;
 use crate::rail::attention::{
     attention_toast, background_attention_toast, background_notification_title, escalation_body,
-    is_worktree_focused, notification_title, AttentionLatch, ShellView,
+    is_worktree_focused, notification_title, should_suppress_notification, AttentionLatch,
 };
 use crate::rail::counts::counts_by_project;
 use crate::rail::drive_badge::{pane_drive, PaneDrive};
@@ -665,6 +666,52 @@ impl Changes {
     }
 }
 
+/// Which slices of the store changed in a fold, each only on a real change: what the App
+/// model's `Changed` tells the views that follow one slice each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Slices {
+    /// The focus target (active project, selected lane, stage lanes) or the daemon state.
+    pub focus: bool,
+    /// What the board reads ([`RailStore::board_inputs`]).
+    pub board: bool,
+    /// A stage lane's drive banner facts ([`RailStore::pane_drive`]).
+    pub drive: bool,
+    /// The health findings.
+    pub health: bool,
+    /// The deps snapshot or its install progress.
+    pub deps: bool,
+    /// The daemon's status, or whether a watched restart is under way.
+    pub daemon: bool,
+    /// The recovery snapshot.
+    pub recovery: bool,
+    /// The count of worktrees needing input (the taskbar badge).
+    pub badge: bool,
+}
+
+impl Slices {
+    pub fn any(&self) -> bool {
+        self.focus
+            || self.board
+            || self.drive
+            || self.health
+            || self.deps
+            || self.daemon
+            || self.recovery
+            || self.badge
+    }
+}
+
+/// What the slices were last reported as: a slice is reported again only when it differs.
+#[derive(Default)]
+struct Emitted {
+    focus: (FocusTarget, Option<DaemonState>),
+    board: BoardInputs,
+    drive: Vec<Option<PaneDrive>>,
+    badge: usize,
+    daemon: Option<DaemonInfo>,
+    recovery: Option<DaemonRecovery>,
+}
+
 pub struct RailStore {
     pub snap: Snapshot,
     pub ui: UiState,
@@ -719,7 +766,7 @@ pub struct RailStore {
     derived_from: Option<AttentionInputs>,
     /// What the user is looking at (the shell's view, and whether its window is focused):
     /// the worktree they view is acknowledged and never toasts.
-    viewing: ShellView,
+    viewing: View,
     app_focused: bool,
     /// Attention news for the view to toast.
     news: Vec<AttentionNews>,
@@ -734,6 +781,8 @@ pub struct RailStore {
     reorder: LatestWins<Vec<String>>,
     /// The last failed order save's message (the rail toasts it).
     reorder_error: Option<String>,
+    /// The slices as last reported (`take_slices`).
+    emitted: Emitted,
 }
 
 /// Everything the attention derivation reads; unchanged, it would derive the same.
@@ -743,7 +792,7 @@ struct AttentionInputs {
     key: Option<String>,
     ready: bool,
     selected: Option<String>,
-    viewing: ShellView,
+    viewing: View,
     app_focused: bool,
 }
 
@@ -756,6 +805,9 @@ pub struct AttentionNews {
     pub body: String,
     /// A project that isn't the active one: never on screen, titled with its project.
     pub background: bool,
+    /// The user is looking at this worktree (the selected one, in a view that shows
+    /// terminals, in a focused window): it never notifies. A background item never is.
+    pub suppressed: bool,
 }
 
 impl AttentionNews {
@@ -845,7 +897,7 @@ impl RailStore {
             bg_from: None,
             sessions_gen: 0,
             derived_from: None,
-            viewing: ShellView::Board,
+            viewing: View::Board,
             app_focused: false,
             news: Vec::new(),
             badge: 0,
@@ -853,6 +905,7 @@ impl RailStore {
             announcement: None,
             reorder: LatestWins::new(),
             reorder_error: None,
+            emitted: Emitted::default(),
         }
     }
 
@@ -896,9 +949,20 @@ impl RailStore {
         self.badge
     }
 
+    /// The view on screen (Board until a shell says otherwise: a root rail shows no
+    /// terminal).
+    pub fn viewing(&self) -> View {
+        self.viewing
+    }
+
+    /// Whether the window has the user's focus.
+    pub fn app_focused(&self) -> bool {
+        self.app_focused
+    }
+
     /// What the user is looking at, for the attention acknowledgement: the shell's view
     /// and whether its window is focused. A root rail shows no terminal: Board.
-    pub fn set_viewing(&mut self, view: ShellView, app_focused: bool) -> Changes {
+    pub fn set_viewing(&mut self, view: View, app_focused: bool) -> Changes {
         if (self.viewing, self.app_focused) == (view, app_focused) {
             return Changes::default();
         }
@@ -956,11 +1020,18 @@ impl RailStore {
                     &self.snap.active_tasks,
                     &worktree,
                 );
+                let suppressed = should_suppress_notification(
+                    self.app_focused,
+                    self.viewing,
+                    self.ui.selected.as_deref(),
+                    &worktree,
+                );
                 self.news.push(AttentionNews {
                     key: key.to_string(),
                     worktree,
                     body,
                     background: false,
+                    suppressed,
                 });
             }
         }
@@ -1052,6 +1123,7 @@ impl RailStore {
                     worktree,
                     body,
                     background: true,
+                    suppressed: false,
                 });
             }
         }
@@ -1285,7 +1357,7 @@ impl RailStore {
         Some(project_menu_rows(
             &g.key,
             &g.summary.root,
-            g.is_active,
+            self.active_key().as_deref(),
             std::env::consts::OS,
         ))
     }
@@ -1346,6 +1418,12 @@ impl RailStore {
         )
     }
 
+    /// The board's inputs as the board slice last reported them ([`Self::take_slices`]):
+    /// what a view following that slice reads, without building them again.
+    pub fn reported_board_inputs(&self) -> &BoardInputs {
+        &self.emitted.board
+    }
+
     /// Whether a source of `focus_target` or the daemon state changed since the last
     /// call: the view rebuilds the target only then.
     pub fn take_focus_dirty(&mut self) -> bool {
@@ -1355,6 +1433,59 @@ impl RailStore {
     /// Whether a source of `board_inputs` changed since the last call.
     pub fn take_board_dirty(&mut self) -> bool {
         std::mem::take(&mut self.board_dirty)
+    }
+
+    /// Which slices changed since the last call, each only when what it shows really
+    /// differs from what was last reported. (The model marks the daemon slice itself when
+    /// its restart watch starts or ends.)
+    pub fn take_slices(&mut self) -> Slices {
+        let mut s = Slices::default();
+        let badge = self.badge();
+        if badge != self.emitted.badge {
+            self.emitted.badge = badge;
+            s.badge = true;
+        }
+        // Each is rebuilt only when one of its sources changed; the equality guards keep
+        // the report to real changes.
+        if self.take_focus_dirty() {
+            let focus = (self.focus_target(), self.daemon_state());
+            if focus != self.emitted.focus {
+                self.emitted.focus = focus;
+                s.focus = true;
+            }
+        }
+        if self.take_board_dirty() {
+            let board = self.board_inputs();
+            if board != self.emitted.board {
+                self.emitted.board = board;
+                s.board = true;
+            }
+        }
+        // A few row lookups per lane, on folds only (never per pane batch or frame): every
+        // lane the stage can show (the grid shows all of them).
+        let drive: Vec<Option<PaneDrive>> = self
+            .emitted
+            .focus
+            .0
+            .lanes
+            .iter()
+            .map(|l| self.pane_drive(l))
+            .collect();
+        if drive != self.emitted.drive {
+            self.emitted.drive = drive;
+            s.drive = true;
+        }
+        s.health = self.take_health_dirty();
+        s.deps = self.take_deps_dirty();
+        if self.daemon() != self.emitted.daemon.as_ref() {
+            self.emitted.daemon = self.daemon().cloned();
+            s.daemon = true;
+        }
+        if self.recovery() != self.emitted.recovery.as_ref() {
+            self.emitted.recovery = self.recovery().cloned();
+            s.recovery = true;
+        }
+        s
     }
 
     /// The resolved name of `lane`'s project: the daemon namespace its sessions, events
@@ -2135,6 +2266,16 @@ mod tests {
     }
 
     #[test]
+    fn slices_are_reported_once_per_real_change() {
+        let m = mock("normal");
+        let (mut store, _) = loaded(&m);
+        let first = store.take_slices();
+        assert!(first.focus && first.board && first.daemon, "{first:?}");
+        // Nothing moved since: nothing to report.
+        assert!(!store.take_slices().any());
+    }
+
+    #[test]
     fn the_content_height_is_the_padded_cards_and_the_gaps_between_them() {
         let empty = RailStore::new(Arc::new(FixedClock::new(0)), None);
         assert_eq!(empty.content_height(), None);
@@ -2807,6 +2948,56 @@ mod tests {
         news.iter()
             .map(|n| (n.key.as_str(), n.worktree.as_str(), n.background))
             .collect()
+    }
+
+    /// The news items in a fresh store over `normal`, viewing `view` with the window
+    /// focused or not, each with whether it would notify: the selected worktree (`main`)
+    /// and another (`bravo`) each start a turn and wait.
+    fn notifying_when(view: View, focused: bool) -> Vec<(String, bool)> {
+        use SessionState::{Busy, Waiting};
+        let m = mock("normal");
+        let (mut store, mut rx) = tracking(&m);
+        assert_eq!(store.ui.selected.as_deref(), Some("main"));
+        store.set_viewing(view, focused);
+        let mut out = Vec::new();
+        for wt in ["main", "bravo"] {
+            step(&mut store, &m, &mut rx, "my-game", wt, Busy);
+            let n = step(&mut store, &m, &mut rx, "my-game", wt, Waiting);
+            out.extend(n.iter().map(|n| (n.worktree.clone(), !n.suppressed)));
+        }
+        out
+    }
+
+    /// The worktree on screen never notifies (the latch acknowledges it, and the store
+    /// marks any news of it suppressed); off screen, every worktree does.
+    #[test]
+    fn only_the_worktree_on_screen_in_a_focused_window_never_notifies() {
+        let notifies = |v: &[(String, bool)], wt: &str| v.iter().any(|(w, n)| w == wt && *n);
+        for view in [View::Focus, View::Grid] {
+            let n = notifying_when(view, true);
+            assert!(!notifies(&n, "main"), "{view:?}: {n:?}");
+            assert!(notifies(&n, "bravo"), "{view:?}: {n:?}");
+        }
+        // The board shows no terminal; an unfocused window shows nothing to the user.
+        for (view, focused) in [(View::Board, true), (View::Focus, false)] {
+            let n = notifying_when(view, focused);
+            assert!(
+                notifies(&n, "main") && notifies(&n, "bravo"),
+                "{view:?}: {n:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn background_news_is_never_suppressed() {
+        use SessionState::{Busy, Waiting};
+        let m = mock("normal");
+        let (mut store, mut rx) = tracking(&m);
+        store.set_viewing(View::Focus, true);
+        step(&mut store, &m, &mut rx, "shared-tools", "main", Busy);
+        let n = step(&mut store, &m, &mut rx, "shared-tools", "main", Waiting);
+        assert_eq!(news_of(&n), [("shared-tools", "main", true)]);
+        assert!(!n[0].suppressed);
     }
 
     #[test]

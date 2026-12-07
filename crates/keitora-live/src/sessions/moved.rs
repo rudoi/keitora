@@ -391,6 +391,6 @@ fn fingerprint(text: &str) -> String {
     format!("{h:016x}")
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 #[path = "moved_tests.rs"]
 mod tests;

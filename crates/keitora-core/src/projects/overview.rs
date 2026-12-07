@@ -22,23 +22,18 @@ pub struct ProjectOverview {
     pub active_tasks: Vec<ActiveTask>,
 }
 
-/// Worktrees and session states for every registered project in display order. A
-/// project whose config or worktrees fail to resolve is skipped.
-pub fn projects_overview(sessions: &dyn SessionSource) -> Result<Vec<ProjectOverview>, String> {
-    let user_cfg = UserConfig::load().map_err(|e| e.to_string())?;
-    Ok(project_overviews(sessions, &user_cfg))
-}
-
-/// [`projects_overview`] over an already-loaded registry.
+/// Worktrees and session states for every project registered in `user_cfg`, in display
+/// order. A project whose config or worktrees fail to resolve is skipped.
 pub fn project_overviews(
     sessions: &dyn SessionSource,
     user_cfg: &UserConfig,
+    roots: &keitora_tasks::PathRoots,
 ) -> Vec<ProjectOverview> {
     user_cfg
         .ordered_project_names()
         .into_iter()
         .filter_map(|key| {
-            let pc = keitora_tasks::effective_config(&user_cfg.projects[&key]).ok()?;
+            let pc = keitora_tasks::effective_config(&user_cfg.projects[&key], roots).ok()?;
             project_overview(sessions, user_cfg, &key, pc).ok()
         })
         .collect()
@@ -112,10 +107,11 @@ mod tests {
     /// yields no sessions without creating the DB file or asking for session rows.
     #[test]
     fn project_overview_without_db_lists_worktrees_and_creates_nothing() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let pref = overview_project(tmp.path(), "acme");
-        let pc = keitora_tasks::effective_config(&pref).unwrap();
+        let pc = keitora_tasks::effective_config(&pref, &roots).unwrap();
         let db = pc.tasks.db_path.clone();
         assert!(!db.exists());
 
@@ -147,10 +143,11 @@ mod tests {
     /// With a DB, the source's rows are what the overview carries.
     #[test]
     fn project_overview_with_db_carries_the_sources_rows() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let pref = overview_project(tmp.path(), "acme");
-        let pc = keitora_tasks::effective_config(&pref).unwrap();
+        let pc = keitora_tasks::effective_config(&pref, &roots).unwrap();
         LocalStore::open(&pc.tasks.db_path.to_string_lossy()).unwrap();
         let sessions = FakeSessions::default();
         sessions.set_rows(vec![FakeSessions::row("acme", "acme", "busy")]);
@@ -165,10 +162,11 @@ mod tests {
     /// session states, not its place in the overview.
     #[test]
     fn project_overview_with_unreadable_db_keeps_worktrees_without_sessions() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let pref = overview_project(tmp.path(), "acme");
-        let pc = keitora_tasks::effective_config(&pref).unwrap();
+        let pc = keitora_tasks::effective_config(&pref, &roots).unwrap();
         std::fs::write(&pc.tasks.db_path, b"definitely not a sqlite database file").unwrap();
 
         let sessions = FakeSessions::default();
@@ -182,10 +180,11 @@ mod tests {
     /// never does, so a locked DB can't read as its running lanes gone idle.
     #[test]
     fn project_overview_uses_sessions_without_db_only_when_the_file_is_missing() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let pref = overview_project(tmp.path(), "acme");
-        let pc = keitora_tasks::effective_config(&pref).unwrap();
+        let pc = keitora_tasks::effective_config(&pref, &roots).unwrap();
         let db = pc.tasks.db_path.clone();
         let sessions = FakeSessions::default();
         sessions.set_rows(vec![FakeSessions::row("acme", "acme", "busy")]);
@@ -214,6 +213,7 @@ mod tests {
     /// config is broken instead of failing the whole list.
     #[test]
     fn project_overviews_follow_order_and_skip_broken_projects() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let broken = overview_project(tmp.path(), "broken");
@@ -227,7 +227,7 @@ mod tests {
         user.projects.insert("bad".into(), broken);
         user.set_project_order(vec!["beta".into(), "bad".into(), "alpha".into()]);
 
-        let all = project_overviews(&FakeSessions::default(), &user);
+        let all = project_overviews(&FakeSessions::default(), &user, &roots);
         let keys: Vec<(&str, &str)> = all
             .iter()
             .map(|o| (o.key.as_str(), o.resolved_name.as_str()))
@@ -239,10 +239,11 @@ mod tests {
     /// worktree's resolved fields flat beside its flag.
     #[test]
     fn project_overview_wire_keys_are_unchanged() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let pref = overview_project(tmp.path(), "acme");
-        let pc = keitora_tasks::effective_config(&pref).unwrap();
+        let pc = keitora_tasks::effective_config(&pref, &roots).unwrap();
         let o =
             project_overview(&FakeSessions::default(), &UserConfig::default(), "k", pc).unwrap();
         let json = serde_json::to_value(&o).unwrap();

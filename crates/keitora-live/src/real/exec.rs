@@ -368,7 +368,7 @@ impl Exec {
     /// queued behind any pass already on the worker, then the drive serve those passes
     /// start. Windows refuses to delete a file one of them still has open (only Windows'
     /// tests delete one).
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn settle_background_reads(&self) {
         self.poll_sessions_once();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -401,7 +401,7 @@ impl Exec {
 
     /// Stop the session poll's timer, leaving the poller reading: no tick is queued from
     /// then on, but [`Exec::poll_sessions_once`] and the health monitor still run.
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn stop_poll_timer(&self) {
         let _ = self._stop_poll.send(());
         if let Some(poll) = self.take_poll_thread() {
@@ -514,8 +514,9 @@ impl Exec {
         self.job(move |s| {
             let user = s.load()?;
             State::require(&user, &key)?;
-            let dir = projects::open::resolve_worktree_dir_in(&user, &key, &worktree)
-                .map_err(BackendError::Invalid)?;
+            let dir =
+                projects::open::resolve_worktree_dir_in(&user, &key, &worktree, s.view.roots())
+                    .map_err(BackendError::Invalid)?;
             let opened = if shell {
                 s.opener.open_shell(&dir, &s.home.shell_env)
             } else {

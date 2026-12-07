@@ -29,6 +29,7 @@
 
 pub mod agents;
 pub mod appearance;
+pub mod controller;
 pub mod daemon;
 pub mod deps;
 pub mod deps_copy;
@@ -36,6 +37,7 @@ pub mod dispatch;
 pub mod form;
 pub mod health;
 pub mod health_rows;
+pub mod intents;
 pub mod project;
 pub mod provider;
 pub mod updates;
@@ -67,7 +69,7 @@ use crate::banners::BannerStack;
 use crate::deps_ctl::DepsController;
 use crate::dialog::frame::CHIP_RADIUS;
 use crate::ids;
-use crate::rail::RailView;
+use crate::model::AppModel;
 use crate::state_file::StateFile;
 use crate::theme::{hsla, RailTheme};
 use agents::AgentsSection;
@@ -121,7 +123,7 @@ pub enum SettingsEvent {
 
 /// What the drawer's sections read and ask, all the shell's.
 pub struct Sources {
-    pub rail: Entity<RailView>,
+    pub model: Entity<AppModel>,
     pub deps: Entity<DepsController>,
     /// The app's agent update store (the banners' snapshot and run outcomes).
     pub banners: Entity<BannerStack>,
@@ -207,13 +209,13 @@ impl SettingsDrawer {
         cx: &mut Context<Self>,
     ) -> Self {
         let Sources {
-            rail,
+            model,
             deps,
             banners,
             keitora,
             state,
         } = src;
-        let (rail, deps) = (&rail, &deps);
+        let (model, deps) = (&model, &deps);
         let focus = cx.focus_handle();
         let previous = window.focused(cx).map(|h| h.downgrade());
         window.focus(&focus, cx);
@@ -225,7 +227,7 @@ impl SettingsDrawer {
                 window.focus(&d.focus, cx);
             }
         });
-        let form = cx.new(|cx| SettingsForm::new(rail, keitora.clone(), window, cx));
+        let form = cx.new(|cx| SettingsForm::new(model, keitora.clone(), window, cx));
         let project = cx.new(|cx| ProjectSection::new(&form, cx));
         let appearance =
             cx.new(|cx| AppearanceSection::new(font_size, send_f6, state.clone(), window, cx));
@@ -233,12 +235,12 @@ impl SettingsDrawer {
         let providers = ByCli::from_fn(|cli| cx.new(|cx| ProviderGroup::new(cli, &form, cx)));
         let restart = cx.new(|cx| RestartPrompt::new(&form, cx));
         let sessions = Arc::clone(&keitora.sessions);
-        let daemon = cx.new(|cx| DaemonSection::new(rail, sessions, cx));
+        let daemon = cx.new(|cx| DaemonSection::new(model, sessions, cx));
         let updates = cx.new(|cx| UpdatesSection::new(state, cx));
         let agent_updates = Arc::clone(&keitora.agent_updates);
         let agents = cx.new(|cx| AgentsSection::new(agent_updates, &banners, &form, window, cx));
         let deps = cx.new(|cx| DepsSection::new(deps, cx));
-        let health = cx.new(|cx| HealthSection::new(rail, cx));
+        let health = cx.new(|cx| HealthSection::new(model, cx));
         let subs = vec![
             cx.subscribe(&appearance, |_, _, ev: &AppearanceEvent, cx| match ev {
                 AppearanceEvent::Zoom(z) => cx.emit(SettingsEvent::Zoom(*z)),

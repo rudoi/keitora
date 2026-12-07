@@ -11,7 +11,8 @@ use keitora_surfaces::{
 };
 
 use super::*;
-use crate::deps_ctl::{fixtures, DepsController, DETAILS_COPIED};
+use crate::deps_ctl::{fixtures, DepsController};
+use crate::deps_intents::DETAILS_COPIED;
 use crate::dialog::deps_upgrade::{Step, LIVE_NOTE};
 use crate::dialog::path_picker::PathPicker;
 use crate::store::Update;
@@ -28,7 +29,7 @@ impl Rig {
     /// surface reads), as a `deps://status` event would bring it.
     fn set_deps(&self, cx: &mut TestAppContext, s: DepsStatus) {
         self.mock.set_deps(s.clone());
-        self.rail
+        self.model
             .update(cx, |r, cx| r.apply(vec![Update::Deps(s)], cx));
         cx.run_until_parked();
         self.settle(cx);
@@ -152,7 +153,7 @@ fn a_prompt_opens_the_dialog_once_and_later_snoozes(cx: &mut TestAppContext) {
     assert!(!r.exists(cx, ids::DIALOG_TITLE));
     assert_eq!(r.deps_actions(), [Action::DepsSnoozeUpgrade]);
     // The snooze cleared the prompt in the store too.
-    assert!(cx.read(|cx| r.rail.read(cx).store().deps().unwrap().prompt.is_none()));
+    assert!(cx.read(|cx| r.model.read(cx).store().deps().unwrap().prompt.is_none()));
     // The same prompt again (a re-read before the snooze landed, say): not reopened.
     r.set_deps(cx, fixtures::too_old(0));
     assert!(!r.upgrade_open(cx));
@@ -287,7 +288,7 @@ fn the_dialog_shows_progress_then_failure(cx: &mut TestAppContext) {
         ..base.clone()
     };
     r.set_deps(cx, running);
-    r.rail.update(cx, |v, cx| {
+    r.model.update(cx, |v, cx| {
         v.apply(
             vec![Update::DepsProgress(DepsProgressEvent {
                 run_id: 7,
@@ -370,14 +371,15 @@ fn progress_redraws_the_body_not_the_surface(cx: &mut TestAppContext) {
         })]
     };
     for downloaded in [30, 60] {
-        r.rail.update(cx, |v, cx| v.apply(progress(downloaded), cx));
+        r.model
+            .update(cx, |v, cx| v.apply(progress(downloaded), cx));
         r.settle(cx);
     }
     assert!(r.has(cx, "Downloading 50%…"));
     assert_eq!(cx.read(|cx| flow.read(cx).refreshes()), refreshes);
     let n = heard.get();
     assert!(n > 0, "the running line is news");
-    r.rail.update(cx, |v, cx| v.apply(progress(60), cx));
+    r.model.update(cx, |v, cx| v.apply(progress(60), cx));
     r.settle(cx);
     assert_eq!(heard.get(), n, "the same progress again is not");
 }
@@ -587,7 +589,7 @@ fn the_row_actions_upgrade_and_restart(cx: &mut TestAppContext) {
         },
     );
     assert!(r.has(cx, "0.9.6 installed, 0.9.2 running"));
-    let sessions = cx.read(|cx| r.rail.read(cx).store().dock().session_count);
+    let sessions = cx.read(|cx| r.model.read(cx).store().dock().session_count);
     assert!(sessions > 0, "the fixture has live sessions");
     r.click(cx, ids::settings_deps_action("herdr"));
     assert!(r.has(cx, "Restart herdr to finish?"));
@@ -683,7 +685,7 @@ fn running_lines_are_statuses_and_controls_named_stops(cx: &mut TestAppContext) 
             ..base
         },
     );
-    r.rail.update(cx, |v, cx| {
+    r.model.update(cx, |v, cx| {
         v.apply(
             vec![Update::DepsProgress(DepsProgressEvent {
                 run_id: 7,

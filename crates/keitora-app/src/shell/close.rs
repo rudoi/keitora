@@ -155,7 +155,7 @@ impl CloseGuard {
         let live = self
             .shell
             .read(cx)
-            .rail()
+            .model()
             .read(cx)
             .store()
             .dock()

@@ -54,10 +54,10 @@ fn packages() -> PathBuf {
 
 /// The managed server's paths, as the app's Run settings name them.
 fn managed_paths() -> ServerPaths {
-    ServerPaths::new(&keitora_core::run::ServerSettings::for_tests(
-        MANAGED_EXE.into(),
-        MANAGED_HOME.into(),
-    ))
+    ServerPaths::new(
+        &keitora_live::server::platform::WindowsRules,
+        &keitora_core::run::ServerSettings::for_tests(MANAGED_EXE.into(), MANAGED_HOME.into()),
+    )
 }
 
 /// A managed server whose paths are `edit`ed from the default ones.

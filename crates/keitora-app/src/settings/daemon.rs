@@ -10,7 +10,7 @@
 //!   `daemon_shutdown`; a refusal (the real backend never stops a server) toasts
 //!   `Could not stop daemon: …`. `Confirm` is disabled until the call settles.
 //!
-//! It reads the rail's store and follows it on [`RailEvent::Daemon`].
+//! It reads the App model's store and follows the model's daemon slice.
 
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ use keitora_surfaces::{DaemonInfo, DaemonState};
 use super::{line, note, section, section_title, Stops};
 use crate::dialog::frame::{on, Button, Tone};
 use crate::ids;
-use crate::rail::{RailEvent, RailView};
+use crate::model::{AppModel, ModelEvent};
 use crate::theme::RailTheme;
 use crate::toast;
 
@@ -42,7 +42,7 @@ pub fn confirm_stop_line(sessions: u32) -> String {
 }
 
 pub struct DaemonSection {
-    rail: WeakEntity<RailView>,
+    model: WeakEntity<AppModel>,
     sessions: Arc<dyn Sessions>,
     /// The inline stop confirm is showing.
     confirm_stop: bool,
@@ -54,17 +54,17 @@ pub struct DaemonSection {
 
 impl DaemonSection {
     pub fn new(
-        rail: &Entity<RailView>,
+        model: &Entity<AppModel>,
         sessions: Arc<dyn Sessions>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let sub = cx.subscribe(rail, |_, _, ev: &RailEvent, cx| {
-            if *ev == RailEvent::Daemon {
+        let sub = cx.subscribe(model, |_, _, ev: &ModelEvent, cx| {
+            if matches!(ev, ModelEvent::Changed { slices, .. } if slices.daemon) {
                 cx.notify();
             }
         });
         DaemonSection {
-            rail: rail.downgrade(),
+            model: model.downgrade(),
             sessions,
             confirm_stop: false,
             stopping: false,
@@ -75,9 +75,9 @@ impl DaemonSection {
 
     /// The daemon's status and whether the drawer's restart is being watched.
     fn read(&self, cx: &App) -> (Option<DaemonInfo>, bool) {
-        self.rail.upgrade().map_or((None, false), |r| {
-            let r = r.read(cx);
-            (r.store().daemon().cloned(), r.restart_watched())
+        self.model.upgrade().map_or((None, false), |m| {
+            let m = m.read(cx);
+            (m.store().daemon().cloned(), m.restart_watched())
         })
     }
 
@@ -92,8 +92,8 @@ impl DaemonSection {
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
-        if let Some(rail) = self.rail.upgrade() {
-            rail.update(cx, |r, cx| r.restart_watched_daemon(cx));
+        if let Some(model) = self.model.upgrade() {
+            model.update(cx, |m, cx| m.restart_daemon(true, cx));
         }
     }
 

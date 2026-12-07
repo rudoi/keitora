@@ -150,8 +150,15 @@ fn start() -> Option<Rig> {
             // Missing: no Keitora app holds it.
             status_db: Some(tmp.path().join("status.db")),
             // The panes carry the temp Keitora homes, as they carry the user's own in the app.
-            keitora_home: std::env::var_os(keitora_tasks::KEITORA_HOME_ENV).map(Into::into),
-            config_home: std::env::var_os(keitora_tasks::CONFIG_HOME_ENV).map(Into::into),
+            roots: Some(keitora_tasks::PathRoots::new(
+                std::env::var_os(keitora_tasks::KEITORA_HOME_ENV)
+                    .unwrap()
+                    .into(),
+                std::env::var_os(keitora_tasks::CONFIG_HOME_ENV)
+                    .unwrap()
+                    .into(),
+                sb.path_roots().user_profile().to_path_buf(),
+            )),
             ..LiveDirs::default()
         },
         &data,
@@ -184,6 +191,7 @@ fn start() -> Option<Rig> {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
     let spec = LiveShellSpec {
+        rules: crate::server::platform::current(),
         server: ServerSettings::for_tests(bin, DataLayout::new(&data).herdr_home),
         data_dir: &data,
         allowed: shell.lanes.iter().map(|l| l.dir.clone()).collect(),

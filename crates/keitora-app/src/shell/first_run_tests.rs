@@ -62,7 +62,7 @@ impl World {
         let user = keitora_tasks::UserConfig::load_from(&sb.registry()).unwrap();
         let mut worktrees = Vec::new();
         for pref in user.projects.values() {
-            let config = keitora_tasks::effective_config(pref).unwrap();
+            let config = keitora_tasks::effective_config(pref, &sb.path_roots()).unwrap();
             for wt in config.worktrees() {
                 let dir =
                     keitora_core::projects::open::configured_worktree_path(&config, &wt).unwrap();

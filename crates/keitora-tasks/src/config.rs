@@ -1,24 +1,38 @@
 //! Locating and loading the Keitora configuration.
 //!
 //! Two-tier TOML system:
-//! - A per-user **registry** (`UserConfig`) at `dirs::config_dir()/keitora/keitora.toml`
+//! - A per-user **registry** (`UserConfig`) at [`PathRoots::registry_path`]
 //!   listing the known projects and the active one.
 //! - A per-project **`ProjectConfig`** — a `keitora.toml` at the project root — that
 //!   holds the `[project]` metadata and the `[tasks]` settings (shared DB path,
 //!   worktrees, archive windows).
 //!
-//! `resolve()` (cwd-first, for the CLI) and `resolve_active()` (registry-first,
-//! for the GUI) locate the active `ProjectConfig`. A back-compat [`Config`] shim
+//! [`resolve`] (the CLI's: `$KEITORA_PROJECT`, the registry, then the working directory)
+//! and [`effective_config`] (the app's, per registry entry) locate a `ProjectConfig`, its
+//! `~` paths under the [`PathRoots`] the run passes. A back-compat [`Config`] shim
 //! preserves the old public surface so existing consumers keep compiling.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::model::{ResolvedWorktree, WorktreeStatus};
-use crate::Error;
+use crate::roots::PathRoots;
+use crate::spawn::git_command;
+#[cfg(test)]
+use crate::spawn::CommandNoWindow;
+
+/// `s` with a leading `~` expanded under `roots` ([`PathRoots::expand_tilde`]); with no
+/// roots a `~` path is left as written (a relative path the caller joins to its root).
+fn expand_with(roots: Option<&PathRoots>, s: &str) -> PathBuf {
+    match roots {
+        Some(roots) => roots.expand_tilde(s),
+        None => PathBuf::from(s),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Defaults
@@ -35,62 +49,6 @@ fn default_backend() -> String {
 }
 pub(crate) fn default_worktrees_dir() -> String {
     "../keitora-worktrees".to_string()
-}
-
-/// Expand a leading `~` in a path string to the user's home directory.
-///
-/// `"~"` → `dirs::home_dir()`; `"~/sub/dir"` → `home_dir().join("sub/dir")`;
-/// anything else is returned verbatim. Falls back to `PathBuf::from(s)` when the
-/// home directory cannot be determined. `PathBuf::join` does **not** expand `~`,
-/// so this must run before any `join`/`canonicalize` on a `~`-prefixed value.
-///
-/// `~/.keitora` — the default home of a file-less project's worktrees and task DB —
-/// expands through [`crate::keitora_home`] when the process has both home overrides, as a
-/// home pane's CLI and hooks do (the home gives them `KEITORA_HOME` and
-/// `KEITORA_CONFIG_HOME`, not `HOME`, so they stay in the home), and in a guarded test build (see [`crate::live_guard`]), where it lands in the test's own Keitora
-/// home or is refused. Otherwise it means what it always has: `.keitora` under the user's
-/// home.
-pub(crate) fn expand_tilde(s: &str) -> PathBuf {
-    if !is_home_relative(s) {
-        return PathBuf::from(s);
-    }
-    #[cfg(any(test, feature = "live-path-guard"))]
-    if RECORDING.load(std::sync::atomic::Ordering::Relaxed) {
-        HOME_EXPANSIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(s.to_string());
-    }
-    let config_env = std::env::var_os(CONFIG_HOME_ENV);
-    let home_env = std::env::var_os(crate::KEITORA_HOME_ENV);
-    if keitora_home_takes_tilde(
-        crate::live_guard::armed(),
-        config_env.as_deref(),
-        home_env.as_deref(),
-    ) {
-        let sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
-        if let Some(rest) = s
-            .strip_prefix("~/.keitora")
-            .filter(|r| r.is_empty() || r.starts_with(sep))
-        {
-            let rest = rest.trim_start_matches(sep);
-            let root = crate::keitora_home();
-            return if rest.is_empty() {
-                root
-            } else {
-                root.join(rest)
-            };
-        }
-    }
-    if s == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(s));
-    }
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -347,11 +305,11 @@ const DISPATCH_SCAFFOLD_HINT: &str = "\n\
 // ---------------------------------------------------------------------------
 
 /// Errors returned by the resolution functions. Kept separate from the crate's
-/// [`Error`] so resolution can express its three distinct outcomes.
+/// [`crate::Error`] so resolution can express its three distinct outcomes.
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
     /// No `keitora.toml` found and no usable registry entry.
-    /// CLI path: hard error; GUI path: unreachable (use `resolve_active`).
+    /// CLI path: hard error; GUI path: unreachable (the app resolves registry entries).
     #[error("no keitora.toml found — run `keitora init` to create one, or set $KEITORA_PROJECT")]
     NotFound,
 
@@ -371,7 +329,7 @@ pub enum ResolveError {
 // ---------------------------------------------------------------------------
 
 /// The per-user registry of known projects, persisted at
-/// `dirs::config_dir()/keitora/keitora.toml`.
+/// [`PathRoots::registry_path`].
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UserConfig {
     /// Name of the active project, if any. Omitted from TOML when `None`.
@@ -624,7 +582,7 @@ pub struct PtyConfig {
     /// `PATH`. herdr self-updates into *versioned* directories
     /// (e.g. `~/.herdr/packages/standalone/releases/<ver>-<triple>/herdr.exe`),
     /// so a stored absolute path can go stale across updates — callers should
-    /// re-validate it (see [`herdr_bin_candidates`]) and fall back to discovery.
+    /// re-validate it and fall back to discovery.
     /// `~` is expanded on read. Omitted from TOML when unset.
     ///
     /// Example (user config `keitora.toml`):
@@ -662,46 +620,6 @@ impl PtyConfig {
             && self.herdr_scrollback_limit_bytes.is_none()
             && self.herdr.is_empty()
     }
-
-    /// The configured herdr path with `~` expanded, if any.
-    pub fn herdr_bin_expanded(&self) -> Option<PathBuf> {
-        self.herdr_bin
-            .as_ref()
-            .and_then(|p| p.to_str())
-            .map(expand_tilde)
-    }
-}
-
-/// Ordered candidate paths for the herdr executable, highest priority first:
-/// 1. the explicit `[pty] herdr_bin` config (tilde-expanded),
-/// 2. the `KEITORA_HERDR_BIN` environment override (`env_override`),
-/// 3. any caller-supplied `fallbacks` in order (e.g. a bundled sidecar next to
-///    the app exe, then a `PATH` hit).
-///
-/// Pure (no filesystem access) and deterministic, so it is unit-testable; the
-/// caller picks the first candidate that actually exists on disk. Duplicate
-/// paths are de-duplicated while preserving priority order.
-pub fn herdr_bin_candidates(
-    cfg: &PtyConfig,
-    env_override: Option<PathBuf>,
-    fallbacks: Vec<PathBuf>,
-) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    let push = |p: PathBuf, out: &mut Vec<PathBuf>| {
-        if !out.contains(&p) {
-            out.push(p);
-        }
-    };
-    if let Some(p) = cfg.herdr_bin_expanded() {
-        push(p, &mut out);
-    }
-    if let Some(p) = env_override {
-        push(p, &mut out);
-    }
-    for p in fallbacks {
-        push(p, &mut out);
-    }
-    out
 }
 
 /// One persisted worktree: its name and the path git reports for it.
@@ -1066,43 +984,8 @@ impl ProjectSettingsPatch {
     }
 }
 
-/// The path to the user registry. `$KEITORA_CONFIG_HOME` (unless blank or relative) overrides the
-/// OS config dir (used by tests for hermeticity, and as an escape hatch in production);
-/// otherwise it is `dirs::config_dir()/keitora/keitora.toml`.
-///
-/// Public so `config_edit` writes and the app's registry watcher use exactly the file
-/// `UserConfig` reads — a single source of truth for the registry path.
-///
-/// A guarded test build refuses this unless `$KEITORA_CONFIG_HOME` points into the
-/// temp dir (see [`crate::live_guard`]).
-pub fn user_config_path() -> Result<PathBuf, ResolveError> {
-    Ok(user_config_dir()?.join("keitora.toml"))
-}
-
-/// `<config home>/keitora`: the registry's directory, shared with the sidecar DBs.
-fn user_config_dir() -> Result<PathBuf, ResolveError> {
-    let over = crate::home::env_override(CONFIG_HOME_ENV);
-    let dir = user_config_dir_from(over.clone(), dirs::config_dir())?;
-    crate::live_guard::enforce(CONFIG_HOME_ENV, over.as_deref().map(Path::new), &dir);
-    Ok(dir)
-}
-
 /// Environment override for the OS config dir the user registry lives under.
 pub const CONFIG_HOME_ENV: &str = "KEITORA_CONFIG_HOME";
-
-/// [`user_config_dir`] from its inputs: the `$KEITORA_CONFIG_HOME` value (a blank or
-/// relative one counts as unset) and the OS config dir.
-fn user_config_dir_from(
-    over: Option<std::ffi::OsString>,
-    config_dir: Option<PathBuf>,
-) -> Result<PathBuf, ResolveError> {
-    let base = match crate::home::usable_override(over) {
-        Some(home) => PathBuf::from(home),
-        None => config_dir
-            .ok_or_else(|| ResolveError::Io("cannot determine the OS config dir".to_string()))?,
-    };
-    Ok(base.join("keitora"))
-}
 
 /// Serializes in-process load-modify-save cycles of the user registry.
 static REGISTRY_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1157,12 +1040,6 @@ impl UserConfig {
             cfg.save_to(path)?;
         }
         Ok(out)
-    }
-
-    /// Load the registry from the OS path. Returns the default (empty) registry
-    /// if the file does not exist.
-    pub fn load() -> Result<UserConfig, ResolveError> {
-        Self::load_from(&user_config_path()?)
     }
 
     /// Load the registry from an explicit path (used by tests). Returns the
@@ -1338,10 +1215,10 @@ impl UserConfig {
     /// Registry map keys are not consulted: session keys and IPC carry the resolved name.
     /// Entries whose config fails to resolve are skipped (as `launch_for` does). If two registry
     /// entries resolve to the same name, the first in `BTreeMap` (registry-key) order wins.
-    pub fn project_config_by_name(&self, name: &str) -> Option<ProjectConfig> {
+    pub fn project_config_by_name(&self, name: &str, roots: &PathRoots) -> Option<ProjectConfig> {
         self.projects
             .values()
-            .filter_map(|pref| effective_config(pref).ok())
+            .filter_map(|pref| effective_config(pref, roots).ok())
             .find(|pc| pc.project.name == name)
     }
 
@@ -1439,8 +1316,8 @@ impl UserConfig {
     }
 
     /// Serialize to TOML and write to `path`, creating parent dirs. The only way a
-    /// registry reaches disk: callers name the file (the process registry is
-    /// [`user_config_path`]).
+    /// registry reaches disk: callers name the file (a run's registry is
+    /// [`PathRoots::registry_path`]).
     ///
     /// The write is atomic: the text goes to a sibling temp file that is then renamed
     /// over `path`, so a concurrent reader (the app, the CLI, session hooks) sees either
@@ -1544,6 +1421,13 @@ pub struct ProjectConfig {
     /// Prefer the `worktrees()` accessor over reading this directly.
     #[serde(skip)]
     pub effective_worktrees: Option<Vec<WorktreeEntry>>,
+    /// The roots `~` paths expand under (a file-less project's `~/.keitora/<name>`, the
+    /// default sidecar folder), stamped at the resolution boundary
+    /// ([`effective_config`], [`ProjectConfig::load`]). `#[serde(skip)]`, so it never
+    /// reaches a written `keitora.toml`. `None` (a scaffold or [`ProjectConfig::load_raw`]):
+    /// a `~` path is left as written.
+    #[serde(skip)]
+    pub roots: Option<PathRoots>,
     pub project: ProjectMeta,
     pub tasks: TaskConfig,
     /// Optional per-project `claude` override. Omitted from TOML when empty.
@@ -1709,7 +1593,7 @@ impl ProjectConfig {
     }
 
     /// Stamp the effective worktree list from a known registry entry. For callers
-    /// that load a `ProjectConfig` directly (outside `resolve`/`resolve_active`)
+    /// that load a `ProjectConfig` directly (outside `resolve`/`effective_config`)
     /// but hold the matching `ProjectRef` — e.g. the project switcher listing.
     pub fn apply_registry_worktrees(&mut self, pref: &ProjectRef) {
         self.effective_worktrees = Some(effective_worktrees(pref, self));
@@ -1720,15 +1604,23 @@ impl ProjectConfig {
     ///
     /// `db_path` is resolved against `root` and canonicalized when it already
     /// exists on disk (falling back to the joined-but-uncanonicalized path so a
-    /// fresh DB can still be created).
-    pub fn load(path: &Path) -> Result<ProjectConfig, ResolveError> {
-        let mut cfg = Self::load_raw(path)?;
-        cfg.tasks.db_path = normalize_db_path(&cfg.tasks.db_path, &cfg.root);
+    /// fresh DB can still be created). `~` paths expand under `roots`, which the config
+    /// keeps for the paths it resolves later (the worktrees folder, the sidecar).
+    pub fn load(path: &Path, roots: &PathRoots) -> Result<ProjectConfig, ResolveError> {
+        let mut cfg = Self::load_raw(path)?.with_roots(roots);
+        cfg.tasks.db_path = normalize_db_path(&cfg.tasks.db_path, &cfg.root, Some(roots));
         Ok(cfg)
     }
 
-    /// [`ProjectConfig::load`] without resolving `db_path`: the root is set and canonical,
-    /// every path is as written. For a resolver that applies the registry's overrides before
+    /// This config with `roots` stamped: its `~` paths expand under them from now on.
+    /// For a scaffold or a raw load that a caller resolves itself.
+    pub fn with_roots(mut self, roots: &PathRoots) -> ProjectConfig {
+        self.roots = Some(roots.clone());
+        self
+    }
+
+    /// [`ProjectConfig::load`] without resolving `db_path` or stamping roots: the root is
+    /// set and canonical, every path is as written. For a resolver that applies the registry's overrides before
     /// it expands any (see [`effective_config`]).
     pub fn load_raw(path: &Path) -> Result<ProjectConfig, ResolveError> {
         let toml_path = if path.is_dir() {
@@ -1767,7 +1659,7 @@ impl ProjectConfig {
             .worktrees_dir
             .clone()
             .unwrap_or_else(|| format!("~/.keitora/{}", self.project.name));
-        let base = expand_tilde(&dir);
+        let base = expand_with(self.roots.as_ref(), &dir);
         let joined = if base.is_absolute() {
             base
         } else {
@@ -1844,17 +1736,17 @@ impl ProjectConfig {
     /// Resolution order:
     /// 1. `[tasks.github] sidecar_path` if set — resolved against `root` when
     ///    relative (same convention as `db_path`).
-    /// 2. Default: `<user-config-dir>/keitora/sidecars/<project-name>.db`, where
-    ///    `<user-config-dir>` is `$KEITORA_CONFIG_HOME` or `dirs::config_dir()`.
-    ///    This keeps the sidecar stable even when the project working copy is not
-    ///    checked out locally (it lives next to the user registry, not in the repo).
+    /// 2. Default: `<registry dir>/sidecars/<project-name>.db` under the stamped
+    ///    [`PathRoots`] ([`PathRoots::sidecars_dir`]). This keeps the sidecar stable
+    ///    even when the project working copy is not checked out locally (it lives next
+    ///    to the user registry, not in the repo).
     ///
-    /// Returns `None` only when the default path cannot be computed (no home dir).
+    /// Returns `None` only for the default when the config has no roots stamped.
     pub fn resolve_sidecar_path(&self) -> Option<PathBuf> {
         // Explicit override takes precedence.
         if let Some(gh) = &self.tasks.github {
             if let Some(explicit) = &gh.sidecar_path {
-                let raw = expand_tilde(&explicit.to_string_lossy());
+                let raw = expand_with(self.roots.as_ref(), &explicit.to_string_lossy());
                 let joined = if raw.is_absolute() {
                     raw
                 } else {
@@ -1866,11 +1758,12 @@ impl ProjectConfig {
 
         // Default: place the sidecar next to the user registry under a
         // `sidecars/` subdirectory, keyed by project name.
-        let path = user_config_dir()
-            .ok()?
-            .join("sidecars")
-            .join(format!("{}.db", self.project.name));
-        Some(path)
+        let roots = self.roots.as_ref()?;
+        Some(
+            roots
+                .sidecars_dir()
+                .join(format!("{}.db", self.project.name)),
+        )
     }
 
     /// Build the default config for a fresh project rooted at `root` (name =
@@ -1890,6 +1783,7 @@ impl ProjectConfig {
         ProjectConfig {
             root: root.to_path_buf(),
             effective_worktrees: None,
+            roots: None,
             project: ProjectMeta {
                 name: name.clone(),
                 worktrees_dir: Some(worktrees_dir),
@@ -2075,27 +1969,27 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
 // Resolution
 // ---------------------------------------------------------------------------
 
-/// Interpret `$KEITORA_PROJECT` (a path to a `keitora.toml` or a directory containing
-/// one) and load it. Returns `Ok(None)` when the env var is unset, and an error
-/// (never a fall-through) when set but unloadable.
-fn resolve_env_project() -> Result<Option<ProjectConfig>, ResolveError> {
-    let Ok(val) = std::env::var("KEITORA_PROJECT") else {
-        return Ok(None);
-    };
-    if val.is_empty() {
-        return Ok(None);
+/// Interpret `project_env` (`$KEITORA_PROJECT`, which the CLI reads: a path to a
+/// `keitora.toml` or a directory containing one) and load it. Returns `Ok(None)` when it
+/// is unset or empty, and an error (never a fall-through) when set but unloadable.
+fn resolve_env_project(
+    project_env: Option<&str>,
+    roots: &PathRoots,
+) -> Result<Option<ProjectConfig>, ResolveError> {
+    match project_env {
+        None | Some("") => Ok(None),
+        Some(val) => ProjectConfig::load(Path::new(val), roots).map(Some),
     }
-    ProjectConfig::load(Path::new(&val)).map(Some)
 }
 
 /// Walk up from `start`, at most 8 levels, returning the first directory that
 /// contains a `keitora.toml`.
-fn cwd_walk(start: &Path) -> Option<ProjectConfig> {
+fn cwd_walk(start: &Path, roots: &PathRoots) -> Option<ProjectConfig> {
     let mut cur = start;
     for _ in 0..8 {
         let candidate = cur.join("keitora.toml");
         if candidate.exists() {
-            if let Ok(cfg) = ProjectConfig::load(&candidate) {
+            if let Ok(cfg) = ProjectConfig::load(&candidate, roots) {
                 return Some(cfg);
             }
         }
@@ -2130,8 +2024,8 @@ fn canonicalize_root(root: &Path) -> PathBuf {
 /// extended-length prefix. Shared by `load()` and `effective_config`/registry
 /// overrides so a scaffold or registry `db_path` lands at the same absolute place
 /// `load()` would produce.
-fn normalize_db_path(raw: &Path, root: &Path) -> PathBuf {
-    let expanded = expand_tilde(&raw.to_string_lossy());
+fn normalize_db_path(raw: &Path, root: &Path, roots: Option<&PathRoots>) -> PathBuf {
+    let expanded = expand_with(roots, &raw.to_string_lossy());
     // A relative path joins the canonical root, so a DB that doesn't exist yet resolves to the
     // same place it will once created (macOS `/var` is `/private/var`, for one).
     let joined = if expanded.is_absolute() {
@@ -2236,7 +2130,12 @@ pub fn quick_project_name(pref: &ProjectRef) -> Option<String> {
 ///
 /// The paths are taken as written, after the registry's overrides and before anything is
 /// expanded: the scaffold's default task DB is only resolved when the registry names none.
-pub fn effective_config(pref: &ProjectRef) -> Result<ProjectConfig, ResolveError> {
+/// `~` paths expand under `roots` (a file-less project's `~/.keitora/<name>` is under
+/// their Keitora home), which the config keeps for the paths it resolves later.
+pub fn effective_config(
+    pref: &ProjectRef,
+    roots: &PathRoots,
+) -> Result<ProjectConfig, ResolveError> {
     let mut cfg = if pref.path.join("keitora.toml").exists() {
         ProjectConfig::load_raw(&pref.path)?
     } else {
@@ -2247,54 +2146,27 @@ pub fn effective_config(pref: &ProjectRef) -> Result<ProjectConfig, ResolveError
     };
     apply_raw_overrides(&mut cfg, pref);
     let worktrees = effective_worktrees(pref, &cfg);
-    cfg.tasks.db_path = normalize_db_path(&cfg.tasks.db_path, &cfg.root);
+    cfg.tasks.db_path = normalize_db_path(&cfg.tasks.db_path, &cfg.root, Some(roots));
     cfg.effective_worktrees = Some(worktrees);
+    cfg.roots = Some(roots.clone());
     Ok(cfg)
 }
 
-/// Whether `s` is a path from the user's home as `expand_tilde` reads it (`~` or `~/...`).
-fn is_home_relative(s: &str) -> bool {
-    s == "~" || s.starts_with("~/")
-}
-
-/// Whether `~/.keitora` expands through [`crate::keitora_home`]: in a guarded test build, or
-/// when both `KEITORA_HOME` and `KEITORA_CONFIG_HOME` are set (and not blank), as in the home
-/// pane's process or an isolated development instance. A `KEITORA_HOME` alone (a user's own)
-/// leaves `~` the user's home.
-fn keitora_home_takes_tilde(
-    armed: bool,
-    config_home_env: Option<&std::ffi::OsStr>,
-    keitora_home_env: Option<&std::ffi::OsStr>,
-) -> bool {
-    // Blank or relative counts as unset, as for every home override.
-    let set =
-        |v: Option<&std::ffi::OsStr>| crate::home::usable_override(v.map(Into::into)).is_some();
-    armed || set(config_home_env) && set(keitora_home_env)
-}
-
-/// Every `~` path `expand_tilde` expanded in this process, for tests that must show a
-/// resolution never reached the user's home.
-#[cfg(any(test, feature = "live-path-guard"))]
-pub fn recorded_home_expansions() -> Vec<String> {
-    HOME_EXPANSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
-#[cfg(any(test, feature = "live-path-guard"))]
-static HOME_EXPANSIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-/// Whether `~` expansions are recorded: only once a test calls [`record_home_expansions`] (so
-/// a binary a test run built never grows the record).
-#[cfg(any(test, feature = "live-path-guard"))]
-static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Start recording every `~` path `expand_tilde` expands in this process
-/// ([`recorded_home_expansions`] reads them).
-#[cfg(any(test, feature = "live-path-guard"))]
-pub fn record_home_expansions() {
-    RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
+/// [`effective_config`]'s worktree list alone: the registry entry's list when it has one,
+/// else the committed list (the scaffold's for a file-less project). Needs no roots, since
+/// no path in it is expanded.
+pub(crate) fn effective_worktree_entries(
+    pref: &ProjectRef,
+) -> Result<Vec<WorktreeEntry>, ResolveError> {
+    if let Some(list) = &pref.worktrees {
+        return Ok(list.clone());
+    }
+    let cfg = if pref.path.join("keitora.toml").exists() {
+        ProjectConfig::load_raw(&pref.path)?
+    } else {
+        ProjectConfig::scaffold(&pref.path)
+    };
+    Ok(effective_worktrees(pref, &cfg))
 }
 
 /// Overlay the registry entry's `Some(_)` setting overrides onto `cfg`, resolving a `db_path`
@@ -2303,7 +2175,7 @@ pub fn record_home_expansions() {
 fn apply_registry_overrides(cfg: &mut ProjectConfig, pref: &ProjectRef) {
     apply_raw_overrides(cfg, pref);
     if pref.db_path.is_some() {
-        cfg.tasks.db_path = normalize_db_path(&cfg.tasks.db_path, &cfg.root);
+        cfg.tasks.db_path = normalize_db_path(&cfg.tasks.db_path, &cfg.root, cfg.roots.as_ref());
     }
 }
 
@@ -2336,12 +2208,12 @@ fn apply_raw_overrides(cfg: &mut ProjectConfig, pref: &ProjectRef) {
 }
 
 /// Find a registered project whose root (or one of its worktrees) contains `cwd`.
-fn registry_match(registry: &UserConfig, cwd: &Path) -> Option<ProjectConfig> {
+fn registry_match(registry: &UserConfig, cwd: &Path, roots: &PathRoots) -> Option<ProjectConfig> {
     for pref in registry.projects.values() {
         // Build the effective config once per entry; a broken/unreadable committed
         // file is skipped, not fatal. A file-less entry resolves via scaffold
         // defaults (no longer skipped), so cwd-walk can match it too.
-        let Ok(cfg) = effective_config(pref) else {
+        let Ok(cfg) = effective_config(pref, roots) else {
             continue;
         };
         // Direct: cwd is inside the project root.
@@ -2370,11 +2242,15 @@ fn cwd_start() -> PathBuf {
     git_toplevel().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-/// CLI entry point: registry-first resolution.
+/// CLI entry point: registry-first resolution against the registry under `roots`.
 ///
-/// Order: `$KEITORA_PROJECT` → registry-match → cwd-walk → `NotFound`.
-pub fn resolve() -> Result<ProjectConfig, ResolveError> {
-    resolve_in(&user_config_path()?, &cwd_start())
+/// Order: `project_env` (the CLI's `$KEITORA_PROJECT`) → registry-match → cwd-walk →
+/// `NotFound`.
+pub fn resolve(
+    roots: &PathRoots,
+    project_env: Option<&str>,
+) -> Result<ProjectConfig, ResolveError> {
+    resolve_in(roots, project_env, &cwd_start())
 }
 
 /// Registry-first resolution starting from an explicit dir. Takes `cwd` as a
@@ -2388,19 +2264,24 @@ pub fn resolve() -> Result<ProjectConfig, ResolveError> {
 /// worktree and resolve those relative paths against it, doubling the path (e.g.
 /// `…/keitora-worktrees/keitora-worktrees/shared/tasks.db`). The cwd-walk remains as a
 /// fallback for projects that are present on disk but not yet registered.
-fn resolve_in(registry_path: &Path, cwd: &Path) -> Result<ProjectConfig, ResolveError> {
-    let registry = UserConfig::load_from(registry_path)?;
+fn resolve_in(
+    roots: &PathRoots,
+    project_env: Option<&str>,
+    cwd: &Path,
+) -> Result<ProjectConfig, ResolveError> {
+    let registry_path = roots.registry_path();
+    let registry = UserConfig::load_from(&registry_path)?;
 
-    if let Some(mut cfg) = resolve_env_project()? {
+    if let Some(mut cfg) = resolve_env_project(project_env, roots)? {
         stamp_from_registry(&mut cfg, &registry);
         return Ok(cfg);
     }
 
-    if let Some(cfg) = registry_match(&registry, cwd) {
+    if let Some(cfg) = registry_match(&registry, cwd, roots) {
         return Ok(cfg); // already stamped inside registry_match
     }
 
-    if let Some(mut cfg) = cwd_walk(cwd) {
+    if let Some(mut cfg) = cwd_walk(cwd, roots) {
         stamp_from_registry(&mut cfg, &registry);
         return Ok(cfg);
     }
@@ -2411,7 +2292,7 @@ fn resolve_in(registry_path: &Path, cwd: &Path) -> Result<ProjectConfig, Resolve
     // pre-existing keitora.toml short-circuits inside the migration.
     if let Some(legacy_path) = crate::migration::find_legacy_config_from(cwd) {
         if legacy_path.exists() {
-            return crate::migration::migrate_legacy(registry_path, &legacy_path)
+            return crate::migration::migrate_legacy(&registry_path, &legacy_path, roots)
                 .map(|(mut cfg, _wrote)| {
                     stamp_from_registry(&mut cfg, &registry);
                     cfg
@@ -2421,37 +2302,6 @@ fn resolve_in(registry_path: &Path, cwd: &Path) -> Result<ProjectConfig, Resolve
     }
 
     Err(ResolveError::NotFound)
-}
-
-/// GUI entry point: registry-first resolution.
-///
-/// Order: `$KEITORA_PROJECT` → active project → registry-match → `NeedsOnboarding`.
-/// Does not do a cwd-walk — the GUI has no meaningful cwd.
-pub fn resolve_active() -> Result<ProjectConfig, ResolveError> {
-    resolve_active_in(cwd_start)
-}
-
-/// Registry-first resolution. `cwd` is a thunk so the (subprocess-spawning)
-/// `git_toplevel()` is only paid on the `registry_match` fallback — not on the
-/// common GUI path where an active project is set. Also the hermetic test seam
-/// (tests pass a temp dir).
-fn resolve_active_in(cwd: impl FnOnce() -> PathBuf) -> Result<ProjectConfig, ResolveError> {
-    let registry = UserConfig::load()?;
-
-    if let Some(mut cfg) = resolve_env_project()? {
-        stamp_from_registry(&mut cfg, &registry);
-        return Ok(cfg);
-    }
-
-    if let Some((_name, pref)) = registry.active_project() {
-        return effective_config(pref);
-    }
-
-    if let Some(cfg) = registry_match(&registry, &cwd()) {
-        return Ok(cfg);
-    }
-
-    Err(ResolveError::NeedsOnboarding)
 }
 
 // ---------------------------------------------------------------------------
@@ -2536,893 +2386,19 @@ pub fn resolve_skip_permissions(project: Option<&ProjectConfig>, user: &UserConf
 }
 
 /// The configured override path for the `keitora` CLI, if any: a project `[cli].path`
-/// wins over the user-level default. `~` is expanded. `None` means no override is
-/// configured — the caller should fall back to a local build and then [`keitora_on_path`].
-/// Override-only by design, as [`resolve_provider_path`] is (PATH discovery is
-/// [`keitora_on_path`], the analogue of [`discover_claude`]).
-pub fn resolve_keitora_path(project: Option<&ProjectConfig>, user: &UserConfig) -> Option<String> {
+/// wins over the user-level default. `~` is expanded under `roots`. `None` means no
+/// override is configured — the caller should fall back to a local build and then
+/// the `keitora` on `PATH`. Override-only by design, as [`resolve_provider_path`] is (PATH
+/// discovery is the Run settings' tool discovery's).
+pub fn resolve_keitora_path(
+    project: Option<&ProjectConfig>,
+    user: &UserConfig,
+    roots: &PathRoots,
+) -> Option<String> {
     project
         .and_then(|p| p.cli.path.clone())
         .or_else(|| user.cli.path.clone())
-        .map(|s| expand_tilde(&s).to_string_lossy().into_owned())
-}
-
-// Sentinels bracketing the captured `$PATH` so a shell's interactive greeting
-// (notably fish) cannot pollute the value we parse back out.
-const PATH_BEGIN: &str = "__KEITORA_PATH_BEGIN__";
-const PATH_END: &str = "__KEITORA_PATH_END__";
-
-/// Capture the user's real login `$PATH` by running their login+interactive shell
-/// once. A GUI process launched via LaunchServices inherits only a minimal
-/// `PATH`; the login shell sources the user's profile (homebrew, `~/.local/bin`,
-/// fnm, …). Shell-agnostic: `printenv` reads the exported, colon-joined `PATH`
-/// regardless of the shell's own list semantics (e.g. fish).
-/// Extension to suppress the console window Windows allocates when a GUI process
-/// (which has no console of its own) spawns a console-subsystem child — `git`, the
-/// login shell, `claude`, etc. Without it a window flashes on every such call, and
-/// the UI's worktree/session-status polling fires them rapidly (looks like a fork
-/// bomb). Sets `CREATE_NO_WINDOW`; no-op off Windows. Apply just before
-/// `output()`/`spawn()`. Implemented for both `std` and `tokio` commands.
-pub(crate) trait CommandNoWindow {
-    fn no_window(&mut self) -> &mut Self;
-}
-
-impl CommandNoWindow for Command {
-    fn no_window(&mut self) -> &mut Self {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            self.creation_flags(CREATE_NO_WINDOW);
-        }
-        self
-    }
-}
-
-impl CommandNoWindow for tokio::process::Command {
-    fn no_window(&mut self) -> &mut Self {
-        #[cfg(windows)]
-        {
-            // Inherent method on tokio's Command (no CommandExt import).
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            self.creation_flags(CREATE_NO_WINDOW);
-        }
-        self
-    }
-}
-
-pub fn login_path() -> Option<String> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    let script = format!("printf %s {PATH_BEGIN}; printenv PATH; printf %s {PATH_END}");
-    let out = Command::new(&shell)
-        .args(["-l", "-i", "-c", &script])
-        .no_window()
-        .output()
-        .ok()?;
-    parse_marked_path(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// Process-wide cache of [`login_path`]. The login-shell probe is relatively
-/// expensive, so resolve it once per process.
-#[cfg(unix)]
-pub(crate) fn cached_login_path() -> Option<String> {
-    static LOGIN_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    LOGIN_PATH.get_or_init(login_path).clone()
-}
-
-/// Order-preserving, deduplicating PATH join: `extra` dirs first, then the entries
-/// of `current`, dropping duplicates. Pure — unit-tested without touching the env.
-/// Unix-only (the `:` separator and the extra dirs are POSIX-specific).
-#[cfg(unix)]
-pub(crate) fn prepend_path_dirs(extra: &[String], current: Option<&str>) -> String {
-    let mut seen = std::collections::HashSet::new();
-    let mut parts: Vec<String> = Vec::new();
-    let inherited = current
-        .unwrap_or("")
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    for d in extra.iter().cloned().chain(inherited) {
-        if seen.insert(d.clone()) {
-            parts.push(d);
-        }
-    }
-    parts.join(":")
-}
-
-/// Common dirs a Homebrew / manually-installed tool lives in that a Finder- or
-/// Dock-launched macOS app's minimal PATH omits. Read from the env at call time.
-/// Shared by [`git_command`] and `gh_command`.
-#[cfg(unix)]
-pub(crate) fn extra_path_dirs() -> Vec<String> {
-    let mut dirs = vec![
-        "/opt/homebrew/bin".to_string(),
-        "/usr/local/bin".to_string(),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(format!("{}/.local/bin", home.to_string_lossy()));
-    }
-    dirs
-}
-
-/// Pure core of [`unix_spawn_path`]: the dirs of `login` (in the user's own order,
-/// so their version-manager shims keep winning), then the `extra` dirs, then
-/// `inherited`, without duplicates. `None` when all three are empty.
-#[cfg(unix)]
-fn compose_spawn_path(
-    extra: &[String],
-    login: Option<&str>,
-    inherited: Option<&str>,
-) -> Option<String> {
-    let mut dirs: Vec<String> = login
-        .unwrap_or("")
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    dirs.extend(extra.iter().cloned());
-    let path = prepend_path_dirs(&dirs, inherited);
-    (!path.is_empty()).then_some(path)
-}
-
-/// The `PATH` herdr and the panes it starts should run with on unix: the cached
-/// login shell `PATH`, then the shared extra dirs (Homebrew, `/usr/local/bin`,
-/// `~/.local/bin`), then the process `PATH`, de-duplicated. A Dock-launched app
-/// has only a minimal `PATH`, which would leave `gh`, `claude` and friends
-/// unfindable. Runs the login shell the first time it is needed in the process
-/// (see [`cached_login_path`]), so never call it on the app's setup thread.
-#[cfg(unix)]
-pub fn unix_spawn_path() -> Option<String> {
-    let inherited = std::env::var_os("PATH");
-    let inherited = inherited.as_ref().map(|s| s.to_string_lossy());
-    compose_spawn_path(
-        &extra_path_dirs(),
-        cached_login_path().as_deref(),
-        inherited.as_deref(),
-    )
-}
-
-/// The PATH value a spawned `git` should run with, as a pure function for testing.
-/// Always *prepends* to the inherited PATH rather than replacing it, so whatever
-/// PATH already located `git` keeps locating it. (Rust resolves the program name
-/// against the child's PATH at `execvp`; replacing it with a login PATH that omits
-/// git's own dir would make `git` itself unfindable. `gh_command` prepends for the
-/// same reason.)
-/// - login present → prepend its dirs (where `git-lfs` lives) ahead of the inherited PATH.
-/// - login absent → prepend the known-missing dirs to the inherited PATH.
-/// - neither → `None` (set nothing; inherit unchanged).
-#[cfg(unix)]
-pub(crate) fn git_path_env(login: Option<String>, inherited: Option<&str>) -> Option<String> {
-    match login {
-        Some(p) => {
-            let dirs: Vec<String> = p
-                .split(':')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            Some(prepend_path_dirs(&dirs, inherited))
-        }
-        None => inherited.map(|cur| prepend_path_dirs(&extra_path_dirs(), Some(cur))),
-    }
-}
-
-/// A `git` [`Command`] with `.no_window()` applied and (on unix) an augmented PATH so
-/// the LFS filter-process resolves `git-lfs` even when Keitora is launched from the
-/// Dock with a minimal PATH that omits Homebrew. Mirrors `gh_command`/`claude`.
-///
-/// Unix-only augmentation: on non-unix we inherit the already-correct PATH unchanged
-/// (a Windows git/git-lfs installer puts itself on PATH, and the `:`/dir conventions
-/// here are POSIX-specific).
-pub(crate) fn git_command() -> Command {
-    let mut cmd = Command::new("git");
-    cmd.no_window();
-    #[cfg(unix)]
-    {
-        // `var_os` + lossy so a non-UTF-8 PATH still augments rather than being dropped.
-        let inherited = std::env::var_os("PATH");
-        let inherited = inherited.as_ref().map(|s| s.to_string_lossy());
-        if let Some(p) = git_path_env(cached_login_path(), inherited.as_deref()) {
-            cmd.env("PATH", p);
-        }
-    }
-    cmd
-}
-
-/// Extract the value the shell printed between [`PATH_BEGIN`]/[`PATH_END`],
-/// trimming surrounding whitespace/newlines. Pure — unit-tested.
-fn parse_marked_path(s: &str) -> Option<String> {
-    let start = s.find(PATH_BEGIN)? + PATH_BEGIN.len();
-    let rest = &s[start..];
-    let end = rest.find(PATH_END)?;
-    let path = rest[..end].trim();
-    (!path.is_empty()).then(|| path.to_string())
-}
-
-/// True if `p` is an existing regular file with any execute bit set (a directory
-/// of that name is not).
-#[cfg(unix)]
-pub fn is_executable_file(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-/// True if `p` is an existing regular file. Windows has no execute bit; PATHEXT /
-/// extension-based runnability resolution is a stage-050 refinement.
-#[cfg(windows)]
-pub fn is_executable_file(p: &Path) -> bool {
-    std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
-}
-
-/// First existing `dir\name` across a `;`-separated Windows `PATH`, trying each
-/// `name` (PATHEXT-style: e.g. `foo.exe`, `foo.cmd`, `foo.bat`) within a dir before
-/// moving on. Pure (takes the PATH string explicitly) so it is unit-testable
-/// without touching the process environment. Shared by [`keitora_on_path`] and
-/// [`discover_claude`] so their search semantics can't drift.
-#[cfg(windows)]
-fn find_on_path_windows(path: &str, names: &[&str]) -> Option<PathBuf> {
-    find_on_windows_path(path, names, false, is_executable_file)
-}
-
-/// [`find_on_path_windows`] for any caller, judged on text alone: the first `dir\name`
-/// across a `;`-separated Windows `path` where `is_file` finds one, trying each of `names`
-/// within a dir before moving on. Each entry is trimmed and loses one pair of surrounding
-/// quotes (a quoted `PATH` entry is still searched). With `drive_only`, an entry that isn't
-/// a drive path (`X:\` or `X:/`: `.`, a relative folder, `D:node`, a UNC share) is skipped,
-/// so nothing in the folder a shell happens to start in is ever picked.
-pub fn find_on_windows_path(
-    path: &str,
-    names: &[&str],
-    drive_only: bool,
-    is_file: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    let is_drive = |e: &str| {
-        let b = e.as_bytes();
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
-    };
-    path.split(';')
-        .map(|e| {
-            let e = e.trim();
-            e.strip_prefix('"')
-                .and_then(|e| e.strip_suffix('"'))
-                .unwrap_or(e)
-        })
-        .filter(|e| !e.is_empty() && (!drive_only || is_drive(e)))
-        .flat_map(|dir| names.iter().map(move |n| Path::new(dir).join(n)))
-        .find(|cand| is_file(cand))
-}
-
-/// First executable named `name` in a colon-separated `path` list. `which`-style.
-/// Unix-only (`:`-separated PATH); the Windows PATH search (`;` + PATHEXT) is
-/// inlined in [`discover_claude`] / [`keitora_on_path`].
-#[cfg(unix)]
-fn find_in_path(path: &str, name: &str) -> Option<PathBuf> {
-    path.split(':')
-        .filter(|d| !d.is_empty())
-        .map(|d| Path::new(d).join(name))
-        .find(|cand| is_executable_file(cand))
-}
-
-/// The leading `major.minor.patch` of a herdr release dir name (an optional `v`
-/// prefix is ignored; missing or non-numeric parts read as `None`). Pure.
-fn parse_release_version(name: &str) -> Option<(u64, u64, u64)> {
-    let name = name.strip_prefix('v').unwrap_or(name);
-    let mut parts = name.split('.');
-    let mut next = |last: bool| -> Option<u64> {
-        let part = parts.next()?;
-        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-        if digits.is_empty() || (!last && digits.len() != part.len()) {
-            return None;
-        }
-        digits.parse().ok()
-    };
-    let major = next(false)?;
-    let minor = next(false)?;
-    let patch = next(true)?;
-    Some((major, minor, patch))
-}
-
-/// The herdr executable's file name.
-#[cfg(unix)]
-const HERDR_EXE_NAME: &str = "herdr";
-#[cfg(windows)]
-const HERDR_EXE_NAME: &str = "herdr.exe";
-
-/// The first herdr executable on `path` (a `PATH`-style list in the platform's
-/// own syntax): `herdr` on unix, `herdr.exe` on Windows.
-pub fn herdr_on_path(path: &str) -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        find_in_path(path, HERDR_EXE_NAME)
-    }
-    #[cfg(windows)]
-    {
-        find_on_path_windows(path, &[HERDR_EXE_NAME])
-    }
-}
-
-/// Orders version strings newest first: numeric compare of the leading
-/// `major.minor.patch`, names that do not parse after every parsed one, ties broken
-/// by name (descending) so the order is total and stable. Never panics.
-pub fn compare_versions_desc(a: &str, b: &str) -> std::cmp::Ordering {
-    // `None` (unparsable) sorts below every parsed version, so it lands last.
-    parse_release_version(b)
-        .cmp(&parse_release_version(a))
-        .then_with(|| b.cmp(a))
-}
-
-/// Sorts version-like names newest first using [`compare_versions_desc`].
-pub fn sort_versions_desc<T: AsRef<str>>(names: &mut [T]) {
-    names.sort_by(|a, b| compare_versions_desc(a.as_ref(), b.as_ref()));
-}
-
-/// `<release>/exe_name` for each of `release_dirs`, newest version first (numeric
-/// compare of the leading `major.minor.patch`; unparsable names last). Pure.
-fn herdr_release_order(release_dirs: &[PathBuf], exe_name: &str) -> Vec<PathBuf> {
-    let mut releases: Vec<&PathBuf> = release_dirs.iter().collect();
-    let name = |p: &PathBuf| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_owned()
-    };
-    releases.sort_by(|a, b| compare_versions_desc(&name(a), &name(b)).then_with(|| b.cmp(a)));
-    let mut out: Vec<PathBuf> = Vec::new();
-    for dir in releases {
-        let p = dir.join(exe_name);
-        if !out.contains(&p) {
-            out.push(p);
-        }
-    }
-    out
-}
-
-/// Antigravity's (`agy`) state dir under `home`: `<home>/.gemini/antigravity-cli`
-/// (its `settings.json`, `conversations/` and `brain/` live there).
-pub fn agy_state_dir(home: &Path) -> PathBuf {
-    home.join(".gemini").join("antigravity-cli")
-}
-
-/// Where the standalone herdr installer unpacks releases under `home`:
-/// `<home>/.herdr/packages/standalone/releases`.
-pub fn herdr_releases_dir_with_home(home: &Path) -> PathBuf {
-    home.join(".herdr")
-        .join("packages")
-        .join("standalone")
-        .join("releases")
-}
-
-/// The release dirs (`<root>/<version>`) that exist on disk.
-fn herdr_release_dirs_in(root: &Path) -> Vec<PathBuf> {
-    keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect()
-}
-
-/// The herdr executables that exist under `root` (a standalone `releases` dir:
-/// `<root>/<ver>-<triple>/herdr[.exe]`), newest version first. A missing root or a
-/// release dir without the executable contributes nothing.
-pub fn herdr_release_paths_in(root: &Path) -> Vec<PathBuf> {
-    herdr_release_exes_in(root, HERDR_EXE_NAME)
-}
-
-/// [`herdr_release_paths_in`] for an explicit executable file name, for callers that
-/// reason about a platform other than the one this build targets (`herdr.exe` for a
-/// Windows layout, `herdr` for a unix one).
-pub fn herdr_release_exes_in(root: &Path, exe_name: &str) -> Vec<PathBuf> {
-    herdr_release_order(&herdr_release_dirs_in(root), exe_name)
-        .into_iter()
-        .filter(|p| p.is_file())
-        .collect()
-}
-
-/// [`herdr_release_paths_in`] for the standalone root under an explicit `home`.
-pub fn herdr_release_paths_with_home(home: &Path) -> Vec<PathBuf> {
-    herdr_release_paths_in(&herdr_releases_dir_with_home(home))
-}
-
-/// The herdr executable of each installed standalone release under the real home
-/// directory, newest version first.
-pub fn herdr_release_paths() -> Vec<PathBuf> {
-    match dirs::home_dir() {
-        Some(home) => herdr_release_paths_with_home(&home),
-        None => Vec::new(),
-    }
-}
-
-/// The usual install locations a GUI launch's minimal `PATH` misses: `herdr` in
-/// each shared extra dir (Homebrew, `/usr/local/bin`, `~/.local/bin`) on unix.
-/// Windows has no such fixed locations.
-pub fn herdr_well_known_paths() -> Vec<PathBuf> {
-    #[cfg(unix)]
-    {
-        extra_path_dirs()
-            .iter()
-            .map(|d| Path::new(d).join(HERDR_EXE_NAME))
-            .collect()
-    }
-    #[cfg(windows)]
-    {
-        Vec::new()
-    }
-}
-
-/// Absolute path to a `keitora` binary on the user's login `$PATH`, if any. The
-/// PATH-discovery analogue of [`resolve_keitora_path`]'s override; used by the
-/// session-hook installer as the friendly default when no local build / override
-/// applies. Mirrors [`discover_claude`] but without the well-known-location
-/// fallbacks (a CLI the user installed is expected to be on PATH).
-///
-/// Uses the per-process cached login PATH, so a PATH fix made while the app runs is not
-/// seen; the CLI install status/install commands use [`keitora_on_path_fresh`] instead.
-#[cfg(unix)]
-pub fn keitora_on_path() -> Option<String> {
-    keitora_in_login_path(cached_login_path())
-}
-
-/// [`keitora_on_path`] with a fresh login-shell PATH probe instead of the per-process cache,
-/// so a user who just fixed their PATH (e.g. added `~/.local/bin` to a profile) is seen
-/// without an app restart. Spawns a login shell: never call it on the app's setup thread.
-#[cfg(unix)]
-pub fn keitora_on_path_fresh() -> Option<String> {
-    keitora_in_login_path(login_path())
-}
-
-/// Windows: the process PATH is the only source and is read on every call, so this is
-/// [`keitora_on_path`].
-#[cfg(windows)]
-pub fn keitora_on_path_fresh() -> Option<String> {
-    keitora_on_path()
-}
-
-/// `keitora` in a `:`-separated login `path`, if any. Pure apart from the file probes.
-#[cfg(unix)]
-fn keitora_in_login_path(path: Option<String>) -> Option<String> {
-    keitora_in_path(&path?).map(|p| p.to_string_lossy().into_owned())
-}
-
-/// `keitora` in a PATH list as this OS searches it: `;`-separated with `.exe`, `.cmd`
-/// and `.bat` tried in each folder on Windows, `:`-separated elsewhere. Pure apart from
-/// the file probes, for callers holding their own PATH.
-pub fn keitora_in_path(path: &str) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        find_on_path_windows(path, &["keitora.exe", "keitora.cmd", "keitora.bat"])
-    }
-    #[cfg(unix)]
-    {
-        find_in_path(path, "keitora")
-    }
-}
-
-/// Windows: search the process `PATH` (`;`-separated) for `keitora.exe`/`.cmd`/`.bat`
-/// so the NSIS-installed CLI (placed on PATH by the installer) resolves for session
-/// hooks. There is no login-shell PATH concept; the process PATH is authoritative.
-#[cfg(windows)]
-pub fn keitora_on_path() -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    keitora_in_path(&path.to_string_lossy()).map(|p| p.to_string_lossy().into_owned())
-}
-
-/// Auto-discover the absolute path to `claude`: search the login `$PATH`, then a
-/// set of well-known install locations. `None` if not found anywhere.
-#[cfg(unix)]
-pub(crate) fn discover_claude() -> Option<String> {
-    if let Some(path) = login_path() {
-        if let Some(found) = find_in_path(&path, "claude") {
-            return Some(found.to_string_lossy().into_owned());
-        }
-    }
-    // Fallbacks for when the login shell didn't expose it (unusual configs).
-    let mut candidates = vec![
-        PathBuf::from("/opt/homebrew/bin/claude"),
-        PathBuf::from("/usr/local/bin/claude"),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local/bin/claude"));
-        candidates.push(home.join(".claude/local/claude"));
-    }
-    candidates
-        .into_iter()
-        .find(|p| is_executable_file(p))
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-/// Windows `claude` discovery (§4.8). npm's global install drops a `claude.cmd`
-/// shim under `%APPDATA%\npm` (or `%LOCALAPPDATA%\npm`); fall back to a PATHEXT
-/// search of the (`;`-separated) `PATH`. GUI-launched PATH is unreliable on
-/// Windows just as on macOS, so the well-known npm locations are tried
-/// first. `None` if not found anywhere (callers then run the bare `claude`, which
-/// `cmd.exe /C` resolves via PATHEXT if it is on PATH).
-#[cfg(windows)]
-pub(crate) fn discover_claude() -> Option<String> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    // Native installer (the `~/.local/bin` / `~/.claude/local` locations, mirroring
-    // the unix fallbacks) — checked first because a GUI-launched PATH is unreliable
-    // on Windows and often omits these even when the user's shell has them.
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local").join("bin").join("claude.exe"));
-        candidates.push(home.join(".claude").join("local").join("claude.exe"));
-    }
-    // npm global shim.
-    for var in ["APPDATA", "LOCALAPPDATA"] {
-        if let Some(dir) = std::env::var_os(var) {
-            candidates.push(PathBuf::from(dir).join("npm").join("claude.cmd"));
-        }
-    }
-    if let Some(found) = candidates.iter().find(|p| is_executable_file(p)) {
-        return Some(found.to_string_lossy().into_owned());
-    }
-    // PATHEXT-style search of the process PATH (`;`-separated on Windows).
-    let path = std::env::var_os("PATH")?;
-    find_on_path_windows(
-        &path.to_string_lossy(),
-        &["claude.cmd", "claude.exe", "claude.bat"],
-    )
-    .map(|p| p.to_string_lossy().into_owned())
-}
-
-/// Auto-discover the absolute path to the `cli` executable. `Claude`
-/// delegates to [`discover_claude`] unchanged; `Codex` mirrors the same two-tier
-/// strategy (login-`$PATH` search, then well-known install locations). `None` if
-/// not found anywhere.
-#[cfg(unix)]
-pub fn discover_cli(cli: CliKind) -> Option<String> {
-    match cli {
-        CliKind::Claude => discover_claude(),
-        CliKind::Codex => {
-            if let Some(path) = login_path() {
-                if let Some(found) = find_in_path(&path, "codex") {
-                    return Some(found.to_string_lossy().into_owned());
-                }
-            }
-            first_executable(
-                &codex_unix_candidates(dirs::home_dir().as_deref()),
-                &is_executable_file,
-            )
-            .map(|p| p.to_string_lossy().into_owned())
-        }
-        // Only `agy`, never `antigravity` (that name is the IDE launcher). The installer's
-        // `~/.local/bin/agy` comes before the login `$PATH`.
-        CliKind::Antigravity => {
-            if let Some(found) = first_executable(
-                &agy_unix_candidates(dirs::home_dir().as_deref()),
-                &is_executable_file,
-            ) {
-                return Some(found.to_string_lossy().into_owned());
-            }
-            let path = login_path()?;
-            find_in_path(&path, "agy").map(|p| p.to_string_lossy().into_owned())
-        }
-    }
-}
-
-/// unix install location for `agy`: `<home>/.local/bin/agy`. A `None` home gives an empty list.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn agy_unix_candidates(home: Option<&Path>) -> Vec<PathBuf> {
-    home.map(|h| vec![h.join(".local").join("bin").join("agy")])
-        .unwrap_or_default()
-}
-
-/// Windows install locations for `agy`, in priority order: `<local_app_data>/agy/bin/agy.exe`
-/// (the official installer, which does not update the PATH of running processes), then
-/// `<home>/.local/bin/agy.exe`. A `None` input drops its entry.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn agy_windows_candidates(
-    local_app_data: Option<&Path>,
-    home: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Some(lad) = local_app_data {
-        v.push(lad.join("agy").join("bin").join("agy.exe"));
-    }
-    if let Some(h) = home {
-        v.push(h.join(".local").join("bin").join("agy.exe"));
-    }
-    v
-}
-
-/// Well-known unix install locations for `codex`, in priority order: Homebrew (Apple silicon),
-/// `/usr/local/bin`, then `<home>/.local/bin`. A `None` home drops the last entry.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn codex_unix_candidates(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut v = vec![
-        PathBuf::from("/opt/homebrew/bin/codex"),
-        PathBuf::from("/usr/local/bin/codex"),
-    ];
-    if let Some(h) = home {
-        v.push(h.join(".local/bin/codex"));
-    }
-    v
-}
-
-/// The first candidate `is_exec` accepts.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn first_executable(
-    cands: &[PathBuf],
-    is_exec: &dyn Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    cands.iter().find(|p| is_exec(p)).cloned()
-}
-
-type CliCache =
-    std::sync::Mutex<std::collections::HashMap<CliKind, (std::time::Instant, Option<String>)>>;
-
-/// How long a failed discovery is remembered before the probe runs again.
-pub const DISCOVER_NONE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn discover_cached_with(
-    cache: &CliCache,
-    cli: CliKind,
-    now: std::time::Instant,
-    probe: &dyn Fn(CliKind) -> Option<String>,
-) -> Option<String> {
-    {
-        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, found)) = map.get(&cli) {
-            match found {
-                Some(_) => return found.clone(),
-                None if now.saturating_duration_since(*at) < DISCOVER_NONE_TTL => return None,
-                None => {}
-            }
-        }
-    }
-    let found = probe(cli);
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(cli, (now, found.clone()));
-    found
-}
-
-/// [`discover_cli`] with a process-wide cache: a hit is kept for the process, a miss for 30 s,
-/// so an install made mid-session is found without running the login shell on every call.
-/// Never call it on the app's setup thread (the first call may run the login shell).
-pub fn discover_cli_cached(cli: CliKind) -> Option<String> {
-    discover_cached_with(
-        discover_cache(),
-        cli,
-        std::time::Instant::now(),
-        &discover_cli,
-    )
-}
-
-/// The process-wide cache behind [`discover_cli_cached`].
-fn discover_cache() -> &'static CliCache {
-    static CACHE: std::sync::OnceLock<CliCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
-
-/// Forget every remembered discovery miss, so the next [`discover_cli_cached`] call
-/// probes again (an agent installed moments ago is then found). Hits are kept.
-pub fn invalidate_discovery_misses() {
-    drop_misses(discover_cache());
-}
-
-fn drop_misses(cache: &CliCache) {
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, (_, found)| found.is_some());
-}
-
-/// Windows `codex` discovery, in priority order: native-installer
-/// `~/.local/bin/codex.exe`; npm global shim `%APPDATA%`/`%LOCALAPPDATA%\npm\codex.cmd`;
-/// the nvm-for-windows shim (`/c/nvm4w/nodejs/codex` → `C:\nvm4w\nodejs\codex.cmd`);
-/// then a PATHEXT-style search of the process `PATH`.
-#[cfg(windows)]
-pub fn discover_cli(cli: CliKind) -> Option<String> {
-    match cli {
-        CliKind::Claude => discover_claude(),
-        CliKind::Codex => {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            // Native installer.
-            if let Some(home) = dirs::home_dir() {
-                candidates.push(home.join(".local").join("bin").join("codex.exe"));
-            }
-            // npm global shim.
-            for var in ["APPDATA", "LOCALAPPDATA"] {
-                if let Some(dir) = std::env::var_os(var) {
-                    candidates.push(PathBuf::from(dir).join("npm").join("codex.cmd"));
-                }
-            }
-            // nvm-for-windows shim — the `/c/nvm4w/nodejs/codex` bash path in native
-            // Windows form (probes expect native paths, not the `/c/...` form).
-            candidates.push(PathBuf::from(r"C:\nvm4w\nodejs\codex.cmd"));
-            if let Some(found) = candidates.iter().find(|p| is_executable_file(p)) {
-                return Some(found.to_string_lossy().into_owned());
-            }
-            // PATHEXT-style search of the process PATH (`;`-separated on Windows).
-            let path = std::env::var_os("PATH")?;
-            find_on_path_windows(
-                &path.to_string_lossy(),
-                &["codex.cmd", "codex.exe", "codex.bat"],
-            )
-            .map(|p| p.to_string_lossy().into_owned())
-        }
-        // Only `agy`, never `antigravity` (that name is the IDE launcher).
-        CliKind::Antigravity => {
-            let lad = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-            let candidates = agy_windows_candidates(lad.as_deref(), dirs::home_dir().as_deref());
-            if let Some(found) = candidates.iter().find(|p| is_executable_file(p)) {
-                return Some(found.to_string_lossy().into_owned());
-            }
-            let path = std::env::var_os("PATH")?;
-            find_on_path_windows(&path.to_string_lossy(), &["agy.exe", "agy.cmd", "agy.bat"])
-                .map(|p| p.to_string_lossy().into_owned())
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bundled `keitora` CLI: locate it, mirror it, expose it on spawned terminals' PATH
-// ---------------------------------------------------------------------------
-
-/// `%LOCALAPPDATA%/keitora/bin` (the per-user data dir's equivalent elsewhere): where the
-/// managed copy of the `keitora` CLI lives on Windows (`keitora.exe`).
-pub fn managed_keitora_bin_dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("keitora").join("bin"))
-}
-
-/// True if `a` and `b` name the same path (on Windows case-insensitively and with
-/// either separator, as its file system treats them). Lexical: no file-system access.
-pub fn same_file_name(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
-        norm(a) == norm(b)
-    } else {
-        a == b
-    }
-}
-
-/// The `keitora` CLI shipped beside the running app executable `current_exe`. Prefers the
-/// packaged sidecar `keitora-cli` (unambiguous); otherwise a dev-build `keitora` — but ONLY
-/// when a sibling `keitora-app` is also present (on a pre-rename branch `keitora` is the GUI
-/// app, not the CLI) and never the running executable itself. Names carry the platform exe
-/// suffix. The canonical resolver: the Windows PATH mirror, the CLI installer and the session
-/// hooks all go through it rather than re-deriving the guards. Pure apart from stat calls.
-pub fn bundled_cli(current_exe: &Path) -> Option<PathBuf> {
-    let dir = current_exe.parent()?;
-    let exe = std::env::consts::EXE_SUFFIX;
-    let usable = |p: &Path| is_executable_file(p) && !same_file_name(p, current_exe);
-    let sidecar = dir.join(format!("keitora-cli{exe}"));
-    if usable(&sidecar) {
-        return Some(sidecar);
-    }
-    let dev = dir.join(format!("keitora{exe}"));
-    // `is_file()` (not `exists()`) so a directory named `keitora-app` can't satisfy the marker.
-    if usable(&dev) && dir.join(format!("keitora-app{exe}")).is_file() {
-        return Some(dev);
-    }
-    None
-}
-
-/// True if the mirror at `dst` is missing or differs from `src` by length or modified time.
-/// Stat-only (no hashing): [`mirror_file`] copies the source's modified time onto the copy,
-/// so equal stats mean the copy came from this source. Unreadable `dst` → true; unreadable
-/// `src` → false (nothing to refresh from).
-pub fn mirror_is_stale(src: &Path, dst: &Path) -> bool {
-    let Ok(d) = std::fs::metadata(dst) else {
-        return true;
-    };
-    let Ok(s) = std::fs::metadata(src) else {
-        return false;
-    };
-    if s.len() != d.len() {
-        return true;
-    }
-    match (s.modified(), d.modified()) {
-        (Ok(sm), Ok(dm)) => sm != dm,
-        // modified-time unavailable on this fs → lengths matched, treat as fresh.
-        _ => false,
-    }
-}
-
-/// Copy `src` over `dst` without ever leaving a half-written `dst`: copy to a per-call unique
-/// temp sibling (carrying `src`'s modified time), then rename it into place. Windows will not
-/// replace an exe that is running, but it does let one be renamed, so on a failed rename the
-/// old `dst` is moved aside first; leftovers from earlier moves are swept best-effort on the
-/// next call. Creates `dst`'s parent dir. Calls within one process are serialized; another
-/// process's in-flight files are protected by their unique names and the sweep's age floor.
-pub fn mirror_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    static MIRROR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = MIRROR_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    mirror_file_unlocked(src, dst)
-}
-
-fn mirror_file_unlocked(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let ctx =
-        |what: String, e: std::io::Error| std::io::Error::new(e.kind(), format!("{what}: {e}"));
-    let dir = dst
-        .parent()
-        .ok_or_else(|| std::io::Error::other(format!("{} has no parent dir", dst.display())))?;
-    let name = dst
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| std::io::Error::other(format!("{} has no file name", dst.display())))?;
-    std::fs::create_dir_all(dir).map_err(|e| ctx(format!("creating {}", dir.display()), e))?;
-    sweep_moved_aside(dir, &name, MOVED_ASIDE_MIN_AGE);
-    let suffix = mirror_suffix();
-    let tmp = dir.join(format!("{name}.refresh-{suffix}"));
-    let copied = std::fs::copy(src, &tmp).and_then(|_| {
-        let mtime = std::fs::metadata(src)?.modified()?;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)?
-            .set_modified(mtime)
-    });
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ctx(
-            format!("copying {} -> {}", src.display(), tmp.display()),
-            e,
-        ));
-    }
-    if std::fs::rename(&tmp, dst).is_ok() {
-        return Ok(());
-    }
-    let aside = dir.join(format!("{name}.old-{suffix}"));
-    if let Err(e) = std::fs::rename(dst, &aside) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ctx(format!("moving {} aside", dst.display()), e));
-    }
-    if let Err(e) = std::fs::rename(&tmp, dst) {
-        let _ = std::fs::rename(&aside, dst);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ctx(format!("replacing {}", dst.display()), e));
-    }
-    let _ = std::fs::remove_file(&aside); // still running → swept next time
-    Ok(())
-}
-
-/// Moved-aside copies younger than this may belong to another process's in-flight
-/// [`mirror_file`] (it renames back on a failed replace), so the sweep leaves them.
-const MOVED_ASIDE_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-
-/// A temp-name suffix unique per [`mirror_file`] call: pid (across processes), a process-wide
-/// counter (across calls in this process), and the clock's nanos (across pid reuse).
-fn mirror_suffix() -> String {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    format!("{}-{seq}-{nanos}", std::process::id())
-}
-
-/// Best-effort removal of `<name>.old-*` files left in `dir` by [`mirror_file`], skipping any
-/// modified within `min_age` (or whose age can't be read).
-fn sweep_moved_aside(dir: &Path, name: &str, min_age: std::time::Duration) {
-    let prefix = format!("{name}.old-");
-    keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let now = std::time::SystemTime::now();
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
-            continue;
-        }
-        let old_enough = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age >= min_age);
-        if old_enough {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+        .map(|s| roots.expand_tilde(&s).to_string_lossy().into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -3451,25 +2427,6 @@ impl Config {
             worktrees: pc.worktrees(),
             project: pc,
         }
-    }
-
-    /// Find and load the active project's config (cwd-first resolution),
-    /// mapping resolution failures onto the crate's `Error::Config`.
-    pub fn find() -> crate::Result<Config> {
-        resolve()
-            .map(Config::from_project)
-            .map_err(|e| Error::Config(e.to_string()))
-    }
-
-    /// GUI sibling of [`Config::find`]: resolve the **active** project (registry
-    /// `active_project`-first via [`resolve_active`]) rather than the cwd-based
-    /// [`resolve`]. Used by the GUI commands that activate a project so that
-    /// session-hook install targets the project the user selected, independent of
-    /// the process cwd (which is fixed for a GUI launch and ignores the switch).
-    pub fn find_active() -> crate::Result<Config> {
-        resolve_active()
-            .map(Config::from_project)
-            .map_err(|e| Error::Config(e.to_string()))
     }
 
     /// The underlying resolved [`ProjectConfig`]. Lets callers derive
@@ -3506,15 +2463,8 @@ impl Config {
         self.project.root.clone()
     }
 
-    /// Resolve + classify all configured worktrees, de-duplicating names
-    /// (keeping the first occurrence).
-    pub fn resolved_worktrees(&self) -> crate::Result<Vec<ResolvedWorktree>> {
-        // Load the user config once for the `default_cli` fallback.
-        self.resolved_worktrees_with(&UserConfig::load().unwrap_or_default())
-    }
-
-    /// [`Config::resolved_worktrees`] with an already-loaded user config for the
-    /// `default_cli` fallback, for callers resolving many projects in one pass.
+    /// Each worktree with its path, on-disk status and agent CLI; `user` (the registry,
+    /// already loaded) gives the `default_cli` fallback.
     pub fn resolved_worktrees_with(
         &self,
         user: &UserConfig,
@@ -3553,13 +2503,6 @@ pub fn classify_worktree(path: &Path) -> WorktreeStatus {
     } else {
         WorktreeStatus::Available
     }
-}
-
-/// The resolved path to the active project's `keitora.toml` (same resolution as
-/// [`Config::find`]). Useful for watching the file for live changes.
-pub fn config_path() -> crate::Result<PathBuf> {
-    let pc = resolve().map_err(|e| Error::Config(e.to_string()))?;
-    Ok(pc.root.join("keitora.toml"))
 }
 
 /// Best-effort current worktree name: basename of the git toplevel, else
@@ -3632,118 +2575,8 @@ pub(crate) fn git_toplevel_in(dir: Option<&Path>) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::test_env::EnvOverride;
+    use crate::TempRoots;
     use tempfile::TempDir;
-
-    #[test]
-    fn a_blank_config_home_falls_back_to_the_os_config_dir() {
-        for blank in ["", " ", "\t \n"] {
-            assert_eq!(
-                user_config_dir_from(Some(blank.into()), Some(PathBuf::from("/home/me/.config")))
-                    .unwrap(),
-                PathBuf::from("/home/me/.config").join("keitora"),
-                "{blank:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_relative_config_home_falls_back_to_the_os_config_dir() {
-        for rel in ["cfg", "~/.config-dev", "."] {
-            assert_eq!(
-                user_config_dir_from(Some(rel.into()), Some(PathBuf::from("/home/me/.config")))
-                    .unwrap(),
-                PathBuf::from("/home/me/.config").join("keitora"),
-                "{rel:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_config_home_override_wins_over_the_os_config_dir() {
-        let cfg = std::env::temp_dir().join("cfg");
-        assert_eq!(
-            user_config_dir_from(
-                Some(cfg.clone().into()),
-                Some(PathBuf::from("/home/me/.config"))
-            )
-            .unwrap(),
-            cfg.join("keitora")
-        );
-    }
-
-    #[test]
-    fn a_blank_config_home_without_an_os_config_dir_is_an_error() {
-        assert!(user_config_dir_from(Some(" ".into()), None).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn prepend_path_dirs_adds_homebrew_and_dedups() {
-        let extra = vec![
-            "/opt/homebrew/bin".to_string(),
-            "/usr/local/bin".to_string(),
-        ];
-        // Homebrew dir is prepended; the already-present /usr/local/bin is not duplicated.
-        let out = prepend_path_dirs(&extra, Some("/usr/bin:/bin:/usr/local/bin"));
-        assert_eq!(out, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn prepend_path_dirs_handles_empty_current() {
-        let extra = vec!["/opt/homebrew/bin".to_string()];
-        assert_eq!(prepend_path_dirs(&extra, None), "/opt/homebrew/bin");
-        assert_eq!(prepend_path_dirs(&extra, Some("")), "/opt/homebrew/bin");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn git_path_env_prepends_login_dirs_then_inherited() {
-        // Login dirs come first (so git-lfs resolves), then the inherited PATH with
-        // duplicates dropped (so git stays findable wherever it already was).
-        let login = Some("/opt/homebrew/bin:/usr/bin:/Users/me/.asdf/shims".to_string());
-        assert_eq!(
-            git_path_env(login, Some("/usr/bin:/bin")),
-            Some("/opt/homebrew/bin:/usr/bin:/Users/me/.asdf/shims:/bin".to_string())
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn git_path_env_keeps_git_findable_when_login_omits_its_dir() {
-        // Regression guard: login PATH lacks /usr/bin (where git lives), but the
-        // inherited PATH has it — the result must still contain /usr/bin so `git`
-        // itself is resolvable, not just git-lfs.
-        let login = Some("/opt/homebrew/bin".to_string());
-        let out = git_path_env(login, Some("/usr/bin:/bin")).unwrap();
-        assert_eq!(out, "/opt/homebrew/bin:/usr/bin:/bin");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn git_path_env_login_only_when_no_inherited() {
-        let login = Some("/opt/homebrew/bin:/usr/bin".to_string());
-        assert_eq!(
-            git_path_env(login, None),
-            Some("/opt/homebrew/bin:/usr/bin".to_string())
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn git_path_env_falls_back_to_prepended_dirs() {
-        // No login PATH (probe failed): prepend the known-missing dirs to inherited.
-        let out = git_path_env(None, Some("/usr/bin:/bin")).unwrap();
-        assert!(out.starts_with("/opt/homebrew/bin:/usr/local/bin:"));
-        assert!(out.ends_with(":/usr/bin:/bin"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn git_path_env_none_when_nothing_to_use() {
-        // No login PATH and no inherited PATH → set nothing (inherit unchanged).
-        assert_eq!(git_path_env(None, None), None);
-    }
 
     #[test]
     fn diff_base_toml_roundtrip_all_variants() {
@@ -3800,10 +2633,11 @@ mod tests {
 
     #[test]
     fn diff_base_precedence_worktree_over_project_over_auto() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().join("p");
         write_project(&project, "p", &["p", "feat"], "../wt");
-        let mut pc = ProjectConfig::load(&project).unwrap();
+        let mut pc = ProjectConfig::load(&project, &roots).unwrap();
 
         // No config anywhere → Auto.
         assert_eq!(pc.diff_base(Some("feat")), DiffBase::Auto);
@@ -3977,29 +2811,32 @@ mod tests {
 
     #[test]
     fn project_config_by_name_matches_resolved_name_not_registry_key() {
+        let roots = crate::TempRoots::new();
         let mut env = crate::test_env::EnvOverride::lock();
         env.temp_dir_for(crate::KEITORA_HOME_ENV);
         let tmp = TempDir::new().unwrap();
         let (reg, _a, b) = two_projects(&tmp);
-        let found = reg.project_config_by_name("proj-b").unwrap();
+        let found = reg.project_config_by_name("proj-b", &roots).unwrap();
         assert_eq!(canonical_key(&found.root), canonical_key(&b));
-        assert!(reg.project_config_by_name("key-two").is_none());
+        assert!(reg.project_config_by_name("key-two", &roots).is_none());
     }
 
     #[test]
     fn project_config_by_name_unknown_is_none() {
+        let roots = crate::TempRoots::new();
         let mut env = crate::test_env::EnvOverride::lock();
         env.temp_dir_for(crate::KEITORA_HOME_ENV);
         let tmp = TempDir::new().unwrap();
         let (reg, _, _) = two_projects(&tmp);
-        assert!(reg.project_config_by_name("nope").is_none());
+        assert!(reg.project_config_by_name("nope", &roots).is_none());
         assert!(UserConfig::default()
-            .project_config_by_name("nope")
+            .project_config_by_name("nope", &roots)
             .is_none());
     }
 
     #[test]
     fn project_config_by_name_skips_unresolvable_entries() {
+        let roots = crate::TempRoots::new();
         let mut env = crate::test_env::EnvOverride::lock();
         env.temp_dir_for(crate::KEITORA_HOME_ENV);
         let tmp = TempDir::new().unwrap();
@@ -4008,7 +2845,7 @@ mod tests {
         std::fs::create_dir_all(&bad).unwrap();
         std::fs::write(bad.join("keitora.toml"), "this is = not [valid toml").unwrap();
         reg.register("aaa-bad", bad);
-        assert!(reg.project_config_by_name("proj-a").is_some());
+        assert!(reg.project_config_by_name("proj-a", &roots).is_some());
     }
 
     /// Registry with one project at `/code/acme` and its effective worktree list.
@@ -4194,165 +3031,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_unix_candidates_order_and_home() {
-        let with = codex_unix_candidates(Some(Path::new("/home/u")));
-        assert_eq!(
-            with,
-            vec![
-                PathBuf::from("/opt/homebrew/bin/codex"),
-                PathBuf::from("/usr/local/bin/codex"),
-                PathBuf::from("/home/u/.local/bin/codex"),
-            ]
-        );
-        assert_eq!(codex_unix_candidates(None).len(), 2);
-    }
-
-    #[test]
-    fn agy_unix_candidates_is_home_local_bin() {
-        assert_eq!(
-            agy_unix_candidates(Some(Path::new("/home/u"))),
-            vec![Path::new("/home/u").join(".local").join("bin").join("agy")]
-        );
-        assert!(agy_unix_candidates(None).is_empty());
-    }
-
-    #[test]
-    fn agy_windows_candidates_prefers_localappdata_then_home() {
-        let lad = Path::new("C:/Users/x/AppData/Local");
-        let home = Path::new("C:/Users/x");
-        let lad_exe = lad.join("agy").join("bin").join("agy.exe");
-        let home_exe = home.join(".local").join("bin").join("agy.exe");
-        assert_eq!(
-            agy_windows_candidates(Some(lad), Some(home)),
-            vec![lad_exe.clone(), home_exe.clone()]
-        );
-        assert_eq!(agy_windows_candidates(Some(lad), None), vec![lad_exe]);
-        assert_eq!(agy_windows_candidates(None, Some(home)), vec![home_exe]);
-        assert!(agy_windows_candidates(None, None).is_empty());
-    }
-
-    #[test]
-    fn agy_candidates_never_name_the_ide_launcher() {
-        let home = Path::new("/home/u");
-        let all = agy_unix_candidates(Some(home))
-            .into_iter()
-            .chain(agy_windows_candidates(Some(Path::new("/lad")), Some(home)));
-        for c in all {
-            let name = c.file_name().unwrap().to_string_lossy().into_owned();
-            assert!(
-                name != "antigravity" && name != "antigravity.exe",
-                "IDE launcher candidate {c:?}"
-            );
-            assert!(
-                name == "agy" || name == "agy.exe",
-                "unexpected candidate {c:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn first_executable_picks_first_match() {
-        let cands = codex_unix_candidates(Some(Path::new("/home/u")));
-        let hit = first_executable(&cands, &|p| {
-            p == Path::new("/usr/local/bin/codex") || p == Path::new("/home/u/.local/bin/codex")
-        });
-        assert_eq!(hit, Some(PathBuf::from("/usr/local/bin/codex")));
-        assert_eq!(first_executable(&cands, &|_| false), None);
-    }
-
-    #[test]
-    fn invalidating_misses_reprobes_misses_and_keeps_hits() {
-        use std::cell::Cell;
-        use std::time::Instant;
-        let cache = CliCache::default();
-        let now = Instant::now();
-        let calls = Cell::new(0);
-        let probe = |c: CliKind| {
-            calls.set(calls.get() + 1);
-            (c == CliKind::Codex).then(|| "/x/codex".to_string())
-        };
-        assert_eq!(
-            discover_cached_with(&cache, CliKind::Antigravity, now, &probe),
-            None
-        );
-        assert!(discover_cached_with(&cache, CliKind::Codex, now, &probe).is_some());
-        assert_eq!(calls.get(), 2);
-
-        // Within the miss TTL, nothing is probed again.
-        discover_cached_with(&cache, CliKind::Antigravity, now, &probe);
-        assert_eq!(calls.get(), 2);
-
-        drop_misses(&cache);
-        let found = |_c: CliKind| {
-            calls.set(calls.get() + 1);
-            Some("/x/agy".to_string())
-        };
-        assert_eq!(
-            discover_cached_with(&cache, CliKind::Antigravity, now, &found).as_deref(),
-            Some("/x/agy"),
-            "a dropped miss is probed again"
-        );
-        assert_eq!(
-            discover_cached_with(&cache, CliKind::Codex, now, &found).as_deref(),
-            Some("/x/codex"),
-            "a hit survives invalidation"
-        );
-        assert_eq!(calls.get(), 3);
-    }
-
-    #[test]
-    fn discover_cli_cached_caches_some_and_expires_none() {
-        use std::cell::Cell;
-        use std::time::{Duration, Instant};
-        let cache = CliCache::default();
-        let base = Instant::now();
-
-        // A miss is remembered for the TTL, then re-probed.
-        let calls = Cell::new(0);
-        let missing = |_c: CliKind| {
-            calls.set(calls.get() + 1);
-            None
-        };
-        assert_eq!(
-            discover_cached_with(&cache, CliKind::Codex, base, &missing),
-            None
-        );
-        let soon = base + Duration::from_secs(10);
-        assert_eq!(
-            discover_cached_with(&cache, CliKind::Codex, soon, &missing),
-            None
-        );
-        assert_eq!(calls.get(), 1);
-        let later = base + Duration::from_secs(31);
-        assert_eq!(
-            discover_cached_with(&cache, CliKind::Codex, later, &missing),
-            None
-        );
-        assert_eq!(calls.get(), 2);
-
-        // A hit is kept for good, whatever the clock says.
-        let found = |_c: CliKind| {
-            calls.set(calls.get() + 1);
-            Some("/x/codex".to_string())
-        };
-        let expired = later + Duration::from_secs(31);
-        let got = discover_cached_with(&cache, CliKind::Codex, expired, &found);
-        assert_eq!(got.as_deref(), Some("/x/codex"));
-        assert_eq!(calls.get(), 3);
-        let far = expired + Duration::from_secs(3600);
-        let again = discover_cached_with(&cache, CliKind::Codex, far, &missing);
-        assert_eq!(again.as_deref(), Some("/x/codex"));
-        assert_eq!(calls.get(), 3);
-
-        // Other CLIs have their own slot.
-        assert_eq!(
-            discover_cached_with(&cache, CliKind::Claude, far, &missing),
-            None
-        );
-        assert_eq!(calls.get(), 4);
-    }
-
-    #[test]
     fn reregister_different_path_clears_diff_base_override() {
         let mut uc = UserConfig::default();
         uc.register("p", PathBuf::from("/tmp/a"));
@@ -4381,7 +3059,7 @@ mod tests {
 
     #[test]
     fn resolution_order_respects_priority() {
-        let mut env = EnvOverride::lock();
+        let roots = crate::TempRoots::new();
 
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
@@ -4392,25 +3070,27 @@ mod tests {
         let empty = root.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
 
-        // Registry points only at project_b. The user registry is this temp dir's, so
-        // the test never reads real machine state (hermetic).
-        let reg_path = root.join("user_config/keitora/keitora.toml");
+        // Registry points only at project_b. The user registry is the roots', so the
+        // test never reads real machine state (hermetic).
+        let reg_path = roots.registry_path();
         let mut reg = UserConfig::default();
         reg.register("b", project_b.clone());
         reg.save_to(&reg_path).unwrap();
 
-        // 1. $KEITORA_PROJECT wins over everything (even a cwd inside project_b).
-        env.set("KEITORA_PROJECT", &project_a);
+        // 1. The project env ($KEITORA_PROJECT) wins over everything (even a cwd inside
+        // project_b).
         assert_eq!(
-            resolve_in(&reg_path, &project_b).unwrap().project.name,
+            resolve_in(&roots, project_a.to_str(), &project_b)
+                .unwrap()
+                .project
+                .name,
             "project_a"
         );
-        env.remove("KEITORA_PROJECT");
 
         // 2. registry-match (now ahead of cwd-walk): a cwd inside the registered
         // project_b resolves via the registry.
         assert_eq!(
-            resolve_in(&reg_path, &project_b).unwrap().project.name,
+            resolve_in(&roots, None, &project_b).unwrap().project.name,
             "project_b"
         );
 
@@ -4418,14 +3098,14 @@ mod tests {
         // falls through past the registry to the cwd-walk, which finds
         // project_a's own keitora.toml.
         assert_eq!(
-            resolve_in(&reg_path, &project_a).unwrap().project.name,
+            resolve_in(&roots, None, &project_a).unwrap().project.name,
             "project_a"
         );
 
         // 4. no env, a cwd with no keitora.toml not inside any registered project →
         // NotFound. The hermetic registry only knows project_b, and `empty` is
         // outside it.
-        let err = resolve_in(&reg_path, &empty).unwrap_err();
+        let err = resolve_in(&roots, None, &empty).unwrap_err();
         assert!(matches!(err, ResolveError::NotFound), "got {err:?}");
     }
 
@@ -4921,48 +3601,6 @@ backoff_secs = [0, 10]
         assert!(!out.contains("herdr_scrollback_limit_bytes"), "{out}");
     }
 
-    #[test]
-    fn herdr_bin_expanded_resolves_tilde() {
-        let home = dirs::home_dir().expect("home dir");
-        let cfg = PtyConfig {
-            herdr_bin: Some(PathBuf::from("~/.herdr/herdr")),
-            ..Default::default()
-        };
-        assert_eq!(cfg.herdr_bin_expanded(), Some(home.join(".herdr/herdr")));
-    }
-
-    #[test]
-    fn herdr_bin_candidates_priority_and_dedup() {
-        let cfg = PtyConfig {
-            herdr_bin: Some(PathBuf::from("/cfg/herdr")),
-            ..Default::default()
-        };
-        let got = herdr_bin_candidates(
-            &cfg,
-            Some(PathBuf::from("/env/herdr")),
-            vec![
-                PathBuf::from("/sidecar/herdr"),
-                PathBuf::from("/cfg/herdr"), // duplicate of config -> dropped
-                PathBuf::from("/path/herdr"),
-            ],
-        );
-        assert_eq!(
-            got,
-            vec![
-                PathBuf::from("/cfg/herdr"),
-                PathBuf::from("/env/herdr"),
-                PathBuf::from("/sidecar/herdr"),
-                PathBuf::from("/path/herdr"),
-            ],
-        );
-    }
-
-    #[test]
-    fn herdr_bin_candidates_empty_when_nothing_configured() {
-        let cfg = PtyConfig::default();
-        assert!(herdr_bin_candidates(&cfg, None, vec![]).is_empty());
-    }
-
     // --- ProjectRef setting overrides ---
 
     #[test]
@@ -5040,6 +3678,7 @@ backoff_secs = [0, 10]
 
     #[test]
     fn normalize_db_path_resolves_relative_tilde_and_absolute() {
+        let roots = crate::TempRoots::new();
         let mut env = crate::test_env::EnvOverride::lock();
         env.temp_dir_for(crate::KEITORA_HOME_ENV);
         let tmp = TempDir::new().unwrap();
@@ -5047,12 +3686,12 @@ backoff_secs = [0, 10]
         std::fs::create_dir_all(&root).unwrap();
 
         // Relative → joined against root (canonicalized root for a fair compare).
-        let got = normalize_db_path(Path::new("shared/tasks.db"), &root);
+        let got = normalize_db_path(Path::new("shared/tasks.db"), &root, Some(&roots));
         let want = canonicalize_root(&root).join("shared/tasks.db");
         assert_eq!(got, want, "relative db_path resolves against root");
 
         // Tilde → expands to the home dir (absolute, not under root).
-        let got = normalize_db_path(Path::new("~/.keitora/proj/tasks.db"), &root);
+        let got = normalize_db_path(Path::new("~/.keitora/proj/tasks.db"), &root, Some(&roots));
         assert!(got.is_absolute(), "tilde db_path is absolute: {got:?}");
         assert!(
             !got.starts_with(&root),
@@ -5061,7 +3700,7 @@ backoff_secs = [0, 10]
 
         // Already-absolute → kept (modulo canonicalization of an existing path).
         let abs = tmp.path().join("elsewhere/tasks.db");
-        let got = normalize_db_path(&abs, &root);
+        let got = normalize_db_path(&abs, &root, Some(&roots));
         assert!(got.is_absolute());
         assert!(got.ends_with("elsewhere/tasks.db"));
     }
@@ -5207,6 +3846,7 @@ backoff_secs = [0, 10]
 
     #[test]
     fn referenced_paths_list_every_path_a_project_resolves_to() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(&root).unwrap();
@@ -5217,7 +3857,7 @@ backoff_secs = [0, 10]
              [claude]\npath = \"/opt/claude\"\n",
         )
         .unwrap();
-        let pc = ProjectConfig::load(&root).unwrap();
+        let pc = ProjectConfig::load(&root, &roots).unwrap();
         let got: Vec<String> = pc
             .referenced_paths(&UserConfig::default())
             .into_iter()
@@ -5339,108 +3979,6 @@ backoff_secs = [0, 10]
         assert!(!reg.exists(), "nothing written");
     }
 
-    fn fake_release(root: &Path, dir: &str, with_exe: bool) -> PathBuf {
-        let d = root.join(dir);
-        std::fs::create_dir_all(&d).unwrap();
-        let exe = d.join(HERDR_EXE_NAME);
-        if with_exe {
-            std::fs::write(&exe, b"x").unwrap();
-        }
-        exe
-    }
-
-    #[test]
-    fn release_lister_is_newest_first_and_skips_dirs_without_the_exe() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        let a = fake_release(root, "0.9.3-x86_64-unknown-linux-gnu", true);
-        let b = fake_release(root, "0.9.10-x86_64-unknown-linux-gnu", true);
-        let c = fake_release(root, "0.10.0-x86_64-unknown-linux-gnu", true);
-        fake_release(root, "1.0.0-x86_64-unknown-linux-gnu", false);
-        assert_eq!(herdr_release_paths_in(root), vec![c, b, a]);
-    }
-
-    #[test]
-    fn release_lister_missing_root_is_empty() {
-        let tmp = TempDir::new().unwrap();
-        assert!(herdr_release_paths_in(&tmp.path().join("nope")).is_empty());
-    }
-
-    #[test]
-    fn release_lister_takes_an_explicit_exe_name() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        for (dir, name) in [
-            ("0.9.5-a", "herdr.exe"),
-            ("0.9.3-b", "herdr.exe"),
-            ("0.9.4-c", "herdr"),
-        ] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
-            std::fs::write(root.join(dir).join(name), b"x").unwrap();
-        }
-        assert_eq!(
-            herdr_release_exes_in(root, "herdr.exe"),
-            vec![
-                root.join("0.9.5-a").join("herdr.exe"),
-                root.join("0.9.3-b").join("herdr.exe")
-            ]
-        );
-        assert_eq!(
-            herdr_release_exes_in(root, "herdr"),
-            vec![root.join("0.9.4-c").join("herdr")]
-        );
-    }
-
-    #[test]
-    fn release_lister_tolerates_non_semver_dir_names() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        let good = fake_release(root, "0.9.3-x", true);
-        let junk = fake_release(root, "latest", true);
-        let weird = fake_release(root, "1.x.y-q", true);
-        std::fs::write(root.join("stray-file"), b"x").unwrap();
-        let got = herdr_release_paths_in(root);
-        assert_eq!(got.len(), 3);
-        assert_eq!(got[0], good, "a parsed version sorts before junk");
-        assert!(got.contains(&junk) && got.contains(&weird));
-    }
-
-    #[test]
-    fn release_lister_with_home_reads_the_standalone_root() {
-        let tmp = TempDir::new().unwrap();
-        let root = herdr_releases_dir_with_home(tmp.path());
-        let exe = fake_release(&root, "0.9.3-x", true);
-        assert_eq!(herdr_release_paths_with_home(tmp.path()), vec![exe]);
-        let other = TempDir::new().unwrap();
-        assert!(herdr_release_paths_with_home(other.path()).is_empty());
-    }
-
-    #[test]
-    fn sort_versions_desc_orders_numerically_newest_first() {
-        let mut v = vec!["0.9.3", "0.10.0", "0.9.10", "1.0.0", "v0.9.4"];
-        sort_versions_desc(&mut v);
-        assert_eq!(v, vec!["1.0.0", "0.10.0", "0.9.10", "v0.9.4", "0.9.3"]);
-    }
-
-    #[test]
-    fn sort_versions_desc_handles_prerelease_and_garbage() {
-        let mut v = vec![
-            "".to_string(),
-            "garbage".to_string(),
-            "1.2.3-beta.1".to_string(),
-            "1.2".to_string(),
-            "1.2.4".to_string(),
-            "1.2.3-x86_64".to_string(),
-        ];
-        sort_versions_desc(&mut v);
-        assert_eq!(v[0], "1.2.4");
-        // Suffixed names compare by their leading triple.
-        assert!(v[1].starts_with("1.2.3") && v[2].starts_with("1.2.3"));
-        // Unparsable names come last.
-        let tail: Vec<&str> = v[3..].iter().map(String::as_str).collect();
-        assert_eq!(tail, vec!["garbage", "1.2", ""]);
-    }
-
     // --- legacy [remote] table ---
 
     #[test]
@@ -5471,6 +4009,7 @@ relay_url = \"https://relay.example\"
 
     #[test]
     fn resolve_skip_permissions_project_overrides_user() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         // Load a ProjectConfig whose [claude] table carries `body` (also exercises
         // deserialization of the new key). db file must exist for db_path canon.
@@ -5485,7 +4024,7 @@ relay_url = \"https://relay.example\"
                 ),
             )
             .unwrap();
-            ProjectConfig::load(&p).unwrap()
+            ProjectConfig::load(&p, &roots).unwrap()
         };
 
         let user_on = UserConfig {
@@ -5515,6 +4054,7 @@ relay_url = \"https://relay.example\"
 
     #[test]
     fn db_path_is_canonicalized_against_root() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let project = root.join("myproject");
@@ -5527,7 +4067,7 @@ relay_url = \"https://relay.example\"
         )
         .unwrap();
 
-        let cfg = ProjectConfig::load(&project).unwrap();
+        let cfg = ProjectConfig::load(&project, &roots).unwrap();
         // load() strips the Windows `\\?\` prefix from db_path; mirror it (no-op on unix).
         let expected = strip_extended_prefix(root.join("shared/tasks.db").canonicalize().unwrap());
         assert_eq!(cfg.tasks.db_path, expected);
@@ -5538,6 +4078,7 @@ relay_url = \"https://relay.example\"
 
     #[test]
     fn registry_match_resolves_from_worktree_cwd() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let project = root.join("myproject");
@@ -5556,7 +4097,7 @@ relay_url = \"https://relay.example\"
         // A cwd inside wt-a (no keitora.toml in that tree) resolves via the
         // registry's knowledge of the project's worktree paths. Passed
         // explicitly — no process-global cwd mutation.
-        let matched = registry_match(&reg, &wt_a).expect("registry match should resolve");
+        let matched = registry_match(&reg, &wt_a, &roots).expect("registry match should resolve");
         assert_eq!(matched.project.name, "myproject");
     }
 
@@ -5564,6 +4105,7 @@ relay_url = \"https://relay.example\"
 
     #[test]
     fn effective_worktrees_prefers_registry_then_committed() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().join("myproject");
         write_project(
@@ -5572,7 +4114,7 @@ relay_url = \"https://relay.example\"
             &["myproject", "committed-wt"],
             "../wt",
         );
-        let pc = ProjectConfig::load(&project).unwrap();
+        let pc = ProjectConfig::load(&project, &roots).unwrap();
 
         // Registry list set (Some) → wins.
         let pref_full = ProjectRef {
@@ -5641,6 +4183,7 @@ relay_url = \"https://relay.example\"
 
     #[test]
     fn worktrees_accessor_falls_back_to_committed_when_unstamped() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().join("myproject");
         write_project(
@@ -5650,7 +4193,7 @@ relay_url = \"https://relay.example\"
             "../wt",
         );
         // Loaded directly (no resolver) → effective_worktrees is None → committed.
-        let pc = ProjectConfig::load(&project).unwrap();
+        let pc = ProjectConfig::load(&project, &roots).unwrap();
         assert_eq!(
             pc.worktrees(),
             vec!["myproject".to_string(), "committed-wt".to_string()]
@@ -5658,94 +4201,8 @@ relay_url = \"https://relay.example\"
     }
 
     #[test]
-    fn resolve_active_stamps_registry_worktrees() {
-        let mut env = EnvOverride::lock();
-
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let project = root.join("myproject");
-        // Committed list intentionally differs from the registry list.
-        write_project(
-            &project,
-            "myproject",
-            &["myproject"],
-            "../myproject-worktrees",
-        );
-
-        env.set(CONFIG_HOME_ENV, root.join("user_config"));
-        let reg_path = root.join("user_config/keitora/keitora.toml");
-        let mut reg = UserConfig::default();
-        reg.register("myproject", project.clone());
-        reg.projects.get_mut("myproject").unwrap().worktrees = Some(vec![
-            WorktreeEntry::name_only("myproject"),
-            WorktreeEntry::name_only("extra-wt"),
-        ]);
-        reg.set_active("myproject");
-        reg.save_to(&reg_path).unwrap();
-
-        // GUI path: the resolved config carries the registry (effective) list, and
-        // the Config shim built from it sees the same list (stamp-before-shim).
-        let pc = resolve_active_in(|| project.clone()).unwrap();
-        assert_eq!(
-            pc.worktrees(),
-            vec!["myproject".to_string(), "extra-wt".to_string()]
-        );
-        let shim = Config::from_project(pc);
-        assert_eq!(
-            shim.worktrees,
-            vec!["myproject".to_string(), "extra-wt".to_string()]
-        );
-    }
-
-    #[test]
-    fn find_active_resolves_the_active_project_not_cwd() {
-        // The bug: hook install used the cwd-based resolver, which ignores
-        // the registry's active-project selection. `Config::find_active()` must
-        // return the ACTIVE project's worktrees regardless of cwd. Two projects A
-        // and B with distinct worktree lists are registered; B is active; the
-        // active-project branch resolves before any cwd logic, so find_active()
-        // yields B's list even though the test process cwd is inside neither.
-        let mut env = EnvOverride::lock();
-
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let project_a = root.join("project_a");
-        let project_b = root.join("project_b");
-        write_project(
-            &project_a,
-            "project_a",
-            &["project_a", "a-wt"],
-            "../a-worktrees",
-        );
-        write_project(
-            &project_b,
-            "project_b",
-            &["project_b", "b-wt"],
-            "../b-worktrees",
-        );
-
-        env.set(CONFIG_HOME_ENV, root.join("user_config"));
-        // Guard against an ambient $KEITORA_PROJECT (it wins over the active project).
-        env.remove("KEITORA_PROJECT");
-        let reg_path = root.join("user_config/keitora/keitora.toml");
-        let mut reg = UserConfig::default();
-        reg.register("project_a", project_a.clone());
-        reg.register("project_b", project_b.clone());
-        reg.set_active("project_b");
-        reg.save_to(&reg_path).unwrap();
-
-        let shim = Config::find_active().unwrap();
-        assert_eq!(
-            shim.worktrees,
-            vec!["project_b".to_string(), "b-wt".to_string()],
-            "find_active must resolve the active project (B), not A or cwd"
-        );
-        // The project accessor exposes the same resolved project.
-        assert_eq!(shim.project_config().project.name, "project_b");
-    }
-
-    #[test]
     fn registry_match_resolves_worktree_listed_only_in_registry() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let project = root.join("myproject");
@@ -5768,13 +4225,14 @@ relay_url = \"https://relay.example\"
 
         // cwd inside a worktree known only to the registry still resolves.
         let matched =
-            registry_match(&reg, &reg_only).expect("registry-only worktree should resolve");
+            registry_match(&reg, &reg_only, &roots).expect("registry-only worktree should resolve");
         assert_eq!(matched.project.name, "myproject");
         assert!(matched.worktrees().contains(&"reg-only-wt".to_string()));
     }
 
     #[test]
     fn stamp_from_registry_stamps_registered_else_falls_back() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().canonicalize().unwrap().join("myproject");
         write_project(&project, "myproject", &["committed"], "../wt");
@@ -5785,14 +4243,14 @@ relay_url = \"https://relay.example\"
             Some(vec![WorktreeEntry::name_only("registry-wt")]);
 
         // Registered project (e.g. resolved via $KEITORA_PROJECT / cwd-walk) → stamped.
-        let mut pc = ProjectConfig::load(&project).unwrap();
+        let mut pc = ProjectConfig::load(&project, &roots).unwrap();
         stamp_from_registry(&mut pc, &reg);
         assert_eq!(pc.worktrees(), vec!["registry-wt".to_string()]);
 
         // Unregistered project → no-op, accessor falls back to committed.
         let other = tmp.path().canonicalize().unwrap().join("other");
         write_project(&other, "other", &["committed-other"], "../wt");
-        let mut pc_other = ProjectConfig::load(&other).unwrap();
+        let mut pc_other = ProjectConfig::load(&other, &roots).unwrap();
         stamp_from_registry(&mut pc_other, &reg);
         assert_eq!(pc_other.worktrees(), vec!["committed-other".to_string()]);
     }
@@ -5866,9 +4324,7 @@ relay_url = \"https://relay.example\"
 
     #[test]
     fn resolve_from_registered_worktree_uses_main_root_db_path() {
-        // `resolve_in` reads $KEITORA_PROJECT first, which other tests set under the lock.
-        let mut env = EnvOverride::lock();
-        env.remove("KEITORA_PROJECT");
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
 
@@ -5893,8 +4349,8 @@ relay_url = \"https://relay.example\"
         std::fs::create_dir_all(&sol).unwrap();
         std::fs::write(sol.join("keitora.toml"), toml).unwrap();
 
-        // Register the project's *main* root in a temp-dir registry.
-        let reg_path = root.join("user_config/keitora/keitora.toml");
+        // Register the project's *main* root in the roots' registry.
+        let reg_path = roots.registry_path();
         let mut reg = UserConfig::default();
         reg.register("keitora", main.clone());
         reg.save_to(&reg_path).unwrap();
@@ -5903,7 +4359,7 @@ relay_url = \"https://relay.example\"
         // checkout, so the relative db_path resolves to the single shared DB —
         // NOT the doubled `…/keitora-worktrees/keitora-worktrees/shared/tasks.db` that a
         // bare cwd-walk against the worktree root would produce.
-        let cfg = resolve_in(&reg_path, &sol).unwrap();
+        let cfg = resolve_in(&roots, None, &sol).unwrap();
         // load() strips the Windows `\\?\` prefix from root/db_path; mirror it (no-op unix).
         assert_eq!(cfg.root, strip_extended_prefix(main.clone()));
         assert_eq!(
@@ -5919,6 +4375,7 @@ relay_url = \"https://relay.example\"
         let pc = ProjectConfig {
             root: PathBuf::from("/Users/x/code/keitora"),
             effective_worktrees: None,
+            roots: None,
             project: ProjectMeta {
                 name: "keitora".into(),
                 worktrees_dir: Some("../keitora-worktrees".into()),
@@ -5957,6 +4414,7 @@ relay_url = \"https://relay.example\"
         let pc2 = ProjectConfig {
             root: PathBuf::from("/Users/x/code/myrepo"),
             effective_worktrees: None,
+            roots: None,
             project: ProjectMeta {
                 name: "myrepo".into(),
                 worktrees_dir: Some("../myrepo-worktrees".into()),
@@ -5996,6 +4454,7 @@ relay_url = \"https://relay.example\"
         let pc = ProjectConfig {
             root: PathBuf::from("/Users/x/code/keitora"),
             effective_worktrees: None,
+            roots: None,
             project: ProjectMeta {
                 name: "keitora".into(),
                 worktrees_dir: Some("../keitora-worktrees".into()),
@@ -6022,7 +4481,7 @@ relay_url = \"https://relay.example\"
         };
         let cfg = Config::from_project(pc);
         let names: Vec<String> = cfg
-            .resolved_worktrees()
+            .resolved_worktrees_with(&UserConfig::default())
             .unwrap()
             .into_iter()
             .map(|w| w.name)
@@ -6035,9 +4494,6 @@ relay_url = \"https://relay.example\"
     /// deterministic regardless of the machine's `UserConfig` on disk.
     #[test]
     fn resolved_worktrees_populates_cli() {
-        // `resolved_worktrees` loads the user registry (for the default CLI): on temp
-        // homes, never through whatever another test or the shell has set.
-        let _env = crate::test_env::EnvOverride::isolated();
         let codex_wt = WorktreeEntry {
             cli: Some(CliKind::Codex),
             ..WorktreeEntry::name_only("sayo")
@@ -6049,6 +4505,7 @@ relay_url = \"https://relay.example\"
         let pc = ProjectConfig {
             root: PathBuf::from("/Users/x/code/keitora"),
             effective_worktrees: None,
+            roots: None,
             project: ProjectMeta {
                 name: "keitora".into(),
                 worktrees_dir: Some("../keitora-worktrees".into()),
@@ -6070,7 +4527,7 @@ relay_url = \"https://relay.example\"
             dispatch: DispatchConfig::default(),
         };
         let cfg = Config::from_project(pc);
-        let resolved = cfg.resolved_worktrees().unwrap();
+        let resolved = cfg.resolved_worktrees_with(&UserConfig::default()).unwrap();
         let by_name: std::collections::HashMap<_, _> =
             resolved.into_iter().map(|w| (w.name, w.cli)).collect();
         assert_eq!(by_name.get("sayo"), Some(&CliKind::Codex));
@@ -6088,6 +4545,7 @@ relay_url = \"https://relay.example\"
         let pc = ProjectConfig {
             root: PathBuf::from("/Users/x/code/keitora"),
             effective_worktrees: None,
+            roots: None,
             project: ProjectMeta {
                 name: "keitora".into(),
                 worktrees_dir: Some("../keitora-worktrees".into()),
@@ -6225,6 +4683,7 @@ relay_url = \"https://relay.example\"
 
     #[test]
     fn stamp_from_registry_applies_all_overrides_not_just_worktrees() {
+        let roots = crate::TempRoots::new();
         // A loaded (committed-file) config + a registry entry with full overrides:
         // stamp_from_registry must overlay every override field, not only worktrees
         // (so the env/cwd-walk resolution paths match effective_config).
@@ -6237,7 +4696,7 @@ relay_url = \"https://relay.example\"
              worktrees = [\"committed\"]\narchive_days = 30\nlog_retention_days = 90\n",
         )
         .unwrap();
-        let mut cfg = ProjectConfig::load(&root).unwrap();
+        let mut cfg = ProjectConfig::load(&root, &roots).unwrap();
 
         let mut reg = UserConfig::default();
         reg.register("proj", cfg.root.clone());
@@ -6292,6 +4751,7 @@ relay_url = \"https://relay.example\"
 
     #[test]
     fn a_committed_reserved_name_resolves_to_the_folder_name() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(&root).unwrap();
@@ -6305,36 +4765,30 @@ db_path = \"tasks.db\"
 ",
         )
         .unwrap();
-        assert_eq!(ProjectConfig::load(&root).unwrap().project.name, "proj");
+        assert_eq!(
+            ProjectConfig::load(&root, &roots).unwrap().project.name,
+            "proj"
+        );
         let pref = ProjectRef::new(root.clone());
-        assert_eq!(effective_config(&pref).unwrap().project.name, "proj");
+        assert_eq!(
+            effective_config(&pref, &roots).unwrap().project.name,
+            "proj"
+        );
     }
 
     #[test]
     fn a_fileless_reserved_folder_never_resolves_to_the_reserved_name() {
+        let roots = crate::TempRoots::new();
         let mut env = crate::test_env::EnvOverride::lock();
         env.temp_dir_for(crate::KEITORA_HOME_ENV);
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("__keitora");
         std::fs::create_dir_all(&root).unwrap();
-        let cfg = effective_config(&ProjectRef::new(root)).unwrap();
+        let cfg = effective_config(&ProjectRef::new(root), &roots).unwrap();
         assert_eq!(cfg.project.name, "__keitora-project");
     }
 
     // --- resolution order --------------------------------------------------------
-
-    /// Whether `expand_tilde` expanded a `~` path naming `marker` (a test-unique name, so
-    /// expansions from other tests running in parallel never count).
-    fn expanded_tilde_for(marker: &str) -> bool {
-        recorded_home_expansions()
-            .iter()
-            .any(|e| e.contains(marker))
-    }
-
-    /// Record `~` expansions from here on (once on, for the rest of the test run).
-    fn record() {
-        record_home_expansions();
-    }
 
     fn toml_with(name: &str, worktrees_dir: Option<&str>, db_path: &str) -> String {
         let wt = worktrees_dir
@@ -6345,54 +4799,25 @@ db_path = \"tasks.db\"
 
     #[test]
     fn a_registry_db_override_is_applied_before_the_default_is_expanded() {
-        record();
-        let mut env = crate::test_env::EnvOverride::lock();
-        env.temp_dir_for(crate::KEITORA_HOME_ENV);
+        let roots = TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let name = "ovr-order-5f3";
         let root = tmp.path().join(name);
         std::fs::create_dir_all(&root).unwrap();
         let mut pref = ProjectRef::new(root.clone());
         pref.db_path = Some(tmp.path().join("mine.db"));
-        let cfg = effective_config(&pref).unwrap();
+        let cfg = effective_config(&pref, &roots).unwrap();
         assert_eq!(
             cfg.tasks.db_path,
-            normalize_db_path(&tmp.path().join("mine.db"), &cfg.root)
+            normalize_db_path(&tmp.path().join("mine.db"), &cfg.root, None)
         );
-        // The scaffold's default DB path was never expanded.
-        assert!(!expanded_tilde_for(&format!("{name}/shared/tasks.db")));
-    }
-
-    #[test]
-    fn keitora_home_takes_the_tilde_home_when_set_or_in_a_guarded_build() {
-        use std::ffi::{OsStr, OsString};
-        // Absolute on every OS (a drive on Windows).
-        let abs = |p: &str| -> OsString { std::env::temp_dir().join(p).into_os_string() };
-        let (home, config) = (abs("sb/home"), abs("sb/config"));
-        // A process with no KEITORA_HOME (the app or the CLI on the home): `~/.keitora` is
-        // the user's, as always.
-        assert!(!keitora_home_takes_tilde(false, None, None));
-        // A KEITORA_HOME of the user's own, alone, leaves `~` alone.
-        assert!(!keitora_home_takes_tilde(false, None, Some(&home)));
-        // A home pane's CLI and hooks have both: `~/.keitora` is the home's.
-        assert!(keitora_home_takes_tilde(false, Some(&config), Some(&home)));
-        // A blank or relative value counts as unset, as for every home override.
-        assert!(!keitora_home_takes_tilde(
-            false,
-            Some(&config),
-            Some(OsStr::new(" "))
-        ));
-        assert!(!keitora_home_takes_tilde(
-            false,
-            Some(&config),
-            Some(OsStr::new("sb/home"))
-        ));
-        // A guarded test build routes it whatever the env says.
-        assert!(keitora_home_takes_tilde(true, None, None));
+        // The scaffold's default DB folder was never made either.
+        assert!(!roots.keitora_home().join(name).exists());
     }
 
     #[test]
     fn a_raw_load_keeps_the_paths_as_written() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         std::fs::write(
             tmp.path().join("keitora.toml"),
@@ -6401,15 +4826,16 @@ db_path = \"tasks.db\"
         .unwrap();
         let raw = ProjectConfig::load_raw(tmp.path()).unwrap();
         assert_eq!(raw.tasks.db_path, PathBuf::from("shared/tasks.db"));
-        let loaded = ProjectConfig::load(tmp.path()).unwrap();
+        let loaded = ProjectConfig::load(tmp.path(), &roots).unwrap();
         assert_eq!(
             loaded.tasks.db_path,
-            normalize_db_path(Path::new("shared/tasks.db"), &raw.root)
+            normalize_db_path(Path::new("shared/tasks.db"), &raw.root, Some(&roots))
         );
     }
 
     #[test]
     fn effective_config_fileless_uses_scaffold_defaults() {
+        let roots = crate::TempRoots::new();
         let mut env = crate::test_env::EnvOverride::lock();
         env.temp_dir_for(crate::KEITORA_HOME_ENV);
         let tmp = TempDir::new().unwrap();
@@ -6419,7 +4845,7 @@ db_path = \"tasks.db\"
         assert!(!root.join("keitora.toml").exists());
 
         let pref = ProjectRef::new(root.clone());
-        let cfg = effective_config(&pref).unwrap();
+        let cfg = effective_config(&pref, &roots).unwrap();
 
         assert_eq!(cfg.project.name, "acme", "name = root basename");
         assert_eq!(cfg.tasks.archive_days, 30);
@@ -6429,6 +4855,7 @@ db_path = \"tasks.db\"
         let want = normalize_db_path(
             &PathBuf::from("~/.keitora/acme/shared/tasks.db"),
             &canonicalize_root(&root),
+            Some(&roots),
         );
         assert_eq!(cfg.tasks.db_path, want);
         assert!(cfg.tasks.db_path.is_absolute());
@@ -6438,6 +4865,7 @@ db_path = \"tasks.db\"
 
     #[test]
     fn effective_config_registry_overrides_win_over_committed() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(&root).unwrap();
@@ -6452,7 +4880,7 @@ db_path = \"tasks.db\"
 
         // No overrides → committed values used.
         let bare = ProjectRef::new(root.clone());
-        let cfg = effective_config(&bare).unwrap();
+        let cfg = effective_config(&bare, &roots).unwrap();
         assert_eq!(cfg.tasks.archive_days, 30);
         assert_eq!(cfg.tasks.log_retention_days, 90);
         assert_eq!(cfg.dispatch.claude_steps, vec!["/committed".to_string()]);
@@ -6466,7 +4894,7 @@ db_path = \"tasks.db\"
             dispatch_steps: Some(vec!["/clear".to_string(), "/park".to_string()]),
             ..ProjectRef::new(root.clone())
         };
-        let cfg = effective_config(&over).unwrap();
+        let cfg = effective_config(&over, &roots).unwrap();
         assert_eq!(cfg.tasks.archive_days, 7);
         assert_eq!(cfg.tasks.log_retention_days, 14);
         assert_eq!(cfg.project.worktrees_dir.as_deref(), Some("~/wt/proj"));
@@ -6480,6 +4908,7 @@ db_path = \"tasks.db\"
 
     #[test]
     fn effective_config_worktrees_semantics() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(&root).unwrap();
@@ -6491,7 +4920,7 @@ db_path = \"tasks.db\"
         .unwrap();
 
         // None → committed fallback.
-        let cfg = effective_config(&ProjectRef::new(root.clone())).unwrap();
+        let cfg = effective_config(&ProjectRef::new(root.clone()), &roots).unwrap();
         assert_eq!(cfg.worktrees(), vec!["committed".to_string()]);
 
         // Some([]) → explicitly empty, NOT the committed fallback.
@@ -6499,29 +4928,29 @@ db_path = \"tasks.db\"
             worktrees: Some(vec![]),
             ..ProjectRef::new(root.clone())
         };
-        assert!(effective_config(&empty).unwrap().worktrees().is_empty());
+        assert!(effective_config(&empty, &roots)
+            .unwrap()
+            .worktrees()
+            .is_empty());
     }
 
     #[test]
-    fn fileless_project_resolves_as_active() {
-        let mut env = EnvOverride::lock();
-        let _home = env.temp_dir_for(crate::KEITORA_HOME_ENV);
+    fn fileless_project_resolves_from_its_folder_under_the_roots() {
+        let roots = TempRoots::new();
         let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        let proj = root.join("fileless");
+        let proj = tmp.path().join("fileless");
         std::fs::create_dir_all(&proj).unwrap();
-        // No keitora.toml — registered file-less and marked active.
-        env.set(CONFIG_HOME_ENV, root.join("user_config"));
-        env.remove("KEITORA_PROJECT");
-        let reg_path = root.join("user_config/keitora/keitora.toml");
+        // No keitora.toml — registered file-less in the roots' registry.
         let mut reg = UserConfig::default();
         reg.register("fileless", proj.clone());
-        reg.set_active("fileless");
-        reg.save_to(&reg_path).unwrap();
+        reg.save_to(&roots.registry_path()).unwrap();
 
-        let cfg = resolve_active_in(|| proj.clone()).unwrap();
+        let cfg = resolve_in(&roots, None, &proj).unwrap();
         assert_eq!(cfg.project.name, "fileless");
-        assert!(cfg.tasks.db_path.is_absolute());
+        assert_eq!(
+            cfg.tasks.db_path,
+            roots.keitora_home().join("fileless/shared/tasks.db")
+        );
     }
 
     // --- Unit 5b: [dispatch] config section ---
@@ -6551,6 +4980,7 @@ db_path = \"tasks.db\"
 
     #[test]
     fn legacy_daemon_table_in_project_config_is_ignored() {
+        let roots = crate::TempRoots::new();
         let (_tmp, project) = minimal_project_toml(
             "
 [daemon]
@@ -6558,7 +4988,7 @@ scrollback_lines = 5000
 idle_shutdown_secs = 60
 ",
         );
-        let cfg = ProjectConfig::load(&project).unwrap();
+        let cfg = ProjectConfig::load(&project, &roots).unwrap();
         assert_eq!(cfg.project.name, "proj");
         assert_eq!(cfg.tasks.backend, "sqlite");
         assert!(cfg.tasks.worktrees.is_empty());
@@ -6566,6 +4996,7 @@ idle_shutdown_secs = 60
 
     #[test]
     fn dispatch_section_round_trips() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let project = root.join("proj");
@@ -6577,7 +5008,7 @@ idle_shutdown_secs = 60
         )
         .unwrap();
 
-        let cfg = ProjectConfig::load(&project).unwrap();
+        let cfg = ProjectConfig::load(&project, &roots).unwrap();
         assert_eq!(
             cfg.dispatch.claude_steps,
             vec![
@@ -6591,6 +5022,7 @@ idle_shutdown_secs = 60
 
     #[test]
     fn no_dispatch_section_loads_empty() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let project = root.join("proj");
@@ -6601,12 +5033,13 @@ idle_shutdown_secs = 60
         )
         .unwrap();
 
-        let cfg = ProjectConfig::load(&project).unwrap();
+        let cfg = ProjectConfig::load(&project, &roots).unwrap();
         assert!(cfg.dispatch.is_empty());
     }
 
     #[test]
     fn write_initial_appends_commented_dispatch_hint_only_when_empty() {
+        let roots = crate::TempRoots::new();
         let mut env = crate::test_env::EnvOverride::lock();
         env.temp_dir_for(crate::KEITORA_HOME_ENV);
         let tmp = TempDir::new().unwrap();
@@ -6622,7 +5055,7 @@ idle_shutdown_secs = 60
             raw.contains("# [dispatch]"),
             "hint should be present:\n{raw}"
         );
-        let reloaded = ProjectConfig::load(&root).unwrap();
+        let reloaded = ProjectConfig::load(&root, &roots).unwrap();
         assert!(reloaded.dispatch.is_empty());
 
         // A plain write() of the same empty config must NOT (re)introduce the hint —
@@ -6644,36 +5077,24 @@ idle_shutdown_secs = 60
             "no hint when configured:\n{raw2}"
         );
         assert!(raw2.contains("[dispatch]"), "real section written:\n{raw2}");
-        let reloaded2 = ProjectConfig::load(&root).unwrap();
+        let reloaded2 = ProjectConfig::load(&root, &roots).unwrap();
         assert_eq!(reloaded2.dispatch.claude_steps, vec!["/clear".to_string()]);
     }
 
     // --- Unit 6: No-config case ---
 
     #[test]
-    fn no_config_yields_not_found_and_needs_onboarding() {
-        let mut env = EnvOverride::lock();
-
+    fn no_config_yields_not_found() {
+        let roots = TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let empty = tmp.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
 
-        env.remove("KEITORA_PROJECT");
-        // Isolate the user registry from real machine state: point it at an
-        // empty temp dir so the test never reads ~/Library/Application Support.
-        env.set(CONFIG_HOME_ENV, tmp.path().join("user_config"));
-
-        // resolve(): no env, no keitora.toml on the walk, no registry match → NotFound.
-        let reg_path = tmp.path().join("user_config/keitora/keitora.toml");
+        // No project env, no keitora.toml on the walk, no registry match → NotFound.
         assert!(matches!(
-            resolve_in(&reg_path, &empty).unwrap_err(),
+            resolve_in(&roots, None, &empty).unwrap_err(),
             ResolveError::NotFound
         ));
-
-        // resolve_active(): no env, no active project, no registry match →
-        // NeedsOnboarding (the empty cwd is not inside any registered project).
-        let err = resolve_active_in(|| empty.clone()).unwrap_err();
-        assert!(matches!(err, ResolveError::NeedsOnboarding), "got {err:?}");
     }
 
     #[test]
@@ -6701,242 +5122,11 @@ idle_shutdown_secs = 60
 
     // --- Claude path: parsing, which-search, resolution precedence ---
 
-    #[test]
-    fn parse_marked_path_survives_greeting_noise() {
-        // Simulate a fish-style interactive greeting before the bracketed value.
-        let out = format!(
-            "Welcome to fish, the friendly interactive shell\n{PATH_BEGIN}/opt/homebrew/bin:/usr/bin:/bin\n{PATH_END}"
-        );
-        assert_eq!(
-            parse_marked_path(&out).as_deref(),
-            Some("/opt/homebrew/bin:/usr/bin:/bin")
-        );
-        // Missing markers → None (don't return garbage).
-        assert_eq!(parse_marked_path("no markers here"), None);
-        // Empty value between markers → None.
-        assert_eq!(parse_marked_path(&format!("{PATH_BEGIN}{PATH_END}")), None);
-    }
-
-    // Exercises the unix execute-bit discriminator (`:`-separated PATH + 0o755);
-    // the windows runnability/PATHEXT path is a stage-050 concern with its own test.
-    #[cfg(unix)]
-    #[test]
-    fn keitora_in_login_path_reads_the_given_path_not_a_cache() {
-        let tmp = TempDir::new().unwrap();
-        let bin = tmp.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let path = format!("/nonexistent-dir:{}", bin.display());
-        // Not there yet; after the user "fixes" it, the same probe sees it.
-        assert_eq!(keitora_in_login_path(Some(path.clone())), None);
-        mk_exe(&bin.join("keitora"));
-        assert_eq!(
-            keitora_in_login_path(Some(path)),
-            Some(bin.join("keitora").to_string_lossy().into_owned())
-        );
-        assert_eq!(keitora_in_login_path(None), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn find_in_path_returns_first_executable_match() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = TempDir::new().unwrap();
-        let bin1 = tmp.path().join("bin1");
-        let bin2 = tmp.path().join("bin2");
-        std::fs::create_dir_all(&bin1).unwrap();
-        std::fs::create_dir_all(&bin2).unwrap();
-
-        // A non-executable claude in bin1 must be skipped; the executable in bin2 wins.
-        std::fs::write(bin1.join("claude"), b"#!/bin/sh\n").unwrap();
-        let exe = bin2.join("claude");
-        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let path = format!("{}:{}", bin1.display(), bin2.display());
-        assert_eq!(find_in_path(&path, "claude"), Some(exe));
-        // Empty path segments are ignored; a missing name yields None.
-        assert_eq!(find_in_path("::", "claude"), None);
-    }
-
-    fn pb(s: &str) -> PathBuf {
-        PathBuf::from(s)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn herdr_well_known_paths_are_herdr_in_the_shared_extra_dirs() {
-        let paths = herdr_well_known_paths();
-        assert_eq!(paths.len(), extra_path_dirs().len());
-        assert!(paths.contains(&PathBuf::from("/opt/homebrew/bin/herdr")));
-        assert!(paths.contains(&PathBuf::from("/usr/local/bin/herdr")));
-        assert!(paths.iter().all(|p| p.ends_with("herdr")));
-    }
-
-    #[test]
-    fn herdr_release_order_is_newest_by_version() {
-        let releases = vec![
-            pb("/r/0.9.3"),
-            pb("/r/0.9.10"),
-            pb("/r/junk"),
-            pb("/r/0.10.0"),
-            pb("/r/0.9.9"),
-        ];
-        assert_eq!(
-            herdr_release_order(&releases, "herdr"),
-            vec![
-                pb("/r/0.10.0/herdr"),
-                pb("/r/0.9.10/herdr"),
-                pb("/r/0.9.9/herdr"),
-                pb("/r/0.9.3/herdr"),
-                pb("/r/junk/herdr"),
-            ]
-        );
-    }
-
-    #[test]
-    fn herdr_release_order_dedups_and_names_the_platform_executable() {
-        let twice = vec![pb("/r/1.0.0"), pb("/r/1.0.0")];
-        assert_eq!(
-            herdr_release_order(&twice, "herdr.exe"),
-            vec![pb("/r/1.0.0/herdr.exe")]
-        );
-        assert!(herdr_release_order(&[], "herdr").is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn herdr_on_path_is_the_first_executable_herdr() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = TempDir::new().unwrap();
-        let (a, b, c) = (
-            tmp.path().join("a"),
-            tmp.path().join("b"),
-            tmp.path().join("c"),
-        );
-        // `a` holds a directory named herdr, `b` and `c` an executable.
-        std::fs::create_dir_all(a.join("herdr")).unwrap();
-        for d in [&b, &c] {
-            std::fs::create_dir_all(d).unwrap();
-            std::fs::write(d.join("herdr"), b"x").unwrap();
-            std::fs::set_permissions(d.join("herdr"), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
-        let path = format!("{}::{}:{}", a.display(), b.display(), c.display());
-        assert_eq!(herdr_on_path(&path), Some(b.join("herdr")));
-        assert_eq!(herdr_on_path(&a.to_string_lossy()), None);
-        assert_eq!(herdr_on_path(""), None);
-    }
-
-    #[test]
-    fn parse_release_version_reads_the_leading_triple() {
-        assert_eq!(parse_release_version("0.9.10"), Some((0, 9, 10)));
-        assert_eq!(parse_release_version("v1.2.3"), Some((1, 2, 3)));
-        assert_eq!(parse_release_version("1.2.3-beta.1"), Some((1, 2, 3)));
-        assert_eq!(parse_release_version("1.2"), None);
-        assert_eq!(parse_release_version("latest"), None);
-        assert!(parse_release_version("0.9.10") > parse_release_version("0.9.3"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn executable_predicate_rejects_a_directory_and_a_plain_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("herdr");
-        std::fs::create_dir_all(&dir).unwrap();
-        let plain = tmp.path().join("plain");
-        std::fs::write(&plain, b"x").unwrap();
-        let exe = tmp.path().join("exe");
-        std::fs::write(&exe, b"x").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!is_executable_file(&dir));
-        assert!(!is_executable_file(&plain));
-        assert!(is_executable_file(&exe));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn compose_spawn_path_orders_login_extra_inherited_without_duplicates() {
-        let extra = vec!["/opt/homebrew/bin".to_string(), "/usr/bin".to_string()];
-        // The user's shims lead their login PATH and must stay ahead of Homebrew.
-        let got = compose_spawn_path(
-            &extra,
-            Some("/u/.asdf/shims:/usr/bin:/opt/homebrew/bin:/login/bin"),
-            Some("/bin:/login/bin"),
-        );
-        assert_eq!(
-            got.as_deref(),
-            Some("/u/.asdf/shims:/usr/bin:/opt/homebrew/bin:/login/bin:/bin")
-        );
-        // An extra dir the login PATH lacks follows it, ahead of the process PATH.
-        let got = compose_spawn_path(&extra, Some("/login/bin"), Some("/bin"));
-        assert_eq!(
-            got.as_deref(),
-            Some("/login/bin:/opt/homebrew/bin:/usr/bin:/bin")
-        );
-        assert_eq!(
-            compose_spawn_path(&extra, None, None).as_deref(),
-            Some("/opt/homebrew/bin:/usr/bin")
-        );
-        assert_eq!(compose_spawn_path(&[], None, None), None);
-        assert_eq!(compose_spawn_path(&[], Some("::"), Some("")), None);
-    }
-
-    // Windows binary-resolution logic (shared by keitora_on_path + discover_claude).
-    #[cfg(windows)]
-    #[test]
-    fn is_executable_file_windows_is_any_regular_file() {
-        let tmp = TempDir::new().unwrap();
-        let f = tmp.path().join("keitora.exe");
-        std::fs::write(&f, b"MZ").unwrap();
-        assert!(
-            is_executable_file(&f),
-            "an existing regular file is runnable"
-        );
-        assert!(
-            !is_executable_file(&tmp.path().join("missing.exe")),
-            "a missing file is not runnable"
-        );
-        assert!(
-            !is_executable_file(tmp.path()),
-            "a directory is not a runnable file"
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn find_on_path_windows_dir_then_ext_order() {
-        let tmp = TempDir::new().unwrap();
-        let a = tmp.path().join("a");
-        let b = tmp.path().join("b");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        let path = format!("{};{}", a.display(), b.display());
-        let names = ["claude.cmd", "claude.exe", "claude.bat"];
-
-        // Match only in the second dir → found there.
-        std::fs::write(b.join("claude.cmd"), b"@echo off").unwrap();
-        assert_eq!(
-            find_on_path_windows(&path, &names),
-            Some(b.join("claude.cmd"))
-        );
-
-        // A match in the first dir wins, regardless of its extension rank.
-        std::fs::write(a.join("claude.exe"), b"MZ").unwrap();
-        assert_eq!(
-            find_on_path_windows(&path, &names),
-            Some(a.join("claude.exe")),
-            "the first PATH dir with any matching name wins"
-        );
-
-        // Empty segments ignored; no match → None.
-        assert_eq!(find_on_path_windows(";;", &names), None);
-    }
-
     /// The quick name is the one a full resolve gives: the committed name, a reserved one
     /// renamed, the scaffold's for a file-less project; `None` for a file naming none.
     #[test]
     fn quick_project_name_matches_the_resolved_name() {
+        let roots = crate::TempRoots::new();
         let _env = crate::test_env::EnvOverride::isolated();
         let tmp = TempDir::new().unwrap();
         let named = tmp.path().join("proj");
@@ -6951,7 +5141,7 @@ idle_shutdown_secs = 60
             let pref = ProjectRef::new(dir.clone());
             assert_eq!(
                 quick_project_name(&pref),
-                Some(effective_config(&pref).unwrap().project.name),
+                Some(effective_config(&pref, &roots).unwrap().project.name),
                 "{}",
                 dir.display()
             );
@@ -6960,222 +5150,6 @@ idle_shutdown_secs = 60
         std::fs::create_dir_all(&nameless).unwrap();
         std::fs::write(nameless.join("keitora.toml"), "[tasks]\n").unwrap();
         assert_eq!(quick_project_name(&ProjectRef::new(nameless)), None);
-    }
-
-    /// Quoted entries are searched; with `drive_only` a relative entry (`.`, `..\bin`,
-    /// `D:node`) or a share is skipped, and the first drive entry holding a name wins.
-    #[test]
-    fn find_on_windows_path_unquotes_and_skips_relative_entries() {
-        let files = [
-            Path::new(r"D:\node\").join("npm.cmd"),
-            Path::new(r"C:\other").join("npm.exe"),
-            Path::new(r"C:\Program Files\nodejs").join("npm.cmd"),
-            Path::new(".").join("npm.cmd"),
-            Path::new("D:node").join("npm.cmd"),
-            Path::new(r"\\srv\share").join("npm.cmd"),
-        ];
-        let is_file = |p: &Path| files.iter().any(|f| f == p);
-        let names = ["npm.cmd", "npm.exe"];
-        let find = |path: &str| find_on_windows_path(path, &names, true, is_file);
-        assert_eq!(
-            find(r".;C:\Windows;D:\node\;C:\other"),
-            Some(files[0].clone())
-        );
-        assert_eq!(find(r";.;..\bin;C:\other"), Some(files[1].clone()));
-        assert_eq!(
-            find(r#".;"C:\Program Files\nodejs";C:\other"#),
-            Some(files[2].clone())
-        );
-        for relative in [".", "", "D:node", r"\\srv\share"] {
-            assert_eq!(find(relative), None, "{relative}");
-        }
-        // Without `drive_only` a relative entry is searched, as discovery always has.
-        assert_eq!(
-            find_on_windows_path(".", &names, false, is_file),
-            Some(files[3].clone())
-        );
-    }
-
-    fn named(dir: &Path, name: &str) -> PathBuf {
-        dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
-    }
-
-    /// Write an executable stand-in (exec bit set on unix).
-    fn mk_exe(p: &Path) {
-        std::fs::write(p, b"bin").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-
-    /// Give `p` a distinct, fixed modified time so staleness is deterministic.
-    fn set_mtime(p: &Path, secs: u64) {
-        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(p)
-            .unwrap()
-            .set_modified(t)
-            .unwrap();
-    }
-
-    // Prefer the bundled `keitora-cli`, fall back to a dev `keitora` ONLY behind the
-    // `keitora-app` rename guard, and never hand out the running exe.
-    #[test]
-    fn bundled_cli_prefers_sidecar_then_guarded_dev() {
-        let tmp = TempDir::new().unwrap();
-        let d = tmp.path();
-        let app = named(d, "keitora-app");
-        mk_exe(&app);
-        // No CLI beside the app -> nothing.
-        assert_eq!(bundled_cli(&app), None);
-        // A bare dev `keitora` is trusted only with the `keitora-app` marker present (it is).
-        let dev = named(d, "keitora");
-        mk_exe(&dev);
-        assert_eq!(bundled_cli(&app), Some(dev.clone()));
-        // The packaged sidecar wins over the dev build when both exist.
-        let sidecar = named(d, "keitora-cli");
-        mk_exe(&sidecar);
-        assert_eq!(bundled_cli(&app), Some(sidecar));
-    }
-
-    #[test]
-    fn bundled_cli_rejects_unmarked_dev_build_and_the_running_exe() {
-        let tmp = TempDir::new().unwrap();
-        let d = tmp.path();
-        // Pre-rename build: the GUI itself is `keitora`, with no marker and no CLI beside it.
-        let gui = named(d, "keitora");
-        mk_exe(&gui);
-        assert_eq!(bundled_cli(&gui), None);
-        // Even with a marker, the running exe is never returned as the CLI.
-        mk_exe(&named(d, "keitora-app"));
-        assert_eq!(bundled_cli(&gui), None);
-        // A non-executable sidecar is ignored on unix (it would fail the hook guard).
-        // Its own dir, so the marked dev `keitora` above can't be picked up as the fallback.
-        #[cfg(unix)]
-        {
-            let tmp2 = TempDir::new().unwrap();
-            let d2 = tmp2.path();
-            let other = named(d2, "other-app");
-            std::fs::write(named(d2, "keitora-cli"), b"cli").unwrap();
-            assert_eq!(bundled_cli(&other), None);
-        }
-    }
-
-    #[test]
-    fn mirror_is_stale_on_missing_or_size_change() {
-        let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("keitora-cli.exe");
-        let dst = tmp.path().join("keitora.exe");
-        std::fs::write(&src, b"MZ-v1").unwrap();
-        // dst missing -> stale.
-        assert!(mirror_is_stale(&src, &dst));
-        // identical copy -> fresh.
-        std::fs::copy(&src, &dst).unwrap();
-        set_mtime(&src, 1_000_000_000);
-        set_mtime(&dst, 1_000_000_000);
-        assert!(!mirror_is_stale(&src, &dst));
-        // same length, different mtime -> stale.
-        set_mtime(&src, 2_000_000_000);
-        assert!(mirror_is_stale(&src, &dst));
-        // different length -> stale.
-        std::fs::write(&src, b"MZ-version-two-longer").unwrap();
-        assert!(mirror_is_stale(&src, &dst));
-        // unreadable src with a dst present -> nothing to refresh from.
-        assert!(!mirror_is_stale(&tmp.path().join("missing.exe"), &dst));
-    }
-
-    #[test]
-    fn mirror_file_carries_mtime_and_leaves_no_temp_files() {
-        let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src.exe");
-        let dst = tmp.path().join("bin").join("keitora.exe");
-        std::fs::write(&src, b"V1").unwrap();
-        set_mtime(&src, 1_500_000_000);
-        // Creates the parent dir, copies, and the copy reads as fresh.
-        mirror_file(&src, &dst).unwrap();
-        assert_eq!(std::fs::read(&dst).unwrap(), b"V1");
-        assert!(!mirror_is_stale(&src, &dst));
-        // Replaces a stale copy of the same length (mtime only).
-        std::fs::write(&src, b"V2").unwrap();
-        set_mtime(&src, 1_600_000_000);
-        assert!(mirror_is_stale(&src, &dst));
-        mirror_file(&src, &dst).unwrap();
-        assert_eq!(std::fs::read(&dst).unwrap(), b"V2");
-        let names: Vec<_> = std::fs::read_dir(dst.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("keitora.exe")]);
-    }
-
-    #[test]
-    fn mirror_file_sweeps_leftover_moved_aside_copies() {
-        let tmp = TempDir::new().unwrap();
-        let src = tmp.path().join("src.exe");
-        let dst = tmp.path().join("keitora.exe");
-        std::fs::write(&src, b"new").unwrap();
-        std::fs::write(&dst, b"old").unwrap();
-        let leftover = tmp.path().join("keitora.exe.old-1234");
-        std::fs::write(&leftover, b"older").unwrap();
-        set_mtime(&leftover, 1_000_000_000);
-        mirror_file(&src, &dst).unwrap();
-        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
-        assert!(!leftover.exists());
-    }
-
-    #[test]
-    fn mirror_sweep_spares_recent_moved_aside_copies() {
-        // A fresh `.old-*` may be another process's in-flight move-aside: keep it.
-        let tmp = TempDir::new().unwrap();
-        let fresh = tmp.path().join("keitora.exe.old-99-0-1");
-        let stale = tmp.path().join("keitora.exe.old-98-0-1");
-        let unrelated = tmp.path().join("other.exe.old-1");
-        for p in [&fresh, &stale, &unrelated] {
-            std::fs::write(p, b"x").unwrap();
-        }
-        set_mtime(&stale, 1_000_000_000);
-        set_mtime(&unrelated, 1_000_000_000);
-        sweep_moved_aside(tmp.path(), "keitora.exe", MOVED_ASIDE_MIN_AGE);
-        assert!(fresh.exists());
-        assert!(!stale.exists());
-        assert!(unrelated.exists());
-    }
-
-    #[test]
-    fn mirror_suffix_is_unique_per_call() {
-        let a = mirror_suffix();
-        let b = mirror_suffix();
-        assert_ne!(a, b);
-        assert!(a.starts_with(&format!("{}-", std::process::id())));
-    }
-
-    #[test]
-    fn mirror_file_concurrent_calls_in_one_process_all_succeed() {
-        let tmp = TempDir::new().unwrap();
-        let dst = tmp.path().join("bin").join("keitora.exe");
-        let srcs: Vec<_> = (0..8)
-            .map(|i| {
-                let p = tmp.path().join(format!("src{i}.exe"));
-                std::fs::write(&p, format!("V{i}")).unwrap();
-                p
-            })
-            .collect();
-        std::thread::scope(|s| {
-            for src in &srcs {
-                let dst = &dst;
-                s.spawn(move || mirror_file(src, dst).unwrap());
-            }
-        });
-        let body = std::fs::read_to_string(&dst).unwrap();
-        assert!(body.starts_with('V'));
-        let names: Vec<_> = std::fs::read_dir(dst.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("keitora.exe")]);
     }
 
     #[test]
@@ -7192,14 +5166,15 @@ idle_shutdown_secs = 60
 
     #[test]
     fn resolve_keitora_path_prefers_project_then_user_and_expands_tilde() {
+        let roots = crate::TempRoots::new();
         let mut user = UserConfig::default();
         // Nothing configured anywhere → no override (caller falls back to PATH).
-        assert_eq!(resolve_keitora_path(None, &user), None);
+        assert_eq!(resolve_keitora_path(None, &user, &roots), None);
 
         // User-level only.
         user.cli.path = Some("/user/bin/keitora".to_string());
         assert_eq!(
-            resolve_keitora_path(None, &user).as_deref(),
+            resolve_keitora_path(None, &user, &roots).as_deref(),
             Some("/user/bin/keitora")
         );
 
@@ -7207,15 +5182,15 @@ idle_shutdown_secs = 60
         let mut pc = ProjectConfig::scaffold(Path::new("/tmp/acme"));
         pc.cli.path = Some("/project/bin/keitora".to_string());
         assert_eq!(
-            resolve_keitora_path(Some(&pc), &user).as_deref(),
+            resolve_keitora_path(Some(&pc), &user, &roots).as_deref(),
             Some("/project/bin/keitora")
         );
 
-        // `~` is expanded to the home directory.
+        // `~` is expanded to the roots' user profile.
         pc.cli.path = Some("~/bin/keitora".to_string());
-        let home = dirs::home_dir().unwrap();
+        let home = roots.user_profile();
         assert_eq!(
-            resolve_keitora_path(Some(&pc), &user).as_deref(),
+            resolve_keitora_path(Some(&pc), &user, &roots).as_deref(),
             Some(home.join("bin/keitora").to_string_lossy().as_ref())
         );
     }
@@ -7263,53 +5238,12 @@ idle_shutdown_secs = 60
 
     // --- Tilde / absolute / default worktree path resolution ---
 
-    #[test]
-    fn expand_tilde_handles_tilde_absolute_and_relative() {
-        let home = dirs::home_dir().expect("home dir available in test env");
-
-        // Bare `~` → home.
-        assert_eq!(expand_tilde("~"), home);
-        // `~/x` → home/x (prefix is home; the literal `~` is gone).
-        let tx = expand_tilde("~/x");
-        assert_eq!(tx, home.join("x"));
-        assert!(tx.starts_with(&home));
-        // Absolute → verbatim.
-        assert_eq!(expand_tilde("/abs"), PathBuf::from("/abs"));
-        // Relative (no leading tilde) → verbatim.
-        assert_eq!(expand_tilde("rel"), PathBuf::from("rel"));
-        // A `~` not at the start is not expanded.
-        assert_eq!(expand_tilde("a/~/b"), PathBuf::from("a/~/b"));
-        // A sibling of `.keitora` sharing its prefix is an ordinary home path.
-        assert_eq!(
-            expand_tilde("~/.keitora-old/x"),
-            home.join(".keitora-old/x")
-        );
-    }
-
-    #[test]
-    fn keitora_s_own_root_expands_through_keitora_home() {
-        let mut env = crate::test_env::EnvOverride::lock();
-        let keitora_home = env.temp_dir_for(crate::KEITORA_HOME_ENV);
-        assert_eq!(expand_tilde("~/.keitora"), keitora_home);
-        assert_eq!(expand_tilde("~/.keitora/"), keitora_home);
-        assert_eq!(
-            expand_tilde("~/.keitora/proj/shared/tasks.db"),
-            keitora_home.join("proj/shared/tasks.db")
-        );
-        if cfg!(windows) {
-            assert_eq!(
-                expand_tilde(r"~/.keitora\proj\tasks.db"),
-                keitora_home.join(r"proj\tasks.db"),
-                "a backslash after the root is a separator too"
-            );
-        }
-    }
-
     /// Build a `ProjectConfig` with an explicit `worktrees_dir` for resolution tests.
     fn pc_with_worktrees_dir(root: &Path, name: &str, dir: Option<&str>) -> ProjectConfig {
         ProjectConfig {
             root: root.to_path_buf(),
             effective_worktrees: None,
+            roots: None,
             project: ProjectMeta {
                 name: name.to_string(),
                 worktrees_dir: dir.map(str::to_string),
@@ -7334,32 +5268,151 @@ idle_shutdown_secs = 60
 
     #[test]
     fn worktrees_root_resolves_tilde_absolute_default_and_relative() {
-        let mut env = crate::test_env::EnvOverride::lock();
-        let keitora_home = env.temp_dir_for(crate::KEITORA_HOME_ENV);
+        let roots = TempRoots::new();
+        let keitora_home = roots.keitora_home();
         let root = PathBuf::from("/Users/x/code/keitora");
+        let pc = |name: &str, dir: Option<&str>| {
+            pc_with_worktrees_dir(&root, name, dir).with_roots(&roots)
+        };
 
-        // Some("~/.keitora/foo") → under Keitora's home (`$KEITORA_HOME` here).
-        let tilde =
-            pc_with_worktrees_dir(&root, "keitora", Some("~/.keitora/foo")).worktrees_root();
+        // Some("~/.keitora/foo") → under the roots' Keitora home.
+        let tilde = pc("keitora", Some("~/.keitora/foo")).worktrees_root();
         assert_eq!(tilde, keitora_home.join("foo"));
 
         // Some("/tmp/abs") → used verbatim (absolute replaces root).
-        let abs = pc_with_worktrees_dir(&root, "keitora", Some("/tmp/abs")).worktrees_root();
+        let abs = pc("keitora", Some("/tmp/abs")).worktrees_root();
         assert_eq!(abs, PathBuf::from("/tmp/abs"));
 
         // None → ~/.keitora/<project name>.
-        let dflt = pc_with_worktrees_dir(&root, "myproj", None).worktrees_root();
+        let dflt = pc("myproj", None).worktrees_root();
         assert_eq!(dflt, keitora_home.join("myproj"));
 
         // Some("../rel") → joined under root, normalized (existing behavior).
-        let rel = pc_with_worktrees_dir(&root, "keitora", Some("../rel")).worktrees_root();
+        let rel = pc("keitora", Some("../rel")).worktrees_root();
         assert_eq!(rel, PathBuf::from("/Users/x/code/rel"));
+    }
+
+    /// Every path a file-less project resolves to by default: its worktrees folder, task DB
+    /// and GitHub sidecar.
+    fn fileless_paths(pc: &ProjectConfig) -> [PathBuf; 3] {
+        [
+            pc.worktrees_root(),
+            pc.tasks.db_path.clone(),
+            pc.resolve_sidecar_path()
+                .expect("a stamped config has a sidecar"),
+        ]
+    }
+
+    #[test]
+    fn explicit_roots_ignore_the_environment() {
+        let mut env = EnvOverride::lock();
+        // Every variable that once moved these paths points somewhere else.
+        let elsewhere: Vec<PathBuf> = [
+            crate::KEITORA_HOME_ENV,
+            CONFIG_HOME_ENV,
+            "HOME",
+            "USERPROFILE",
+        ]
+        .into_iter()
+        .map(|var| env.temp_dir_for(var))
+        .collect();
+        let roots = TempRoots::new();
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let pc = effective_config(&ProjectRef::new(root), &roots).unwrap();
+        for path in fileless_paths(&pc) {
+            assert!(
+                path.starts_with(roots.dir()),
+                "{} is outside the roots",
+                path.display()
+            );
+            for dir in &elsewhere {
+                assert!(!path.starts_with(dir), "{} follows the env", path.display());
+            }
+        }
+        assert_eq!(pc.worktrees_root(), roots.keitora_home().join("proj"));
+        assert_eq!(
+            pc.tasks.db_path,
+            roots.keitora_home().join("proj/shared/tasks.db")
+        );
+    }
+
+    #[test]
+    fn a_home_only_run_never_reaches_the_real_profile() {
+        // The roots a run given only a home root builds: one folder, three subfolders.
+        let tmp = TempDir::new().unwrap();
+        let home_root = tmp.path().join("root");
+        let roots = PathRoots::new(
+            home_root.join("home"),
+            home_root.join("config"),
+            home_root.join("user"),
+        );
+        let project = tmp.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let pc = effective_config(&ProjectRef::new(project), &roots).unwrap();
+        for path in fileless_paths(&pc) {
+            assert!(path.starts_with(&home_root), "{}", path.display());
+            for live in crate::live_homes() {
+                assert!(
+                    !path.starts_with(&live),
+                    "{} is under {}",
+                    path.display(),
+                    live.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unstamped_config_leaves_a_tilde_path_alone() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("proj");
+        let pc = ProjectConfig::scaffold(&root);
+        assert!(pc.roots.is_none());
+        // No roots: `~` is not expanded (it joins the root as written), and the default
+        // sidecar has no folder to live in.
+        let wt = pc.worktrees_root();
+        assert!(
+            wt.to_string_lossy().contains('~'),
+            "a tilde path stays as written: {}",
+            wt.display()
+        );
+        assert!(wt.starts_with(strip_extended_prefix(normalize(&root))));
+        assert_eq!(pc.resolve_sidecar_path(), None);
+    }
+
+    #[test]
+    fn load_raw_expands_nothing_and_load_stamps_roots() {
+        let roots = TempRoots::new();
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("keitora.toml"),
+            toml_with("proj", Some("~/.keitora/proj"), "~/.keitora/proj/tasks.db"),
+        )
+        .unwrap();
+
+        let raw = ProjectConfig::load_raw(&root).unwrap();
+        assert!(raw.roots.is_none());
+        assert_eq!(raw.tasks.db_path, PathBuf::from("~/.keitora/proj/tasks.db"));
+
+        let loaded = ProjectConfig::load(&root, &roots).unwrap();
+        assert_eq!(loaded.roots.as_ref(), Some(&*roots));
+        assert_eq!(
+            loaded.tasks.db_path,
+            roots.keitora_home().join("proj/tasks.db")
+        );
+        assert_eq!(loaded.worktrees_root(), roots.keitora_home().join("proj"));
     }
 
     #[test]
     fn scaffold_round_trips_to_expanded_absolute_paths() {
-        let mut env = crate::test_env::EnvOverride::lock();
-        let keitora_home = env.temp_dir_for(crate::KEITORA_HOME_ENV);
+        let roots = crate::TempRoots::new();
+        let keitora_home = roots.keitora_home();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap().join("acme");
         std::fs::create_dir_all(&root).unwrap();
@@ -7371,7 +5424,7 @@ idle_shutdown_secs = 60
         // Re-parse from disk: db_path and worktrees_root resolve to the expanded
         // absolute paths under Keitora's home (the on-disk DB doesn't exist, so the
         // joined path is kept rather than canonicalized).
-        let loaded = ProjectConfig::load(&root).unwrap();
+        let loaded = ProjectConfig::load(&root, &roots).unwrap();
         assert_eq!(
             loaded.tasks.db_path,
             keitora_home.join("acme/shared/tasks.db")
@@ -7381,6 +5434,7 @@ idle_shutdown_secs = 60
 
     #[test]
     fn existing_relative_worktrees_dir_still_resolves_under_root() {
+        let roots = crate::TempRoots::new();
         // Regression: a committed toml with the repo's own legacy
         // `worktrees_dir = "../keitora-worktrees"` must keep resolving against root
         // (the repo's own config must be unaffected by the new default).
@@ -7389,7 +5443,7 @@ idle_shutdown_secs = 60
         let project = root.join("keitora");
         write_project(&project, "keitora", &["keitora"], "../keitora-worktrees");
 
-        let cfg = ProjectConfig::load(&project).unwrap();
+        let cfg = ProjectConfig::load(&project, &roots).unwrap();
         assert_eq!(
             cfg.worktrees_root(),
             // worktrees_root strips the Windows `\\?\` prefix; mirror that in the
@@ -7400,6 +5454,7 @@ idle_shutdown_secs = 60
 
     #[test]
     fn legacy_pathless_entries_resolve_under_worktrees_dir() {
+        let roots = crate::TempRoots::new();
         // A committed config whose entries are bare names (path: None) + a
         // `worktrees_dir` resolves each non-main name under the worktrees root,
         // exactly as the legacy reconstruction did. Mirrors the keitora-repo case.
@@ -7413,7 +5468,7 @@ idle_shutdown_secs = 60
             "../keitora-worktrees",
         );
 
-        let cfg = ProjectConfig::load(&project).unwrap();
+        let cfg = ProjectConfig::load(&project, &roots).unwrap();
         // Entries deserialized from bare strings → path: None.
         assert_eq!(
             cfg.tasks.worktrees,
@@ -7446,7 +5501,7 @@ idle_shutdown_secs = 60
 
     #[test]
     fn fileless_project_resolves_scattered_worktree_paths_as_available() {
-        let _env = crate::test_env::EnvOverride::isolated();
+        let roots = TempRoots::new();
         // The path-resolution bug, as a regression test. A file-less project (no
         // `worktrees_dir`, so the legacy reconstruction would point at
         // `~/.keitora/<name>/<wt>`) whose worktrees live at SCATTERED, non-default
@@ -7486,7 +5541,7 @@ idle_shutdown_secs = 60
         // A file-less project config (scaffold defaults: NO `worktrees_dir`, so the
         // legacy fallback would point at `~/.keitora/proj/<name>`). The worktree
         // entries carry their real, scattered paths.
-        let mut pc = ProjectConfig::scaffold(&root);
+        let mut pc = ProjectConfig::scaffold(&root).with_roots(&roots);
         pc.root = canonicalize_root(&root);
         pc.effective_worktrees = Some(vec![
             WorktreeEntry::name_only("proj"), // main → root
@@ -7497,7 +5552,7 @@ idle_shutdown_secs = 60
         // worktree_path returns the STORED scattered paths, not ~/.keitora/...
         assert_eq!(pc.worktree_path("delta"), delta);
         assert_eq!(pc.worktree_path("gamma"), gamma);
-        let home_keitora = expand_tilde("~/.keitora");
+        let home_keitora = roots.expand_tilde("~/.keitora");
         assert!(
             !pc.worktree_path("delta").starts_with(&home_keitora),
             "must NOT reconstruct under ~/.keitora"
@@ -7505,7 +5560,9 @@ idle_shutdown_secs = 60
 
         // resolved_worktrees() classifies them Available at the stored paths.
         let shim = Config::from_project(pc);
-        let resolved = shim.resolved_worktrees().unwrap();
+        let resolved = shim
+            .resolved_worktrees_with(&UserConfig::default())
+            .unwrap();
         let by_name = |n: &str| resolved.iter().find(|w| w.name == n).unwrap();
         assert_eq!(by_name("delta").path, delta);
         assert_eq!(by_name("delta").status, WorktreeStatus::Available);
@@ -7518,8 +5575,7 @@ idle_shutdown_secs = 60
 
     #[test]
     fn registry_match_resolves_cwd_inside_scattered_worktree_path() {
-        let mut env = crate::test_env::EnvOverride::lock();
-        env.temp_dir_for(crate::KEITORA_HOME_ENV);
+        let roots = crate::TempRoots::new();
         // Fix 1: a file-less project (no committed keitora.toml, so no
         // `worktrees_dir` to reconstruct from) whose registry worktree entry
         // carries an explicit, SCATTERED path that is a sibling of the project
@@ -7554,7 +5610,7 @@ idle_shutdown_secs = 60
 
         // Register the file-less project and pin the worktree list (registry
         // authority) with the explicit scattered path.
-        let reg_path = base.join("user_config/keitora/keitora.toml");
+        let reg_path = roots.registry_path();
         let mut reg = UserConfig::default();
         reg.register("proj", root.clone());
         reg.projects.get_mut("proj").unwrap().worktrees = Some(vec![
@@ -7565,14 +5621,14 @@ idle_shutdown_secs = 60
 
         // Sanity: the legacy reconstruction does NOT contain the scattered cwd,
         // so resolution succeeds only because the stored path is honored.
-        let cfg = effective_config(reg.projects.get("proj").unwrap()).unwrap();
+        let cfg = effective_config(reg.projects.get("proj").unwrap(), &roots).unwrap();
         assert!(
             !cfg.worktrees_root().join("delta").starts_with(&delta),
             "the worktrees_dir reconstruction must not point at the scattered path"
         );
 
         // Resolving with cwd inside the scattered worktree returns the project.
-        let resolved = resolve_in(&reg_path, &delta).unwrap();
+        let resolved = resolve_in(&roots, None, &delta).unwrap();
         assert_eq!(resolved.project.name, "proj");
         assert_eq!(resolved.root, strip_extended_prefix(root.clone()));
     }
@@ -7733,14 +5789,10 @@ owner = "acme-corp"
     /// dir at `keitora/sidecars/<project-name>.db`.
     #[test]
     fn resolve_sidecar_path_default_uses_registry_dir() {
-        let mut env = EnvOverride::lock();
-        let tmp = TempDir::new().unwrap();
-        // Redirect KEITORA_CONFIG_HOME so the test is hermetic.
-        env.set(CONFIG_HOME_ENV, tmp.path());
-
+        let roots = TempRoots::new();
         let tmp2 = TempDir::new().unwrap();
         let root = tmp2.path().canonicalize().unwrap();
-        let mut pc = ProjectConfig::scaffold(&root);
+        let mut pc = ProjectConfig::scaffold(&root).with_roots(&roots);
         pc.project.name = "my-project".to_string();
         // No explicit sidecar_path.
         pc.tasks.github = Some(GitHubTaskConfig::default());
@@ -7748,7 +5800,8 @@ owner = "acme-corp"
         let path = pc.resolve_sidecar_path().unwrap();
         assert_eq!(
             path,
-            tmp.path()
+            roots
+                .config_home()
                 .join("keitora")
                 .join("sidecars")
                 .join("my-project.db")
@@ -7759,25 +5812,16 @@ owner = "acme-corp"
     /// returns the default path (falling through to the registry dir branch).
     #[test]
     fn resolve_sidecar_path_works_without_github_section() {
-        let mut env = EnvOverride::lock();
-        let tmp = TempDir::new().unwrap();
-        env.set(CONFIG_HOME_ENV, tmp.path());
-
+        let roots = TempRoots::new();
         let tmp2 = TempDir::new().unwrap();
         let root = tmp2.path().canonicalize().unwrap();
-        let mut pc = ProjectConfig::scaffold(&root);
+        let mut pc = ProjectConfig::scaffold(&root).with_roots(&roots);
         pc.project.name = "no-github".to_string();
         // github field is None (default for scaffold).
         assert!(pc.tasks.github.is_none());
 
         let path = pc.resolve_sidecar_path().unwrap();
-        assert_eq!(
-            path,
-            tmp.path()
-                .join("keitora")
-                .join("sidecars")
-                .join("no-github.db")
-        );
+        assert_eq!(path, roots.sidecars_dir().join("no-github.db"));
     }
 
     // --- WorktreeEntry serde ---
@@ -8458,6 +6502,7 @@ owner = "acme-corp"
 
     #[test]
     fn antigravity_dispatch_override_flows_through_effective_config() {
+        let roots = crate::TempRoots::new();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(&root).unwrap();
@@ -8470,7 +6515,10 @@ owner = "acme-corp"
 
         let mut pref = ProjectRef::new(root.clone());
         assert_eq!(
-            effective_config(&pref).unwrap().dispatch.antigravity_steps,
+            effective_config(&pref, &roots)
+                .unwrap()
+                .dispatch
+                .antigravity_steps,
             vec!["/committed".to_string()]
         );
 
@@ -8480,7 +6528,10 @@ owner = "acme-corp"
         }
         .apply_to(&mut pref);
         assert_eq!(
-            effective_config(&pref).unwrap().dispatch.antigravity_steps,
+            effective_config(&pref, &roots)
+                .unwrap()
+                .dispatch
+                .antigravity_steps,
             vec!["s".to_string()]
         );
 

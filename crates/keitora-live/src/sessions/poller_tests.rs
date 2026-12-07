@@ -176,7 +176,15 @@ fn a_moved_generation_stops_a_seen_wait_and_a_watch_within_a_poll() {
     };
     let bumped = bump(generation.clone());
     let started = Instant::now();
-    let seen = wait_seen(&*host, Some(&mut waiter), &pane, exe, SEEN_CAP, &still);
+    let seen = wait_seen(
+        host.rules().flavor(),
+        &*host,
+        Some(&mut waiter),
+        &pane,
+        exe,
+        SEEN_CAP,
+        &still,
+    );
     bumped.join().unwrap();
     assert_eq!(seen, Seen::Stopped);
     assert!(started.elapsed() < SEEN_CAP / 2, "{:?}", started.elapsed());
@@ -279,7 +287,6 @@ fn dropping_a_waiter_mid_wait_does_not_stall_the_others() {
 
 // ---- two lanes at once on the fake host's per-lane controls ----------------------------
 
-#[cfg(any(windows, target_os = "macos"))]
 mod lanes {
     use super::super::tests::{
         flags, lane_folder, outcome, resumable, resume_on_thread, test_home, P, POLL, W, WAIT,

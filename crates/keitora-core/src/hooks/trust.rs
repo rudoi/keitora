@@ -89,7 +89,7 @@ pub fn merge_trusted_workspace(
 
 /// `<home>/.gemini/antigravity-cli/settings.json`.
 pub fn settings_file(home: &Path) -> PathBuf {
-    keitora_tasks::agy_state_dir(home).join("settings.json")
+    crate::run::tools::agy_state_dir(home).join("settings.json")
 }
 
 /// [`merge_trusted_workspace`] for several worktrees at once: `Updated` when any

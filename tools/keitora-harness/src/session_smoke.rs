@@ -55,7 +55,7 @@ use keitora_app::harness::focus::probe::{
     at_prompt, has_row, show_lane, shown, shows_at_prompt, wait_for, Wake,
 };
 use keitora_app::harness::focus::FocusShell;
-use keitora_app::harness::rail::RailView;
+use keitora_app::harness::model::AppModel;
 use keitora_app::harness::stamps::stamp;
 use keitora_core::run::RunSettings;
 use keitora_live::LiveHost;
@@ -518,10 +518,10 @@ impl Scenario for SessionSmoke {
 
     fn start(&self, ctx: ScenarioCtx, cx: &mut App) {
         let place = self.place.borrow_mut().take();
-        let rail = ctx.rail.clone();
+        let model = ctx.model.clone();
         match run_parts(ctx, place, self.lane.clone(), self.out.clone()) {
             Some((shell, run)) => {
-                RailView::when_loaded(&rail, cx, move |cx| start(shell, run, cx));
+                AppModel::when_loaded(&model, cx, move |cx| start(shell, run, cx));
             }
             None => {
                 eprintln!(
@@ -1129,6 +1129,8 @@ fn rail_row(
     shell.read_with(cx, |s, cx| {
         s.rail()
             .read(cx)
+            .model()
+            .read(cx)
             .store()
             .snap
             .overview
@@ -1633,6 +1635,7 @@ mod tests {
             pane_vars: Vec::new(),
             herdr_home: th.herdr_home(),
             herdr_pin: None,
+            login_tools: None,
         };
         let place = SmokePlace::on(th.root(), &lanes, &[]).unwrap();
         assert_eq!(place.root(), th.root());

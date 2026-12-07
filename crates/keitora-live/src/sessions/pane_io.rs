@@ -131,7 +131,7 @@ impl HostParts {
 }
 
 /// The per-CLI program a worktree on `cli` runs from `bin`: `<binary>.exe`, on Unix `<binary>`.
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 pub(crate) fn cli_exe(bin: &Path, cli: CliKind) -> std::path::PathBuf {
     bin.join(format!(
         "{}{}",
@@ -150,12 +150,8 @@ fn is_shell_image(image: &str) -> bool {
 /// The pids of `procs` that may be the pane's agent, in order, once each: on Windows the
 /// foreground pids less the pane's shell. On Unix the agent takes the shell's place (`exec`),
 /// keeping its pid, so the shell's pid counts too once its image is known not to be a shell;
-/// a foreground pid whose image is a shell never counts.
-pub(crate) fn candidate_pids(io: &dyn PaneIo, procs: &PaneProcesses) -> Vec<u32> {
-    candidate_pids_in(Flavor::host(), io, procs)
-}
-
-fn candidate_pids_in(flavor: Flavor, io: &dyn PaneIo, procs: &PaneProcesses) -> Vec<u32> {
+/// a foreground pid whose image is a shell never counts. Which applies is `flavor`'s rules.
+pub(crate) fn candidate_pids(flavor: Flavor, io: &dyn PaneIo, procs: &PaneProcesses) -> Vec<u32> {
     let shell = procs.shell_pid;
     if flavor == Flavor::Windows {
         return procs
@@ -181,11 +177,11 @@ fn candidate_pids_in(flavor: Flavor, io: &dyn PaneIo, procs: &PaneProcesses) -> 
 }
 
 /// Whether one of `procs`' processes that may be the agent runs `exe` (canonical paths
-/// compared).
-fn names_image(io: &dyn PaneIo, procs: &PaneProcesses, exe: &Path) -> bool {
-    let pids = match Flavor::host() {
+/// compared), by `flavor`'s rules.
+fn names_image(flavor: Flavor, io: &dyn PaneIo, procs: &PaneProcesses, exe: &Path) -> bool {
+    let pids = match flavor {
         Flavor::Windows => procs.pids.clone(),
-        Flavor::Unix => candidate_pids(io, procs),
+        Flavor::Unix => candidate_pids(flavor, io, procs),
     };
     pids.iter().any(|&pid| {
         io.image_of(pid)
@@ -206,18 +202,19 @@ fn names_image(io: &dyn PaneIo, procs: &PaneProcesses, exe: &Path) -> bool {
 ///   build can vet, so the name is the rule; a shell, an interpreter (`node.exe` running a
 ///   script) or any other program is not the agent.
 ///
-/// An empty list or a failed lookup is `false`.
+/// An empty list or a failed lookup is `false`. Judged by `flavor`'s rules.
 pub(crate) fn runs_agent_cli(
+    flavor: Flavor,
     io: &dyn PaneIo,
     procs: &PaneProcesses,
     cli: CliKind,
     via_shim: bool,
 ) -> bool {
     if via_shim {
-        return runs_besides_shell(io, procs);
+        return runs_besides_shell(flavor, io, procs);
     }
     let binary = cli.spec().binary;
-    candidate_pids(io, procs).iter().any(|&pid| {
+    candidate_pids(flavor, io, procs).iter().any(|&pid| {
         io.image_of(pid)
             .is_some_and(|i| image_is_binary(&i.image, binary))
     })
@@ -296,21 +293,21 @@ fn is_script_or_renamed(_: &Path) -> bool {
 
 /// Whether one of `procs`' processes may be the agent ([`candidate_pids`]). With no shell pid
 /// none can be told from the shell: `false`.
-fn runs_besides_shell(io: &dyn PaneIo, procs: &PaneProcesses) -> bool {
-    procs.shell_pid.is_some() && !candidate_pids(io, procs).is_empty()
+fn runs_besides_shell(flavor: Flavor, io: &dyn PaneIo, procs: &PaneProcesses) -> bool {
+    procs.shell_pid.is_some() && !candidate_pids(flavor, io, procs).is_empty()
 }
 
 /// What `pane`'s process list says of `exe`, from one fetch of the list. An `.exe` runs as
 /// itself, so its image must be among the processes. A batch shim never runs as itself (a
 /// `cmd.exe` runs the batch, which starts the CLI under some interpreter), so it counts as
 /// running once any process other than the pane's shell runs: a weaker check, which can't
-/// tell the agent from another program the shell started.
-fn seen(io: &dyn PaneIo, pane: &HostPane, exe: &Path) -> Seen {
+/// tell the agent from another program the shell started. Judged by `flavor`'s rules.
+fn seen(flavor: Flavor, io: &dyn PaneIo, pane: &HostPane, exe: &Path) -> Seen {
     match io.processes(pane) {
         Err(_) => Seen::NoPids,
         Ok(p) if p.pids.is_empty() => Seen::NoPids,
-        Ok(p) if is_shim(exe) && runs_besides_shell(io, &p) => Seen::Runs,
-        Ok(p) if names_image(io, &p, exe) => Seen::Runs,
+        Ok(p) if is_shim(exe) && runs_besides_shell(flavor, io, &p) => Seen::Runs,
+        Ok(p) if names_image(flavor, io, &p, exe) => Seen::Runs,
         Ok(_) => Seen::Others,
     }
 }
@@ -546,7 +543,7 @@ impl PanePoller {
     }
 
     /// Waiters registered so far.
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn watched(&self) -> u64 {
         self.watched.load(Ordering::SeqCst)
     }
@@ -631,8 +628,9 @@ impl Drop for Waiter {
 /// list that can't be read is unknown, and the process list is read as without one; with
 /// no fresh list by the cap, the last look is the process list's alone. Without a waiter
 /// the looks are [`SEEN_POLL`] apart. Before each look `still()` must hold, else
-/// [`Seen::Stopped`].
+/// [`Seen::Stopped`]. Processes are judged by `flavor`'s rules.
 pub(crate) fn wait_seen(
+    flavor: Flavor,
     io: &dyn PaneIo,
     mut waiter: Option<&mut Waiter>,
     pane: &HostPane,
@@ -650,7 +648,7 @@ pub(crate) fn wait_seen(
         if listed == Some(Listed::Gone) {
             return Seen::Gone;
         }
-        let last = seen(io, pane, exe);
+        let last = seen(flavor, io, pane, exe);
         if last == Seen::Runs || Instant::now() >= until {
             return last;
         }
@@ -660,9 +658,15 @@ pub(crate) fn wait_seen(
     }
 }
 
-/// Whether `pane` is seen running `exe` within `cap`.
-pub(crate) fn wait_runs(io: &dyn PaneIo, pane: &HostPane, exe: &Path, cap: Duration) -> bool {
-    wait_seen(io, None, pane, exe, cap, &|| true) == Seen::Runs
+/// Whether `pane` is seen running `exe` within `cap`, by `flavor`'s rules.
+pub(crate) fn wait_runs(
+    flavor: Flavor,
+    io: &dyn PaneIo,
+    pane: &HostPane,
+    exe: &Path,
+    cap: Duration,
+) -> bool {
+    wait_seen(flavor, io, None, pane, exe, cap, &|| true) == Seen::Runs
 }
 
 /// Whether `waiter`'s pane leaves the server's pane list within `window`, read on each
@@ -834,8 +838,9 @@ impl SessionPanes {
             return false;
         };
         let io = self.sessions.io();
-        io.processes(&b.pane())
-            .is_ok_and(|procs| runs_agent_cli(&*io, &procs, cli, b.via_shim))
+        io.processes(&b.pane()).is_ok_and(|procs| {
+            runs_agent_cli(self.sessions.flavor(), &*io, &procs, cli, b.via_shim)
+        })
     }
 
     /// `key`'s live binding when its pane may take a line now, or why not: none runs, its
@@ -1048,43 +1053,41 @@ mod tests {
 
     #[test]
     fn the_shell_itself_and_an_empty_list_are_no_agent() {
-        let io = FakeHost::default();
-        io.images
-            .lock()
-            .unwrap()
-            .insert(7, r"C:\Users\x\.local\bin\codex.exe".into());
-        let shell_only = PaneProcesses {
-            shell_pid: Some(7),
-            pids: vec![7],
-        };
+        let shell_only = procs(Some(7), &[7]);
+        // On Windows the shell's own pid is never the agent, whatever it runs.
+        let io = host_of(&[(7, r"C:\Users\x\.local\bin\codex.exe")]);
+        assert!(!runs_agent_cli(
+            Flavor::Windows,
+            &io,
+            &shell_only,
+            CliKind::Codex,
+            false
+        ));
         // On Unix a shell's pid that runs the agent's program is the agent
-        // (`an_agent_that_took_its_panes_shells_place_is_seen`).
-        // Windows only: there the shell's own pid is never the agent.
-        #[cfg(windows)]
-        assert!(!runs_agent_cli(&io, &shell_only, CliKind::Codex, false));
-        #[cfg(unix)]
-        {
-            let io = host_of(&[(7, "/bin/zsh")]);
-            assert!(!runs_agent_cli(&io, &shell_only, CliKind::Codex, false));
-            assert!(!runs_agent_cli(&io, &shell_only, CliKind::Codex, true));
+        // (`an_agent_that_took_its_panes_shells_place_is_seen`); one still running the shell
+        // is not, nor is a shim with nothing besides it.
+        let shell = host_of(&[(7, "/bin/zsh")]);
+        for via_shim in [false, true] {
+            assert!(!runs_agent_cli(
+                Flavor::Unix,
+                &shell,
+                &shell_only,
+                CliKind::Codex,
+                via_shim
+            ));
         }
-        let empty = PaneProcesses {
-            shell_pid: Some(1),
-            pids: vec![],
-        };
-        assert!(!runs_agent_cli(&io, &empty, CliKind::Codex, false));
-        let agent = PaneProcesses {
-            shell_pid: Some(1),
-            pids: vec![7],
-        };
-        assert!(runs_agent_cli(&io, &agent, CliKind::Codex, false));
-        assert!(
-            !runs_agent_cli(&io, &agent, CliKind::Claude, false),
-            "another CLI's"
-        );
+        for flavor in [Flavor::Windows, Flavor::Unix] {
+            let empty = procs(Some(1), &[]);
+            assert!(!runs_agent_cli(flavor, &io, &empty, CliKind::Codex, false));
+            let agent = procs(Some(1), &[7]);
+            assert!(runs_agent_cli(flavor, &io, &agent, CliKind::Codex, false));
+            assert!(
+                !runs_agent_cli(flavor, &io, &agent, CliKind::Claude, false),
+                "another CLI's"
+            );
+        }
     }
 
-    /// A host whose processes are `images`, by pid.
     fn host_of(images: &[(u32, &str)]) -> FakeHost {
         let io = FakeHost::default();
         for (pid, image) in images {
@@ -1103,7 +1106,7 @@ mod tests {
     #[test]
     fn on_unix_the_shells_pid_is_the_agent_once_it_took_the_shells_place() {
         let all = |images: &[(u32, &str)], p: &PaneProcesses| {
-            candidate_pids_in(Flavor::Unix, &host_of(images), p)
+            candidate_pids(Flavor::Unix, &host_of(images), p)
         };
         let claude = (7, "/Users/me/bin/claude");
         assert_eq!(all(&[claude], &procs(Some(7), &[7])), [7]);
@@ -1135,7 +1138,7 @@ mod tests {
     #[test]
     fn on_windows_the_shells_pid_is_never_the_agent() {
         let io = host_of(&[(7, r"C:\x\claude.exe"), (8, r"C:\x\cmd.exe")]);
-        let of = |p: &PaneProcesses| candidate_pids_in(Flavor::Windows, &io, p);
+        let of = |p: &PaneProcesses| candidate_pids(Flavor::Windows, &io, p);
         assert!(of(&procs(Some(7), &[7])).is_empty());
         assert_eq!(of(&procs(Some(7), &[7, 8, 9])), [8, 9]);
         assert_eq!(of(&procs(None, &[7])), [7]);
@@ -1148,22 +1151,51 @@ mod tests {
         use crate::sessions::fake::Procs;
         let io = host_of(&[(7, "/Users/me/bin/claude")]);
         let p = procs(Some(7), &[7]);
-        assert!(runs_agent_cli(&io, &p, CliKind::Claude, false));
-        assert!(!runs_agent_cli(&io, &p, CliKind::Codex, false));
+        assert!(runs_agent_cli(
+            io.rules().flavor(),
+            &io,
+            &p,
+            CliKind::Claude,
+            false
+        ));
+        assert!(!runs_agent_cli(
+            io.rules().flavor(),
+            &io,
+            &p,
+            CliKind::Codex,
+            false
+        ));
         io.start().unwrap();
         let pane = io.create(Path::new("/t/wt"), &[], None).unwrap();
         *io.procs.lock().unwrap() = Procs::Fixed(Ok(p));
         let exe = Path::new("/Users/me/bin/claude");
-        assert_eq!(seen(&io, &pane, exe), Seen::Runs);
+        assert_eq!(seen(io.rules().flavor(), &io, &pane, exe), Seen::Runs);
         io.images.lock().unwrap().insert(7, "/bin/zsh".into());
-        assert_eq!(seen(&io, &pane, exe), Seen::Others, "still the shell");
+        assert_eq!(
+            seen(io.rules().flavor(), &io, &pane, exe),
+            Seen::Others,
+            "still the shell"
+        );
         // A script runs as its interpreter: only a launch through one counts it.
         let io = host_of(&[(7, "/opt/homebrew/bin/node")]);
         let p = procs(Some(7), &[7]);
-        assert!(runs_agent_cli(&io, &p, CliKind::Codex, true));
-        assert!(!runs_agent_cli(&io, &p, CliKind::Codex, false));
+        assert!(runs_agent_cli(
+            io.rules().flavor(),
+            &io,
+            &p,
+            CliKind::Codex,
+            true
+        ));
+        assert!(!runs_agent_cli(
+            io.rules().flavor(),
+            &io,
+            &p,
+            CliKind::Codex,
+            false
+        ));
         let io = host_of(&[(7, "/bin/zsh")]);
         assert!(!runs_agent_cli(
+            io.rules().flavor(),
             &io,
             &procs(Some(7), &[7]),
             CliKind::Codex,
@@ -1223,12 +1255,24 @@ mod tests {
             shell_pid: Some(1),
             pids: vec![1, 7],
         };
-        assert!(runs_agent_cli(&io, &node, CliKind::Claude, true));
-        assert!(!runs_agent_cli(&io, &node, CliKind::Claude, false));
+        assert!(runs_agent_cli(
+            io.rules().flavor(),
+            &io,
+            &node,
+            CliKind::Claude,
+            true
+        ));
+        assert!(!runs_agent_cli(
+            io.rules().flavor(),
+            &io,
+            &node,
+            CliKind::Claude,
+            false
+        ));
         for (shell_pid, pids) in [(Some(1), vec![1]), (Some(1), vec![]), (None, vec![7])] {
             let procs = PaneProcesses { shell_pid, pids };
             assert!(
-                !runs_agent_cli(&io, &procs, CliKind::Claude, true),
+                !runs_agent_cli(io.rules().flavor(), &io, &procs, CliKind::Claude, true),
                 "{procs:?}"
             );
         }

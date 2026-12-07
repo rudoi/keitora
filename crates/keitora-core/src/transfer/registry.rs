@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -178,15 +178,13 @@ struct Inner {
     next_id: AtomicU64,
 }
 
-/// Cheap, cloneable handle; every clone of [`TransferRegistry::global`] shares one map.
+/// Cheap, cloneable handle; every clone shares one map.
 #[derive(Clone)]
 pub struct TransferRegistry(Arc<Inner>);
 
 /// `begin` refused: a live transfer is already registered for the worktree.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AlreadyTransferring;
-
-static GLOBAL: OnceLock<TransferRegistry> = OnceLock::new();
 
 impl Default for TransferRegistry {
     fn default() -> Self {
@@ -201,11 +199,6 @@ impl TransferRegistry {
             map: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }))
-    }
-
-    /// The process-wide registry (a clone of the same handle on every call).
-    pub fn global() -> Self {
-        GLOBAL.get_or_init(Self::new).clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, RegistryEntry>> {
@@ -428,7 +421,7 @@ impl TransferRegistry {
     }
 
     /// Sanitize `detail` and append it to the worktree's trail (in-memory only;
-    /// emitters use [`trail`]/[`trail_warn`] which also log).
+    /// emitters use [`TransferRegistry::trail_on`], which also logs).
     #[cfg(test)]
     pub fn push_trail(&self, project: &str, worktree: &str, stage: TrailStage, detail: Value) {
         self.push_trail_at(project, worktree, stage, detail, Instant::now())
@@ -478,7 +471,7 @@ impl TransferRegistry {
     }
 
     /// Sanitize `detail` once, write the log line and push to this registry.
-    /// Production code calls the free [`trail`]/[`trail_warn`] helpers.
+    /// The only way production emitters write the trail.
     pub fn trail_on(
         &self,
         level: log::Level,
@@ -556,18 +549,8 @@ impl Drop for OwnedTransferGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Trail helpers (the only way emitters write the trail)
+// Trail formatting
 // ---------------------------------------------------------------------------
-
-/// Log (info) and record one trail entry on the process-wide registry.
-pub fn trail(project: &str, worktree: &str, stage: TrailStage, detail: Value) {
-    TransferRegistry::global().trail_on(log::Level::Info, project, worktree, stage, detail)
-}
-
-/// Log (warn) and record one trail entry on the process-wide registry.
-pub fn trail_warn(project: &str, worktree: &str, stage: TrailStage, detail: Value) {
-    TransferRegistry::global().trail_on(log::Level::Warn, project, worktree, stage, detail)
-}
 
 /// `transfer: <project>/<worktree> [<stage>] <compact json>` — a trail log message.
 pub(crate) fn format_trail_line(

@@ -133,7 +133,8 @@ pub fn check_hours_are_saved_as_given(make: Make) {
 /// builds.
 ///
 /// `launches:` marks the cases that run, stop or restart through the update flows, which launch
-/// sessions (`#[cfg(windows)]` for a world that runs them only there).
+/// sessions (with the real backend, over `FakeHost` on every OS); give a `#[cfg(..)]` for a
+/// world that can run them only on some.
 #[macro_export]
 macro_rules! agent_updates_contract {
     ($make:expr $(, launches: #[$launch:meta])?) => {

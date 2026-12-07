@@ -46,6 +46,7 @@ mod counters;
 #[cfg(any(test, feature = "screenshot"))]
 mod demo;
 mod deps_ctl;
+mod deps_intents;
 mod dialog;
 mod diff;
 mod drag;
@@ -63,6 +64,7 @@ mod logging;
 mod managed_stop;
 mod marquee;
 mod menu;
+mod model;
 mod motion;
 mod pane_overlay_store;
 mod perf_overlay;

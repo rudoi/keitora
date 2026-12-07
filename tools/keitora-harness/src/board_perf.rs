@@ -44,8 +44,8 @@ use keitora_app::harness::board::drop::{DropGeometry, Rect};
 use keitora_app::harness::board::BoardView;
 use keitora_app::harness::drag::AUTOSCROLL_ZONE;
 use keitora_app::harness::focus::FocusShell;
+use keitora_app::harness::model::AppModel;
 use keitora_app::harness::proc_stats;
-use keitora_app::harness::rail::RailView;
 use keitora_app::harness::startup_phases;
 
 /// Task changes timed.
@@ -90,7 +90,9 @@ impl Scenario for BoardPerfRun {
             ..self.clone()
         };
         let (handle, mock) = (ctx.window, ctx.demo);
-        RailView::when_loaded(&ctx.rail, cx, move |cx| start(handle, shell, mock, run, cx));
+        AppModel::when_loaded(&ctx.model, cx, move |cx| {
+            start(handle, shell, mock, run, cx)
+        });
     }
 }
 

@@ -187,13 +187,14 @@ mod tests {
 
     #[test]
     fn persist_worktree_cli_resolves_by_project_not_active() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let reg = registry_in(tmp.path());
         two_projects(tmp.path()).save_to(&reg).unwrap();
 
         let user = keitora_tasks::UserConfig::load_from(&reg).unwrap();
-        let config_b = resolve_project(&user, "proj-b").unwrap();
+        let config_b = resolve_project(&user, "proj-b", &roots).unwrap();
         persist_worktree_cli_at(
             &reg,
             &config_b,
@@ -232,6 +233,7 @@ mod tests {
 
     #[test]
     fn persist_worktree_cli_unregistered_project_errors_without_writing() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let reg = registry_in(tmp.path());
@@ -243,7 +245,7 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         let mut unsaved = keitora_tasks::UserConfig::default();
         unsaved.register("other-proj", other);
-        let config = resolve_project(&unsaved, "other-proj").unwrap();
+        let config = resolve_project(&unsaved, "other-proj", &roots).unwrap();
 
         let err = persist_worktree_cli_at(
             &reg,
@@ -262,13 +264,14 @@ mod tests {
 
     #[test]
     fn switch_persists_cli_and_clears_target_id() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let reg = registry_in(tmp.path());
         two_projects(tmp.path()).save_to(&reg).unwrap();
 
         let user = keitora_tasks::UserConfig::load_from(&reg).unwrap();
-        let config_b = resolve_project(&user, "proj-b").unwrap();
+        let config_b = resolve_project(&user, "proj-b", &roots).unwrap();
         // On Claude with a session, plus a stale id from an earlier switch.
         persist_worktree_cli_at(
             &reg,
@@ -293,13 +296,14 @@ mod tests {
 
     #[test]
     fn persist_worktree_cli_writes_antigravity_and_keeps_other_ids() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let reg = registry_in(tmp.path());
         two_projects(tmp.path()).save_to(&reg).unwrap();
 
         let user = keitora_tasks::UserConfig::load_from(&reg).unwrap();
-        let config_b = resolve_project(&user, "proj-b").unwrap();
+        let config_b = resolve_project(&user, "proj-b", &roots).unwrap();
         persist_worktree_cli_at(
             &reg,
             &config_b,
@@ -330,9 +334,10 @@ mod tests {
     /// `proj-b` with a registry list of its own: `alpha` on Claude with a session, and
     /// `beta` on Codex with a thread.
     fn listed(reg: &std::path::Path, tmp: &std::path::Path) -> keitora_tasks::ProjectConfig {
+        let roots = keitora_tasks::PathRoots::for_test(&tmp.join("roots"));
         two_projects(tmp).save_to(reg).unwrap();
         let user = keitora_tasks::UserConfig::load_from(reg).unwrap();
-        let config_b = resolve_project(&user, "proj-b").unwrap();
+        let config_b = resolve_project(&user, "proj-b", &roots).unwrap();
         persist_worktree_cli_at(
             reg,
             &config_b,
@@ -342,7 +347,7 @@ mod tests {
         )
         .unwrap();
         let user = keitora_tasks::UserConfig::load_from(reg).unwrap();
-        let config_b = resolve_project(&user, "proj-b").unwrap();
+        let config_b = resolve_project(&user, "proj-b", &roots).unwrap();
         persist_worktree_cli_at(
             reg,
             &config_b,
@@ -352,7 +357,7 @@ mod tests {
         )
         .unwrap();
         let user = keitora_tasks::UserConfig::load_from(reg).unwrap();
-        resolve_project(&user, "proj-b").unwrap()
+        resolve_project(&user, "proj-b", &roots).unwrap()
     }
 
     /// The narrow write sets the worktree's `cli` and ids, and the rest of the file is
@@ -441,12 +446,13 @@ mod tests {
     /// agent fields set.
     #[test]
     fn the_narrow_write_keeps_the_project_s_own_list() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let reg = registry_in(tmp.path());
         two_projects(tmp.path()).save_to(&reg).unwrap();
         let user = keitora_tasks::UserConfig::load_from(&reg).unwrap();
-        let config_b = resolve_project(&user, "proj-b").unwrap();
+        let config_b = resolve_project(&user, "proj-b", &roots).unwrap();
         let plan = crate::transfer::switch::switch_plan(CliKind::Codex);
         persist_worktree_cli_narrow_at(&reg, &config_b, "alpha", plan.cli, plan.ids).unwrap();
         let after = keitora_tasks::UserConfig::load_from(&reg).unwrap();
@@ -481,6 +487,7 @@ mod tests {
     /// Two registry keys over one root, or none: refused, nothing written.
     #[test]
     fn the_narrow_write_needs_exactly_one_registered_project() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::tempdir().unwrap();
         let reg = registry_in(tmp.path());
@@ -488,7 +495,7 @@ mod tests {
         user.register("key-three", tmp.path().join("proj-b"));
         user.save_to(&reg).unwrap();
         let before = std::fs::read(&reg).unwrap();
-        let config_b = resolve_project(&user, "proj-b").unwrap();
+        let config_b = resolve_project(&user, "proj-b", &roots).unwrap();
         let err = persist_worktree_cli_narrow_at(
             &reg,
             &config_b,
@@ -504,7 +511,7 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         let mut unsaved = keitora_tasks::UserConfig::default();
         unsaved.register("other-proj", other);
-        let config = resolve_project(&unsaved, "other-proj").unwrap();
+        let config = resolve_project(&unsaved, "other-proj", &roots).unwrap();
         let err = persist_worktree_cli_narrow_at(
             &reg,
             &config,

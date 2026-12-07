@@ -209,6 +209,10 @@ fn wait_for_stop(
 }
 
 impl SessionHost for LiveHost {
+    fn rules(&self) -> &'static dyn crate::server::platform::PlatformRules {
+        self.server.home().rules()
+    }
+
     /// Start the server, or adopt the detached one an earlier run left; what the start
     /// learned is the status (no second call).
     fn start(&self) -> Result<HostStatus, HostError> {
@@ -420,15 +424,22 @@ pub fn home_host(
     runnable(&bin)?;
     #[cfg(windows)]
     let vars: Vec<(OsString, OsString)> = settings.spawn_env.pairs().to_vec();
+    // The home's tools ask the login shell once for the whole run; without them the server
+    // asks it itself.
+    #[cfg(target_os = "macos")]
+    let tools = lanes.login_tools.clone();
     #[cfg(target_os = "macos")]
     let (vars, login_path) = mac_shell(
         homes.agents == keitora_core::run::AgentDiscovery::Machine,
         settings.spawn_env.pairs(),
         crate::login_env::account_shell,
-        |shell, env| crate::login_env::shell_path(shell, crate::login_env::PROBE_LIMIT, env),
+        move |shell, env| match &tools {
+            Some(tools) => tools.login_answer().map(OsString::from),
+            None => crate::login_env::shell_path(shell, crate::login_env::PROBE_LIMIT, env),
+        },
     )?;
     #[cfg(windows)]
-    let cli_base = crate::HostEnv::from_settings(settings).managed_cli_base;
+    let cli_base = homes.managed_cli_base.clone();
     #[cfg(target_os = "macos")]
     let data_dir = homes.data_dir.clone();
     // Read the live machine only for a home that passes its own checks. The panes pass the
@@ -445,6 +456,7 @@ pub fn home_host(
             .map(|r| LiveGate::new(Arc::new(r)))
     };
     let spec = LiveShellSpec {
+        rules: crate::server::platform::current(),
         server: ServerSettings::from_homes(homes, &bin),
         data_dir: &homes.data_dir,
         allowed: lanes.lanes.iter().map(|l| l.dir.clone()).collect(),
@@ -484,19 +496,13 @@ fn mac_shell(
     account: impl FnOnce() -> Option<PathBuf>,
     probe: impl Fn(&Path, &[(OsString, OsString)]) -> Result<OsString, String> + Send + Sync + 'static,
 ) -> Result<(Vec<(OsString, OsString)>, crate::login_env::LoginPath), String> {
-    use crate::login_env::{login_shell, usable, LoginPath};
-    let var = |name: &str| {
-        pairs
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
-    };
+    use crate::login_env::{login_shell_env, LoginPath};
     let account = if machine { account() } else { None };
-    let shell = login_shell(account, var("SHELL").as_deref(), usable)?;
-    let mut vars = pairs.to_vec();
-    vars.retain(|(k, _)| k != "SHELL");
-    vars.push(("SHELL".into(), shell.clone().into_os_string()));
-    let own = var("PATH");
+    let (shell, vars) = login_shell_env(account, pairs)?;
+    let own = pairs
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone());
     let path = if machine {
         let env = vars.clone();
         LoginPath::new(move || probe(&shell, &env), own)

@@ -136,6 +136,12 @@ impl TestHome {
         self.root.join("config")
     }
 
+    /// The roots a run in this Test home resolves its projects under: its Keitora home,
+    /// config home and profile.
+    pub fn path_roots(&self) -> keitora_tasks::PathRoots {
+        keitora_tasks::PathRoots::under(&self.root)
+    }
+
     /// The project registry.
     pub fn registry(&self) -> PathBuf {
         self.config_home().join("keitora").join("keitora.toml")

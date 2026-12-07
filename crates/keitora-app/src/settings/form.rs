@@ -38,13 +38,16 @@ use gpui_kit::{
 };
 use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::settings::{ProjectSettingsSave, SettingsSnapshot, UserSettingsSave};
-use keitora_surfaces::{BackendError, BackendFuture, Event, Keitora};
+use keitora_surfaces::{BackendError, Event, Keitora, Settings};
 use keitora_surfaces::{CliKind, CLI_KINDS};
 
+use super::controller::{self, SettingsIntent};
 use super::dispatch::DispatchEditor;
+use super::intents::settle;
 use super::Load;
 use crate::dialog::{self, worktree_picker};
-use crate::rail::RailView;
+use crate::model::AppModel;
+use crate::rail_controller::RailIntent;
 use crate::toast::{self, Toast};
 
 pub const PROJECT_SAVED: &str = "Project settings saved.";
@@ -113,8 +116,11 @@ struct ProjectValues {
 }
 
 pub struct SettingsForm {
+    /// Handed to the worktree picker, which calls the registry itself.
     keitora: Keitora,
-    rail: WeakEntity<RailView>,
+    /// Runs the form's reads and saves; `intents::settle` folds their answers.
+    settings: Arc<dyn Settings>,
+    model: WeakEntity<AppModel>,
     load: Load,
     /// The snapshot's worktrees as the Project section lists them (`—` for none).
     worktrees_line: SharedString,
@@ -151,7 +157,7 @@ fn set_value(input: &Entity<InputState>, v: &str, window: &mut Window, cx: &mut 
 impl SettingsForm {
     /// The empty form, reading the settings at once (both sections seed when it lands).
     pub fn new(
-        rail: &Entity<RailView>,
+        model: &Entity<AppModel>,
         keitora: Keitora,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -232,8 +238,9 @@ impl SettingsForm {
             }
         });
         let mut form = SettingsForm {
+            settings: Arc::clone(&keitora.settings),
             keitora,
-            rail: rail.downgrade(),
+            model: model.downgrade(),
             load: Load::Loading,
             worktrees_line: SharedString::default(),
             seeded_key: None,
@@ -331,7 +338,7 @@ impl SettingsForm {
 
     /// Read the settings again and re-seed `which`.
     pub fn refresh(&mut self, which: Seed, window: &mut Window, cx: &mut Context<Self>) {
-        let read = self.keitora.settings.get_settings();
+        let read = self.settings.get_settings();
         cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             let _ = this.update_in(cx, |f, window, cx| f.read_landed(read, which, window, cx));
@@ -510,15 +517,7 @@ impl SettingsForm {
         };
         self.project.saving = true;
         cx.notify();
-        let saved = self.keitora.settings.save_project_settings(save);
-        self.run(
-            saved,
-            PROJECT_SAVED,
-            Seed::Project,
-            Busy::Project,
-            window,
-            cx,
-        );
+        self.run(SettingsIntent::SaveProject(save), window, cx);
     }
 
     /// `Save user`: every provider's user path and the default CLI.
@@ -532,8 +531,7 @@ impl SettingsForm {
         };
         self.user.saving = true;
         cx.notify();
-        let saved = self.keitora.settings.save_user_settings(save);
-        self.run(saved, USER_SAVED, Seed::User, Busy::User, window, cx);
+        self.run(SettingsIntent::SaveUser(save), window, cx);
     }
 
     /// `Commit to project file` / `Update project file`.
@@ -543,39 +541,29 @@ impl SettingsForm {
         }
         self.project.committing = true;
         cx.notify();
-        let done = self.keitora.settings.commit_settings_to_project();
-        self.run(done, COMMITTED, Seed::Project, Busy::Commit, window, cx);
+        self.run(SettingsIntent::Commit, window, cx);
     }
 
     /// A save in the background: its toast, then (while the form lives) the busy flag
-    /// off and `seed` re-read.
-    fn run(
-        &mut self,
-        call: BackendFuture<()>,
-        saved: &'static str,
-        seed: Seed,
-        busy: Busy,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// off and its section read again after a success.
+    fn run(&mut self, intent: SettingsIntent, window: &mut Window, cx: &mut Context<Self>) {
+        let call = controller::run(self.settings.as_ref(), &intent);
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
-            let result = call.await;
-            let ok = result.is_ok();
-            let _ = cx.update(|_, cx| match &result {
-                Ok(()) => {
-                    toast::show(cx, Toast::success(saved));
-                }
-                Err(e) => {
-                    toast::failure(cx, None, e);
+            let done = call.await;
+            let folded = settle(&intent, &done);
+            let _ = cx.update(|_, cx| {
+                for n in folded.notices {
+                    n.show(cx);
                 }
             });
             let _ = this.update_in(cx, |f, window, cx| {
-                match busy {
-                    Busy::Project => f.project.saving = false,
-                    Busy::Commit => f.project.committing = false,
-                    Busy::User => f.user.saving = false,
+                match intent.busy() {
+                    Some(Busy::Project) => f.project.saving = false,
+                    Some(Busy::Commit) => f.project.committing = false,
+                    Some(Busy::User) => f.user.saving = false,
+                    None => {}
                 }
-                if ok {
+                if let Some(seed) = folded.reseed {
                     f.refresh(seed, window, cx);
                 }
                 cx.notify();
@@ -601,20 +589,20 @@ impl SettingsForm {
         }
         let next = !self.providers.get(cli).autonomy;
         self.providers.get_mut(cli).setting_autonomy = true;
-        let set = self.keitora.settings.set_skip_permissions(cli, next);
+        let intent = SettingsIntent::SetSkipPermissions { cli, on: next };
+        let set = controller::run(self.settings.as_ref(), &intent);
         cx.spawn(async move |this, cx| {
-            let ok = match set.await {
-                Ok(()) => true,
-                Err(e) => {
-                    cx.update(|cx| {
-                        toast::failure(cx, None, &e);
-                    });
-                    false
+            let done = set.await;
+            let folded = settle(&intent, &done);
+            cx.update(|cx| {
+                for n in folded.notices {
+                    n.show(cx);
                 }
-            };
+            });
             let _ = this.update(cx, |f, cx| {
                 f.providers.get_mut(cli).setting_autonomy = false;
-                if ok {
+                // Applied only once persisted.
+                if done.is_ok() {
                     f.providers.get_mut(cli).autonomy = next;
                     f.restart_prompt = f.autonomy_differs();
                 }
@@ -629,9 +617,9 @@ impl SettingsForm {
     /// failed one can be retried from here.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         let Some(task) = self
-            .rail
+            .model
             .upgrade()
-            .and_then(|rail| rail.update(cx, |r, cx| r.restart_now(cx)))
+            .and_then(|model| model.update(cx, |m, cx| m.restart_now(cx)))
         else {
             return;
         };
@@ -665,21 +653,16 @@ impl SettingsForm {
 
     /// `Confirm`: remove the project from the registry, then re-read both sections.
     pub fn remove(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let removed = self.keitora.projects.remove_project(&name);
+        // The rail's remove intent: its fold toasts the outcome and forgets the project's
+        // open group, so the drawer only reads the settings again.
+        let Some(model) = self.model.upgrade() else {
+            return;
+        };
+        let removed = model.update(cx, |m, cx| {
+            m.run_intent(RailIntent::RemoveProject { key: name }, cx)
+        });
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
-            let result = removed.await;
-            let ok = result.is_ok();
-            let _ = cx.update(|_, cx| match &result {
-                Ok(()) => {
-                    toast::show(
-                        cx,
-                        Toast::success(format!("Removed {name} from the registry.")),
-                    );
-                }
-                Err(e) => {
-                    toast::failure(cx, None, e);
-                }
-            });
+            let ok = removed.await.unwrap_or(false);
             let _ = this.update_in(cx, |f, window, cx| {
                 f.user.confirm_remove = None;
                 if ok {
@@ -691,15 +674,15 @@ impl SettingsForm {
         .detach();
     }
 
-    /// The Active project select: switch through the rail (the backend's `ProjectChanged`
+    /// The Active project select: switch through the App model (the backend's `ProjectChanged`
     /// re-seeds the Project section).
     fn switch_active(&mut self, name: &str, cx: &mut Context<Self>) {
         let current = self.snapshot().and_then(|s| s.user.active.as_deref());
         if name.is_empty() || current == Some(name) {
             return;
         }
-        if let Some(rail) = self.rail.upgrade() {
-            rail.update(cx, |r, cx| r.switch_project_quietly(name, cx));
+        if let Some(model) = self.model.upgrade() {
+            model.update(cx, |m, cx| m.switch_project(name, true, cx));
         }
     }
 
@@ -726,15 +709,15 @@ impl SettingsForm {
     /// `Add project…`: the rail's add-project flow (the registry change refreshes the
     /// list).
     pub fn add_project(&mut self, cx: &mut Context<Self>) {
-        if let Some(rail) = self.rail.upgrade() {
-            rail.update(cx, |r, cx| r.add_project(cx));
+        if let Some(model) = self.model.upgrade() {
+            model.update(cx, |m, cx| m.add_project(cx));
         }
     }
 }
 
 /// Which busy flag a background save clears.
-#[derive(Clone, Copy)]
-enum Busy {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Busy {
     Project,
     Commit,
     User,

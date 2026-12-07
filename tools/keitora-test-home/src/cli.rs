@@ -113,7 +113,7 @@ mod tests {
         let copy = th.install_keitora_cli(CliSource::Exe(built)).unwrap();
         let registry = UserConfig::load_from(&th.registry()).unwrap();
         assert_eq!(
-            keitora_tasks::resolve_keitora_path(None, &registry),
+            keitora_tasks::resolve_keitora_path(None, &registry, &th.path_roots()),
             Some(copy.to_string_lossy().into_owned())
         );
     }

@@ -70,12 +70,14 @@ pub trait PlatformRules: Send + Sync + fmt::Debug {
     fn stop_wait(&self) -> Duration;
 }
 
-/// The rules this build runs with.
+/// The rules this build's server runs with: Windows rules on Windows, Unix rules on every
+/// other system. Only the process entry points (the real server host and the installer's
+/// stop) call it; everything else is handed its rules.
 pub fn current() -> &'static dyn PlatformRules {
-    if cfg!(target_os = "macos") {
-        &MacRules
-    } else {
+    if cfg!(windows) {
         &WindowsRules
+    } else {
+        &MacRules
     }
 }
 
@@ -83,4 +85,14 @@ pub fn current() -> &'static dyn PlatformRules {
 pub(crate) fn app_dir(home: &Path) -> PathBuf {
     home.join("config")
         .join(crate::server::isolation::FORK_APP_DIR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_is_the_build_s_family() {
+        assert_eq!(current().flavor() == Flavor::Windows, cfg!(windows));
+    }
 }

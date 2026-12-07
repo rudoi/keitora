@@ -112,10 +112,11 @@ pub fn current_cwd() -> String {
         .unwrap_or_default()
 }
 
-/// Log `message` for this hook process to the Keitora home's `logs/hooks.log`.
-pub fn log(level: HookLogLevel, message: &str) {
+/// Log `message` for this hook process to the Keitora home's `logs/hooks.log`, the home
+/// `roots` names.
+pub fn log(roots: &keitora_tasks::PathRoots, level: HookLogLevel, message: &str) {
     log_in(
-        &keitora_tasks::hook_log::hook_log_dir(),
+        &roots.hook_log_dir(),
         &HookEvent {
             level,
             cmd: &current_cmd(),

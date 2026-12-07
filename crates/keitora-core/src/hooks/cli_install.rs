@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use keitora_tasks::{mirror_file, mirror_is_stale, same_file_name};
+use crate::run::tools::{mirror_file, mirror_is_stale, same_file_name};
 use serde::Serialize;
 
 /// True if `p` is an existing regular file with any execute bit set. The binary we

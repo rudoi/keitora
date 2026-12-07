@@ -144,6 +144,7 @@ fn rig_with(with: With) -> Rig {
     let live = Arc::new(Flip::new());
     let reads: Arc<dyn LiveReads + Send + Sync> = live.clone();
     let spec = LiveShellSpec {
+        rules: &MacRules,
         app_dir: Some(tmp.path().join("app")),
         cli_dir: with.cli_dir,
         login_path: with.login.map(|p| LoginPath::own(Some(p.into()))),

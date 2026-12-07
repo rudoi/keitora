@@ -488,7 +488,9 @@ fn project_worktree_list_from_keitora_toml_validates_names() {
         "[project]\nname = \"proj\"\n\n[tasks]\ndb_path = \"tasks.db\"\nworktrees = [\"alpha\", \"bravo\"]\n",
     )
     .unwrap();
-    let config = Config::from_project(ProjectConfig::load(tmp.path()).unwrap());
+    let config = Config::from_project(
+        ProjectConfig::load(tmp.path(), &keitora_tasks::TempRoots::new()).unwrap(),
+    );
     assert_eq!(config.worktrees, vec!["alpha", "bravo"]);
     let mut env = Env::new();
     env.worktrees = config.worktrees.clone();

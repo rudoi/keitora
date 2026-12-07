@@ -40,6 +40,7 @@ use crate::live_perf::stats_json;
 use crate::scripted::{drag_to, lift};
 use crate::stats::ms_f64;
 use keitora_app::boot::{Scenario, ScenarioCtx};
+use keitora_app::harness::model::AppModel;
 use keitora_app::harness::rail::RailView;
 
 /// Frames measured per phase.
@@ -271,14 +272,21 @@ fn move_drop(
 ) -> Option<(Duration, bool)> {
     let plan = |cx: &App| {
         let r = rail.read(cx);
-        drop_plan(&r.store().layout().heads, r.list_view()?)
+        drop_plan(&r.model().read(cx).store().layout().heads, r.list_view()?)
     };
     let (from, y) = match plan(cx) {
         Some(p) => p,
         None => {
             // One open group fills the view (`large`): close all but the second, so
             // several headers are on screen, and lay the list out again.
-            let second = rail.read(cx).store().keys().nth(1)?.to_string();
+            let second = rail
+                .read(cx)
+                .model()
+                .read(cx)
+                .store()
+                .keys()
+                .nth(1)?
+                .to_string();
             rail.update(cx, |r, cx| {
                 r.pick_project_item(&second, ProjectMenuItem::CollapseOthers, cx)
             });
@@ -294,7 +302,10 @@ fn move_drop(
     drag_to(window, cx, y);
     window.draw(cx).clear(cx);
     let took = drop_here(window, cx);
-    Some((took, rail.read(cx).store().ui.order.is_some()))
+    Some((
+        took,
+        rail.read(cx).model().read(cx).store().ui.order.is_some(),
+    ))
 }
 
 /// The first header after the first one that lies wholly in the visible list (else the
@@ -376,7 +387,7 @@ fn finish(run: Rc<RefCell<Run>>, window: &mut Window, cx: &mut App) {
     let moved = move_drop(window, cx, &rail);
     let refresh = refresh_interval(window, cx);
     let budget = refresh.0;
-    let groups = rail.read(cx).store().props().len();
+    let groups = rail.read(cx).model().read(cx).store().props().len();
     println!(
         "keitora-harness: drag perf over {groups} groups, refresh interval {}ms",
         ms_text(budget)
@@ -428,7 +439,7 @@ impl Scenario for DragRun {
 
     fn start(&self, ctx: ScenarioCtx, cx: &mut App) {
         let (handle, rail, out) = (ctx.window, ctx.rail, self.out.clone());
-        RailView::when_loaded(&rail.clone(), cx, move |cx| start(handle, rail, out, cx));
+        AppModel::when_loaded(&ctx.model, cx, move |cx| start(handle, rail, out, cx));
     }
 }
 
@@ -445,7 +456,9 @@ pub fn start(handle: AnyWindowHandle, rail: Entity<RailView>, out: Option<PathBu
                 return;
             };
             let index = match rail.read(cx).list_view() {
-                Some(view) => visible_head(&rail.read(cx).store().layout().heads, view),
+                Some(view) => {
+                    visible_head(&rail.read(cx).model().read(cx).store().layout().heads, view)
+                }
                 None => 0,
             };
             if !lift(window, cx, &rail, index) {

@@ -42,7 +42,7 @@ fn active(s: &State) -> Result<(String, ProjectConfig, UserConfig), BackendError
 /// installed since the last miss shows at once.
 pub(crate) fn get(s: &State) -> Result<SettingsSnapshot, BackendError> {
     let (key, config, user) = active(s)?;
-    keitora_tasks::invalidate_discovery_misses();
+    s.forget_discovery_misses();
     let discover = s.discover();
     let available = keitora_core::providers::cli_availability_with(&user, Some(&config), |cli| {
         discover(cli).is_some()
@@ -255,7 +255,7 @@ pub(crate) fn commit(s: &State) -> Result<(), BackendError> {
 /// The rail's `ProjectChanged`, read through the home's view.
 fn tell_rail(s: &State) -> Result<(), BackendError> {
     let user = s.load()?;
-    s.send(crate::real::project_event(&user));
+    s.send(crate::real::project_event(&user, s.view.roots()));
     Ok(())
 }
 

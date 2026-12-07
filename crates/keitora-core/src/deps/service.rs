@@ -246,8 +246,8 @@ impl DepsContext {
         env_set(&self.env, key)
     }
 
-    /// Whether `KEITORA_HOME` moves Keitora's home: set to a value `keitora_home()` honours
-    /// (not blank, absolute).
+    /// Whether `KEITORA_HOME` moves Keitora's home: set to a value an override honours
+    /// (not blank, absolute: `keitora_tasks::usable_override`).
     pub(super) fn home_override_set(&self) -> bool {
         home_override_set(&self.env)
     }

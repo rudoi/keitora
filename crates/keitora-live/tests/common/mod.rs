@@ -99,6 +99,7 @@ pub fn start(bin: PathBuf, th: &TestHome) -> (Arc<Server>, StopOnDrop, Live) {
         ..ServerSettings::from_homes(homes, &bin)
     };
     let spec = LiveShellSpec {
+        rules: keitora_live::server::platform::current(),
         server,
         data_dir: &homes.data_dir,
         allowed: lanes.lanes.iter().map(|l| l.dir.clone()).collect(),

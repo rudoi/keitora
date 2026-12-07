@@ -56,6 +56,7 @@ mod tests {
         ProjectConfig {
             root: PathBuf::from("/tmp"),
             effective_worktrees: None,
+            roots: None,
             project: ProjectMeta {
                 name: "test".to_string(),
                 worktrees_dir: None,
@@ -147,6 +148,7 @@ mod tests {
     /// The legacy `Config` shim exposes `backend()` and returns `"sqlite"` by default.
     #[test]
     fn config_shim_backend_is_sqlite_by_default() {
+        let roots = crate::TempRoots::new();
         use crate::Config;
         let f = NamedTempFile::new().unwrap();
         // Write a minimal keitora.toml that has no `backend` field.
@@ -159,7 +161,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let toml_path = dir.path().join("keitora.toml");
         std::fs::write(&toml_path, toml_content).unwrap();
-        let pc = crate::ProjectConfig::load(dir.path()).unwrap();
+        let pc = crate::ProjectConfig::load(dir.path(), &roots).unwrap();
         let cfg = Config::from_project(pc);
         assert_eq!(cfg.backend(), "sqlite");
     }

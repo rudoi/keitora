@@ -1,16 +1,16 @@
 //! Reusable `git` command construction for callers outside this crate (notably the
-//! diff engine). The low-level builder lives in [`crate::config`]
-//! (`git_command`) with the Windows no-window flag and the unix PATH augmentation that
-//! lets the LFS filter resolve `git-lfs`; this module re-exports it and adds a
+//! diff engine). The low-level builder lives in `crate::spawn` (`git_command`) with the
+//! Windows no-window flag and the host's unix `PATH` that lets the LFS filter resolve
+//! `git-lfs`; this module re-exports it and adds a
 //! worktree-scoped variant with optional-locks disabled.
 
 use std::path::Path;
 use std::process::Command;
 
-/// A bare `git` [`Command`] with `.no_window()` applied and (on unix) an augmented PATH.
+/// A bare `git` [`Command`] with `.no_window()` applied and (on unix) the host's `PATH`.
 /// Prefer [`git_in`] for anything that reads or writes a specific worktree.
 pub fn git_command() -> Command {
-    crate::config::git_command()
+    crate::spawn::git_command()
 }
 
 /// A `git` [`Command`] scoped to `dir` with **optional locks disabled**.

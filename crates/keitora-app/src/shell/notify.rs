@@ -8,7 +8,7 @@
 use crate::rail::attention::{notification_tag, parse_notification_tag};
 use gpui_kit::{AnyWindowHandle, App, Entity, SystemNotification};
 
-use crate::rail::RailView;
+use crate::model::AppModel;
 use crate::store::AttentionNews;
 
 /// Post one worktree's attention to the OS. A later one for the same worktree replaces it.
@@ -28,17 +28,17 @@ pub fn post(cx: &App, n: &AttentionNews) {
     });
 }
 
-/// Send OS notification clicks to `window`'s rail.
+/// Send OS notification clicks to the App model (it jumps to the lane).
 ///
 /// GPUI keeps one app-wide response handler, and gpui-component's `init` registers its own
 /// for its notification list. The app shows no gpui-component notifications (its toasts
 /// are its own), so this one replaces it; it must run after `gpui_kit::init`.
-pub fn handle_clicks(window: AnyWindowHandle, rail: Entity<RailView>, cx: &mut App) {
-    let rail = rail.downgrade();
+pub fn handle_clicks(window: AnyWindowHandle, model: Entity<AppModel>, cx: &mut App) {
+    let model = model.downgrade();
     cx.on_system_notification_response(move |response, cx| {
         let _ = window.update(cx, |_, window, _| window.activate_window());
         if let Some((key, worktree)) = parse_notification_tag(&response.tag) {
-            let _ = rail.update(cx, |r, cx| r.jump_to(&key, &worktree, cx));
+            let _ = model.update(cx, |m, cx| m.jump_to(&key, &worktree, cx));
         }
     });
 }

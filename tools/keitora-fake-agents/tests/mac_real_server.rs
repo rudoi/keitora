@@ -87,6 +87,7 @@ fn server_in(dir: &Path, bin: PathBuf, life: ServerLife) -> Server {
     ];
     let data = dir.join("data");
     let spec = LiveShellSpec {
+        rules: &keitora_live::server::platform::MacRules,
         server: ServerSettings {
             life,
             pane_env: PaneEnv::Process,

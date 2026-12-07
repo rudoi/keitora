@@ -1,5 +1,6 @@
 //! The flow guard: the transfer, switch, drive and agent update run on the home's live
-//! lanes ([`LiveFlows`], [`FlowGuard::require_flows`]), on Windows and macOS only. Codex is the user's own, vetted as a live lane's agent is
+//! lanes ([`LiveFlows`], [`FlowGuard::require_flows`]), which exist only where the home has a
+//! server host (so not on Linux). Codex is the user's own, vetted as a live lane's agent is
 //! ([`FlowGuard::vet_live_codex`]), run under a filtered exact environment
 //! ([`FlowGuard::live_child_env`]), with the registry written only through the narrow write
 //! ([`FlowGuard::live_transfer_home`]). An agent CLI's update types only an absolute,
@@ -10,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::login_env::LoginPath;
-use crate::server::agent::{agent_pane_path, says_utf8, vet_live_agent};
+use crate::server::agent::{agent_pane_path, says_utf8, vet_live_agent, Flavor};
 use crate::server::herdr::lookup;
+use crate::server::platform::PlatformRules;
 use keitora_core::agent_updates::model::{
     cmd_safe, posix_safe, typed_update, typed_update_kind, InstallKind, UpdateCommand,
     CMD_METACHARS, SENTINEL,
@@ -23,9 +25,6 @@ use keitora_tasks::path_key;
 /// The system variables every spawned CLI keeps from the app's own environment, in order:
 /// the Run settings' one list, so a flow's spawn and a pane get the same ones.
 pub use keitora_core::run::env_names::SYSTEM_VARS;
-
-/// The answer on every OS but Windows and macOS.
-pub const UNSUPPORTED_OS: &str = "the live flows run on Windows and macOS only";
 
 /// The [`SYSTEM_VARS`] a live flow's Codex must get: on Unix none, which has no such variable.
 #[cfg(not(unix))]
@@ -129,12 +128,16 @@ pub struct LiveFlows {
     /// Whether the run reads the machine's own login shell (never a Test home's).
     #[cfg_attr(not(unix), allow(dead_code))]
     machine: bool,
+    /// The system rules the home's host judges by: where a pane may open, and how an agent's
+    /// path is vetted.
+    rules: &'static dyn PlatformRules,
 }
 
 impl LiveFlows {
     /// See the type. `app_env` holds the app's `PATH`, [`LIVE_CHILD_VARS`] and
     /// [`NPM_PREFIX_VARS`] (others are ignored); `codex_home` is where Codex keeps its threads (`CODEX_HOME`, else
-    /// `~\.codex`).
+    /// `~\.codex`); `rules` are the home's host's.
+    #[allow(clippy::too_many_arguments)] // each is one fact of the home; a struct would only rename them
     pub(crate) fn new(
         registry: PathBuf,
         claude_projects: Option<PathBuf>,
@@ -143,6 +146,7 @@ impl LiveFlows {
         scratch: PathBuf,
         forbidden: Vec<PathBuf>,
         app_env: Vec<(String, OsString)>,
+        rules: &'static dyn PlatformRules,
     ) -> LiveFlows {
         LiveFlows {
             registry,
@@ -154,6 +158,7 @@ impl LiveFlows {
             app_env,
             login_path: None,
             machine: false,
+            rules,
         }
     }
 
@@ -234,9 +239,9 @@ impl LiveFlows {
             .user_home
             .as_deref()
             .ok_or("an agent update on live lanes needs your home folder")?;
-        if crate::server::platform::current().is_lane(home) {
+        if self.rules.is_lane(home) {
             Ok(home)
-        } else if cfg!(unix) {
+        } else if self.rules.flavor() == Flavor::Unix {
             Err(format!(
                 "your home folder {} isn't a plain absolute folder, and an agent update's pane \
                  opens only there: update the CLI from a terminal",
@@ -316,8 +321,13 @@ impl LiveFlows {
         kind_of: impl Fn(&str) -> Option<InstallKind>,
     ) -> Result<UpdateHold, String> {
         let exe = Path::new(program);
-        let vetted = vet_live_agent(&LIVE_UPDATE_STEMS, exe, &self.forbidden)
-            .map_err(|why| format!("the update can't run: {why}"))?;
+        let vetted = vet_live_agent(
+            self.rules.flavor(),
+            &LIVE_UPDATE_STEMS,
+            exe,
+            &self.forbidden,
+        )
+        .map_err(|why| format!("the update can't run: {why}"))?;
         let Some(kind) = kind_of(&vetted.stem) else {
             return Err(format!(
                 "`{} {args}` is not an update Keitora runs",
@@ -335,7 +345,7 @@ impl LiveFlows {
 /// The npm on the app's own `PATH`.
 #[cfg(not(unix))]
 fn find_npm(path: &OsStr) -> Option<PathBuf> {
-    keitora_tasks::find_on_windows_path(
+    keitora_core::run::tools::find_on_windows_path(
         &path.to_string_lossy(),
         &["npm.cmd", "npm.exe"],
         true,
@@ -349,7 +359,7 @@ fn find_npm(path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("npm"))
-        .find(|npm| keitora_tasks::is_executable_file(npm))
+        .find(|npm| keitora_core::run::tools::is_executable_file(npm))
 }
 
 /// Where the npm in a folder puts a global package's commands.
@@ -401,11 +411,8 @@ impl FlowGuard {
     }
 
     /// The live flows `flow` (the call's own noun) runs with; `Unavailable` naming it on a
-    /// home without them, and on every OS but Windows and macOS.
+    /// home without them (no server host, as on an OS that has none).
     pub(crate) fn require_flows(&self, flow: &str) -> Result<&LiveFlows, BackendError> {
-        if !cfg!(any(windows, target_os = "macos")) {
-            return Err(BackendError::Unavailable(UNSUPPORTED_OS.into()));
-        }
         self.live.as_ref().ok_or_else(|| {
             BackendError::Unavailable(format!("{flow} runs only on the home's live lanes"))
         })
@@ -428,7 +435,7 @@ impl FlowGuard {
     pub(crate) fn vet_live_codex(&self, exe: &Path) -> Result<VettedExe, BackendError> {
         let live = self.live("running Codex")?;
         let name = keitora_tasks::CliKind::Codex.spec().binary;
-        vet_live_agent(&[name], exe, &live.forbidden)
+        vet_live_agent(live.rules.flavor(), &[name], exe, &live.forbidden)
             .map_err(|why| BackendError::Unavailable(format!("{name} can't run: {why}")))?;
         hold_live(exe).map_err(BackendError::Unavailable)
     }
@@ -446,7 +453,7 @@ impl FlowGuard {
             .and_then(Path::parent)
             .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let path = agent_pane_path(&dir, live.path());
+        let path = agent_pane_path(live.rules.flavor(), &dir, live.path());
         vars.push(("PATH".to_string(), OsString::from(path)));
         vars.extend(
             LIVE_CHILD_VARS
@@ -717,17 +724,12 @@ mod tests {
     }
 
     #[test]
-    fn a_home_without_live_flows_refuses_every_flow_by_name() {
+    fn a_guard_without_live_flows_refuses_by_name_on_every_os() {
         let f = fixture();
         let none = FlowGuard::new(system());
-        let want = if cfg!(any(windows, target_os = "macos")) {
-            "transferring a session runs only on the home's live lanes"
-        } else {
-            UNSUPPORTED_OS
-        };
         assert_eq!(
             unavailable(none.require_flows("transferring a session")),
-            want
+            "transferring a session runs only on the home's live lanes"
         );
         let cmd = UpdateCommand {
             program: f
@@ -742,6 +744,36 @@ mod tests {
         assert!(none
             .update_program(keitora_tasks::CliKind::Codex, &cmd)
             .is_err());
+    }
+
+    /// Where an agent update's pane may open is the injected rules' call, on every OS.
+    #[test]
+    fn update_home_follows_the_injected_rules() {
+        use crate::server::platform::{MacRules, WindowsRules};
+        let at = |rules: &'static dyn PlatformRules, home: &str| {
+            LiveFlows::new(
+                "/t/keitora.toml".into(),
+                None,
+                Some(PathBuf::from(home)),
+                None,
+                "/t/scratch".into(),
+                vec![],
+                vec![],
+                rules,
+            )
+            .update_home()
+            .map(Path::to_path_buf)
+        };
+        let posix = "/Users/x";
+        let drive = r"C:\Users\x";
+        assert_eq!(at(&MacRules, posix), Ok(PathBuf::from(posix)));
+        assert!(at(&WindowsRules, posix)
+            .unwrap_err()
+            .contains("isn't on a drive"));
+        assert_eq!(at(&WindowsRules, drive), Ok(PathBuf::from(drive)));
+        assert!(at(&MacRules, drive)
+            .unwrap_err()
+            .contains("isn't a plain absolute folder"));
     }
 
     /// Without a lock on the file, a held program that is replaced, changed, re-pointed or
@@ -816,6 +848,7 @@ mod tests {
                 f.outside.join("data").join("transfer"),
                 vec![f.root.clone()],
                 env.collect(),
+                &crate::server::platform::MacRules,
             )
         }
 
@@ -936,6 +969,7 @@ mod tests {
                     "/t/scratch".into(),
                     vec![],
                     vec![],
+                    &crate::server::platform::MacRules,
                 );
                 live.update_home().map(Path::to_path_buf)
             };
@@ -1158,6 +1192,7 @@ mod tests {
                 f.outside.join("data").join("transfer"),
                 vec![f.root.clone()],
                 vec![("PATH".into(), r"D:\tools;D:\tools".into())],
+                &crate::server::platform::WindowsRules,
             );
             FlowGuard::new(system()).with_live(Some(live))
         }
@@ -1337,6 +1372,7 @@ mod tests {
                 f.outside.join("data").join("transfer"),
                 vec![f.root.clone()],
                 app_env,
+                &crate::server::platform::WindowsRules,
             );
             let g = FlowGuard::new(system()).with_live(Some(live));
             let bin = f.outside.join("bin");

@@ -59,16 +59,6 @@ pub fn hook_log_in(dir: &Path) -> PathBuf {
     dir.join(HOOK_LOG_FILE)
 }
 
-/// `<keitora home>/logs`, the directory the log lives in.
-pub fn hook_log_dir() -> PathBuf {
-    crate::keitora_home().join("logs")
-}
-
-/// `<keitora home>/logs/hooks.log`.
-pub fn hook_log_path() -> PathBuf {
-    hook_log_in(&hook_log_dir())
-}
-
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

@@ -106,7 +106,7 @@ fn hook_command(task_bin: &str, cmd: CodexCmd) -> String {
 /// stdout reaches Codex; each falls back to a plain silenced call (`session waiting` /
 /// `session idle`) when the installed CLI predates the new flags. On Windows a trailing
 /// `exit 0` stops an old CLI's non-zero clap exit from reading as a block.
-fn build_command(bin: &str, cmd: CodexCmd, windows: bool) -> String {
+pub fn build_command(bin: &str, cmd: CodexCmd, windows: bool) -> String {
     let m = CODEX_HOOK_MARKER;
     if windows {
         // Backslashes are literal inside PowerShell double-quotes (backtick is the

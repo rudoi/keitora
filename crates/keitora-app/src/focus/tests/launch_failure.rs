@@ -23,7 +23,7 @@ fn no_session(cx: &mut TestAppContext) -> (Rig, Arc<Sessions>) {
 
 fn launch(r: &Rig, cx: &mut TestAppContext) {
     cx.update(|cx| {
-        r.rail.update(cx, |v, cx| {
+        r.model.update(cx, |v, cx| {
             v.lane_action(
                 "my-game",
                 Some("main"),
@@ -221,7 +221,7 @@ fn a_terminated_lane_s_failed_launch_keeps_its_launch_buttons(cx: &mut TestAppCo
     launch(&r, cx);
     assert!(r.texts(cx).iter().any(|t| t.contains("is it on PATH")));
     cx.update(|cx| {
-        r.rail.update(cx, |v, cx| {
+        r.model.update(cx, |v, cx| {
             v.lane_action("my-game", Some("main"), PendingAction::Terminate, cx)
         })
     });

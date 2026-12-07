@@ -20,7 +20,9 @@ impl Rig {
     fn group_renders(&self, cx: &mut TestAppContext) -> HashMap<String, u64> {
         cx.read(|cx| {
             let rail = self.rail.read(cx);
-            rail.store()
+            rail.model()
+                .read(cx)
+                .store()
                 .props()
                 .iter()
                 .map(|p| {
@@ -35,10 +37,12 @@ impl Rig {
     fn group_state(&self, cx: &mut TestAppContext) -> HashMap<String, (GroupProps, f32)> {
         cx.read(|cx| {
             let rail = self.rail.read(cx);
-            rail.store()
+            rail.model()
+                .read(cx)
+                .store()
                 .props()
                 .iter()
-                .zip(&rail.store().layout().cards)
+                .zip(&rail.model().read(cx).store().layout().cards)
                 .map(|(p, c)| {
                     let props = rail.group(&p.group.key).unwrap().read(cx).props().clone();
                     (p.group.key.clone(), (props, c.top))
@@ -52,7 +56,7 @@ impl Rig {
     /// may follow a refreshing one.
     fn open_groups(&self, cx: &mut TestAppContext, keys: &[&str]) {
         let open: Vec<String> = cx.read(|cx| {
-            let s = self.rail.read(cx).store();
+            let s = self.model.read(cx).store();
             s.props()
                 .iter()
                 .filter(|p| p.expanded)
@@ -61,7 +65,7 @@ impl Rig {
         });
         for key in ALL {
             if open.iter().any(|k| k == key) != keys.contains(&key) {
-                cx.update(|cx| self.rail.update(cx, |r, cx| r.toggle_group(key, cx)));
+                cx.update(|cx| self.model.update(cx, |r, cx| r.toggle_group(key, cx)));
             }
         }
         cx.run_until_parked();
@@ -88,7 +92,7 @@ fn run_frames(r: &Rig, cx: &mut TestAppContext, ms: u64) {
 fn pulses_render_no_group(cx: &mut TestAppContext, view: View) {
     let r = open_sized(cx, view, StateFile::memory(), 1400.);
     r.open_groups(cx, &["my-game", "other-proj"]);
-    let pulsing = cx.read(|cx| crate::motion::pulses(r.rail.read(cx).store().props()));
+    let pulsing = cx.read(|cx| crate::motion::pulses(r.model.read(cx).store().props()));
     assert!(pulsing.groups > 0, "{pulsing:?}");
     let start = r.group_renders(cx);
     // The pulses run in the scene: no group renders for them.

@@ -44,7 +44,7 @@ pub const CLI_PACKAGE: &str = "keitora-cli";
 /// The CLI's built binary name.
 pub const CLI_BUILT: &str = "keitora";
 /// The CLI's name beside the app exe: the Tauri app's sidecar name, so the CLI is found
-/// the same way (`keitora_tasks::bundled_cli`) and session hooks embed one path shape.
+/// the same way (`keitora_core::run::tools::bundled_cli`) and session hooks embed one path shape.
 pub const CLI_BUNDLED: &str = "keitora-cli";
 /// The bundled keitora-herdr's executable, in the install's [`SIDECAR_DIR`] folder.
 pub const SIDECAR: &str = "keitora-herdr";

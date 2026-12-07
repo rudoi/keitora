@@ -12,6 +12,7 @@ use gpui_kit::{
     WeakEntity, Window,
 };
 use keitora_surfaces::providers::cli_title;
+use keitora_surfaces::rules;
 use keitora_surfaces::settings::SettingsUserProject;
 
 use super::form::SettingsForm;
@@ -45,6 +46,7 @@ impl UserSection {
 /// Confirm / Cancel it asks.
 fn project_row(
     p: &SettingsUserProject,
+    active: Option<&str>,
     confirming: bool,
     form: &WeakEntity<SettingsForm>,
     stops: &mut Stops,
@@ -79,15 +81,12 @@ fn project_row(
     } else {
         let ask = name.clone();
         let id = ids::settings_remove(&name);
+        let refusal = rules::remove_project_refusal(&name, active);
         Button::new(id.clone(), "Remove", Tone::Ghost)
             .a11y(Role::Button, format!("Remove {name}"))
             .focus(stops.of(id, cx))
-            .disabled(p.active)
-            .title(if p.active {
-                "Switch to another project first"
-            } else {
-                "Remove from registry"
-            })
+            .disabled(refusal.is_some())
+            .title(refusal.unwrap_or_else(|| "Remove from registry".to_string()))
             .on_click(on(form, move |f, cx| f.ask_remove(Some(ask.clone()), cx)))
             .into_any_element()
     };
@@ -212,7 +211,9 @@ impl Render for UserSection {
             .iter()
             .map(|p| {
                 let confirming = f.user.confirm_remove.as_deref() == Some(p.name.as_str());
-                project_row(p, confirming, &form, &mut self.stops, &t, cx).into_any_element()
+                let active = s.user.active.as_deref();
+                project_row(p, active, confirming, &form, &mut self.stops, &t, cx)
+                    .into_any_element()
             })
             .collect();
         let registered = div()

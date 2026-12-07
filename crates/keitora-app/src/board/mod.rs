@@ -2,8 +2,8 @@
 //! "show done" and "+ New"), then the Open lane, the scrolling worktree
 //! rows, and the Done lane while show done is on.
 //!
-//! `BoardView` owns the `BoardStore`, reads the rail's inputs (the active project, its
-//! worktrees and sessions, and the actor) whenever the rail reports them changed, and
+//! `BoardView` owns the `BoardStore`, reads its inputs (the active project, its worktrees
+//! and sessions, and the actor) from the App model whenever the model reports them changed, and
 //! reads the board itself when the view is entered and on every `TasksChanged` while it
 //! shows. It draws the header itself; each side lane (`lane::SideLaneView`) and each
 //! worktree row (`row::RowView`) is its own cached entity, notified only when its props
@@ -47,6 +47,7 @@ pub mod lanes;
 pub mod row;
 pub mod store;
 pub mod tag_filter;
+pub mod task_calls;
 
 #[cfg(test)]
 mod inspector_tests;
@@ -61,7 +62,6 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::board::card_nav::{LaneKind, Move, NavBoard, NavCard, NavLane};
@@ -81,14 +81,14 @@ use gpui_kit::{
     SharedString, StyleRefinement, Subscription, Task, TestSupportExt, WeakEntity, Window,
 };
 use keitora_surfaces::SessionState;
-use keitora_surfaces::{Event, Keitora, Tasks};
+use keitora_surfaces::{Event, Keitora};
 
 use crate::assets::{icon, MONO_FONT, UI_FONT};
 use crate::board::tag_filter::available_tags;
 use crate::dialog::{self, task_form};
 use crate::drag::{autoscroll_step, cancel_orphan_drag, scrolled_offset, AutoScroll};
 use crate::ids;
-use crate::rail::{RailEvent, RailView};
+use crate::model::{AppModel, ModelEvent};
 use crate::state_file::StateFile;
 use crate::theme::{hsla, BoardColors, RailTheme};
 
@@ -136,9 +136,8 @@ pub const FLY_IN_TIME: Duration = Duration::from_secs(4);
 
 pub struct BoardView {
     store: BoardStore,
-    /// Handed to the task form, which calls the task store itself.
-    tasks: Arc<dyn Tasks>,
-    /// Runs the board's intents; the store folds their results.
+    /// Runs the board's intents (the store folds their results) and the inspector's and
+    /// task form's task calls.
     controller: BoardController,
     state: StateFile,
     rows: HashMap<SharedString, Entity<RowView>>,
@@ -184,37 +183,40 @@ pub struct BoardView {
     /// The task inspector beside the board.
     inspector: Entity<InspectorView>,
     _inspector_sub: Subscription,
-    _rail_sub: Subscription,
+    _model_sub: Subscription,
     _events: Task<()>,
 }
 
 impl BoardView {
     pub fn new(
-        rail: Entity<RailView>,
+        model: Entity<AppModel>,
         keitora: Keitora,
         state: StateFile,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut store = BoardStore::new(state.load_show_done());
-        let tasks = Arc::clone(&keitora.tasks);
+        let controller = BoardController::new(keitora);
         let inspector = {
-            let (tasks, state) = (Arc::clone(&tasks), state.clone());
-            cx.new(|cx| InspectorView::new(tasks, state, cx))
+            let (controller, state) = (controller.clone(), state.clone());
+            cx.new(|cx| InspectorView::new(controller, state, cx))
         };
         let inspector_sub = cx.subscribe(&inspector, |this, _, ev: &InspectorEvent, cx| match ev {
             InspectorEvent::Resized => cx.notify(),
             InspectorEvent::Reload => this.reload(cx),
             InspectorEvent::Deselect => this.deselect(cx),
+            InspectorEvent::Claim(id) => this.claim(*id, cx),
         });
-        store.set_inputs(rail.read(cx).store().board_inputs());
-        let rail_sub = cx.subscribe(&rail, |this, rail, ev: &RailEvent, cx| {
-            if *ev == RailEvent::Board {
-                let inputs = rail.read(cx).store().board_inputs();
+        store.set_inputs(model.read(cx).store().board_inputs());
+        let model_sub = cx.subscribe(&model, |this, model, ev: &ModelEvent, cx| {
+            if let ModelEvent::Changed { slices, .. } = ev {
+                if !slices.board {
+                    return;
+                }
+                let inputs = model.read(cx).store().reported_board_inputs().clone();
                 let ch = this.store.set_inputs(inputs);
                 this.sync(ch, cx);
             }
         });
-        let controller = BoardController::new(keitora);
         let mut events = controller.subscribe();
         let pump = cx.spawn(async move |this, cx| {
             while let Some(ev) = events.next().await {
@@ -245,7 +247,6 @@ impl BoardView {
         };
         let mut view = BoardView {
             store,
-            tasks,
             controller,
             state,
             rows: HashMap::new(),
@@ -273,7 +274,7 @@ impl BoardView {
             refocus: None,
             inspector,
             _inspector_sub: inspector_sub,
-            _rail_sub: rail_sub,
+            _model_sub: model_sub,
             _events: pump,
         };
         let all = BoardChanges {
@@ -530,7 +531,7 @@ impl BoardView {
         let seed = task_form::Seed::New {
             tag_options: available_tags(self.store.tasks()),
         };
-        let saved = task_form::ask(&host, Arc::clone(&self.tasks), seed, cx);
+        let saved = task_form::ask(&host, self.controller.clone(), seed, cx);
         cx.spawn(async move |this, cx| {
             if saved.await {
                 let _ = this.update(cx, |b, cx| b.reload(cx));
@@ -1344,7 +1345,7 @@ impl Render for BoardView {
             self,
             window,
             cx,
-            |b| b.store.drag().is_some(),
+            |b, _| b.store.drag().is_some(),
             Self::cancel_drag,
         );
         // Menu work that needs the window: a rebuild, or the keyboard back from a menu

@@ -41,6 +41,7 @@ use keitora_app::harness::demo::Demo;
 use keitora_app::harness::drag::scripted_path;
 use keitora_app::harness::focus::pane::TerminalPane;
 use keitora_app::harness::focus::FocusShell;
+use keitora_app::harness::model::AppModel;
 use keitora_app::harness::rail::RailView;
 use keitora_app::harness::toast::{self, Handlers, Region, Toast};
 use keitora_demo::Demo as DemoWorld;
@@ -339,7 +340,7 @@ impl Scenario for ScreenshotRun {
             backend: ctx.demo,
         };
         let (handle, rail) = (ctx.window, ctx.rail);
-        RailView::when_settled(&rail.clone(), cx, move |cx| capture(handle, rail, shot, cx));
+        AppModel::when_settled(&ctx.model, cx, move |cx| capture(handle, rail, shot, cx));
     }
 
     fn exit_code(&self) -> i32 {
@@ -499,8 +500,9 @@ pub fn capture(handle: AnyWindowHandle, rail: Entity<RailView>, shot: Shot, cx: 
                 let s = keitora_app::harness::deps_ctl::fixtures::section();
                 backend.set_deps(s.clone());
                 cx.update(|cx| {
-                    rail.update(cx, |r, cx| {
-                        r.apply(vec![keitora_app::harness::store::Update::Deps(s)], cx)
+                    let model = rail.read(cx).model().clone();
+                    model.update(cx, |m, cx| {
+                        m.apply(vec![keitora_app::harness::store::Update::Deps(s)], cx)
                     })
                 });
             }
@@ -530,15 +532,29 @@ pub fn capture(handle: AnyWindowHandle, rail: Entity<RailView>, shot: Shot, cx: 
             board.update(cx, |b, cx| b.select(DEMO_TASK, cx));
             dialog_settle(handle, cx).await;
         }
-        let demo = drag_demo.then_some(rail);
+        // The drag demo moves in steps of their own, as the platform delivers input: each
+        // step's effects (the App model's events, which update the rail's groups) land
+        // before the next step and the shot.
+        if drag_demo {
+            let lifted = cx.update_window(handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                demo_drag_lift(&rail, window, cx)
+            });
+            match lifted {
+                Ok(Ok(path)) => {
+                    for y in path {
+                        let _ = cx.update_window(handle, |_, window, cx| {
+                            window.draw(cx).clear(cx);
+                            scripted::drag_to(window, cx, y);
+                        });
+                    }
+                }
+                Ok(Err(e)) => fail(e),
+                Err(e) => fail(e.to_string()),
+            }
+        }
         let board = board_demo.zip(shell.clone());
         let shot = cx.update_window(handle, |_, window, cx| {
-            if let Some(rail) = &demo {
-                window.draw(cx).clear(cx);
-                if let Err(e) = demo_drag(rail, window, cx) {
-                    fail(e);
-                }
-            }
             if let Some((d, shell)) = &board {
                 window.draw(cx).clear(cx);
                 if let Err(e) = board_demo_run(*d, shell, window, cx) {
@@ -596,8 +612,11 @@ fn dialog_demo_open(
     use keitora_app::harness::dialog::copy::RestartCopy;
     use keitora_app::harness::dialog::{self, confirm, quit};
     let host = dialog::Host::for_window(window, cx);
-    let sessions = rail.read(cx).store().dock().session_count;
+    let model = rail.read(cx).model().clone();
+    let sessions = rail.read(cx).model().read(cx).store().dock().session_count;
     let active = rail
+        .read(cx)
+        .model()
         .read(cx)
         .store()
         .active_key()
@@ -614,20 +633,20 @@ fn dialog_demo_open(
             cx,
         )),
         DialogDemo::Quit => drop(quit::ask(&host, sessions.max(1), cx)),
-        DialogDemo::CreateWorktree => rail.update(cx, |r, cx| r.new_worktree(&active, cx)),
-        DialogDemo::AddProject => rail.update(cx, |r, cx| r.add_project(cx)),
+        DialogDemo::CreateWorktree => model.update(cx, |m, cx| m.new_worktree(&active, cx)),
+        DialogDemo::AddProject => model.update(cx, |m, cx| m.add_project(cx)),
         DialogDemo::Picker => {
             dialog::path_picker::PathPicker::set(cx, || {
                 Some(keitora_demo::folders::NEW_PROJ.into())
             });
-            rail.update(cx, |r, cx| r.add_project(cx));
+            model.update(cx, |m, cx| m.add_project(cx));
         }
         DialogDemo::DepsUpgrade => {
             // The shell's deps controller opens it on the prompt, as on a backend event.
             shell.ok_or("the upgrade dialog demo needs the focus view")?;
             let s = keitora_app::harness::deps_ctl::fixtures::too_old(sessions.max(1) as usize);
-            rail.update(cx, |r, cx| {
-                r.apply(vec![keitora_app::harness::store::Update::Deps(s)], cx)
+            model.update(cx, |m, cx| {
+                m.apply(vec![keitora_app::harness::store::Update::Deps(s)], cx)
             });
         }
         DialogDemo::AgentUpdate => {
@@ -725,13 +744,13 @@ async fn run_demo(
     settle(handle, shell, cx).await;
 }
 
-/// Pick up the second group and drag it, a frame per move, to land above the last one.
-fn demo_drag(
+/// Pick up the second group: the moves (one per frame) that take it above the last one.
+fn demo_drag_lift(
     rail: &Entity<RailView>,
     window: &mut gpui_kit::Window,
     cx: &mut App,
-) -> Result<(), String> {
-    let geom = rail.read(cx).store().layout().clone();
+) -> Result<Vec<f32>, String> {
+    let geom = rail.read(cx).model().read(cx).store().layout().clone();
     let n = geom.heads.len();
     if n < 3 {
         return Err("the drag demo needs at least three groups".into());
@@ -740,11 +759,7 @@ fn demo_drag(
     if !scripted::lift(window, cx, rail, 1) {
         return Err("the demo drag did not start".into());
     }
-    for y in path.into_iter().skip(2) {
-        window.draw(cx).clear(cx);
-        scripted::drag_to(window, cx, y);
-    }
-    Ok(())
+    Ok(path.into_iter().skip(2).collect())
 }
 
 /// Put the open diff view into a demo's state: a mode, the base picker open, or a base

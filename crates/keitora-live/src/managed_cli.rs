@@ -14,7 +14,7 @@
 //! The app has no managed copy ([`managed_dir`] is `None` for it): the `keitora` on its
 //! PATH belongs to the installed Keitora, and a second writer would leave that copy stale.
 //!
-//! The copy itself is `keitora_tasks::mirror_file`: it copies to a temp file beside the
+//! The copy itself is `keitora_core::run::tools::mirror_file`: it copies to a temp file beside the
 //! target, then renames it into place. A running `keitora.exe` can't be replaced but can be
 //! renamed, so the old copy is moved aside first and swept on a later refresh. On any failure
 //! the old copy is put back. Nothing outside the resolved folder is ever written.
@@ -28,8 +28,8 @@ use keitora_core::health::PathCli;
 use keitora_core::hooks::claude::exe_is_untrusted_for_bundled_cli;
 use keitora_core::hooks::cli_install::{refresh_managed_copy_if_stale, Refresh};
 use keitora_core::locks::lock;
+use keitora_core::run::tools::{mirror_is_stale, same_file_name};
 use keitora_surfaces::brand;
-use keitora_tasks::{mirror_is_stale, same_file_name};
 
 /// The managed copy's file name in its folder.
 pub(crate) const MANAGED_NAME: &str = "keitora.exe";
@@ -113,7 +113,7 @@ pub(crate) fn mirror_for_panes(dir: &Path, bundled: &Path) -> Option<PathBuf> {
     if !mirror_is_stale(bundled, &target) {
         return target.is_file().then(|| dir.to_path_buf());
     }
-    match keitora_tasks::mirror_file(bundled, &target) {
+    match keitora_core::run::tools::mirror_file(bundled, &target) {
         Ok(()) => Some(dir.to_path_buf()),
         Err(_) if target.is_file() => Some(dir.to_path_buf()),
         Err(e) => {
@@ -216,12 +216,12 @@ impl CliParts {
         let dir = managed_dir(cfg!(windows), host.managed_cli_base.clone())?;
         let bundled = crate::hooks::shipped_cli()?;
         let on_path_env = host.spawn.clone();
-        let login_shell = host.login_shell_path;
+        let login = host.login_tools().cloned();
         let version_env = host.spawn.clone();
         Some(CliParts {
             dir,
             bundled,
-            on_path: Arc::new(move || crate::real::keitora_on_path(&on_path_env, login_shell)),
+            on_path: Arc::new(move || crate::real::keitora_on_path(&on_path_env, login.as_ref())),
             version: Arc::new(move |bin| real_version(bin, &version_env)),
             spawn: |job| {
                 std::thread::spawn(job);

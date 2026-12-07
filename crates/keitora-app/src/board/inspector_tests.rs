@@ -314,14 +314,44 @@ fn a_refused_delete_keeps_the_task_with_the_reason(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_failed_action_shows_in_the_panel_until_the_next_read(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    r.click(cx, ids::card(18));
-    r.mock.fail_next(ActionKind::TaskClaim);
-    r.click(cx, ids::INSPECTOR_CLAIM);
+    r.click(cx, ids::card(12));
+    r.mock.fail_next(ActionKind::TaskUnclaim);
+    r.click(cx, ids::INSPECTOR_UNCLAIM);
     assert!(r.exists(cx, ids::INSPECTOR_ERROR));
-    assert!(r.shows(cx, "injected failure: TaskClaim"));
+    assert!(r.shows(cx, "injected failure: TaskUnclaim"));
     assert!(!r.exists(cx, ids::BOARD_ERROR));
     // A retry that works clears it.
+    r.click(cx, ids::INSPECTOR_UNCLAIM);
+    assert!(!r.exists(cx, ids::INSPECTOR_ERROR));
+}
+
+#[gpui::test]
+fn the_panel_s_claim_is_the_board_s_claim(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(18));
+    r.mock
+        .delay(ActionKind::TaskClaim, std::time::Duration::from_secs(1));
+    r.mock.clear_log();
+    // A second click while the first claim is in flight sends nothing.
     r.click(cx, ids::INSPECTOR_CLAIM);
+    r.click(cx, ids::INSPECTOR_CLAIM);
+    r.timer.advance(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        r.actions(),
+        [Action::TaskClaim {
+            id: 18,
+            actor: "main".into()
+        }]
+    );
+    assert!(r.status_shown(cx, "active · @main"));
+    // A failure shows in the board's error line, as a card's claim's does.
+    r.click(cx, ids::card(20));
+    r.mock.fail_next(ActionKind::TaskClaim);
+    r.click(cx, ids::INSPECTOR_CLAIM);
+    r.timer.advance(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(r.exists(cx, ids::BOARD_ERROR));
     assert!(!r.exists(cx, ids::INSPECTOR_ERROR));
 }
 

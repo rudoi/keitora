@@ -377,7 +377,7 @@ fn the_rail_keys_demo_puts_the_keyboard_on_the_first_toggle(cx: &mut TestAppCont
     let r = run(cx, "keys:rail");
     let toggle = cx.read(|cx| {
         let rail = r.rail.read(cx);
-        let first = rail.store().props()[0].group.key.clone();
+        let first = rail.model().read(cx).store().props()[0].group.key.clone();
         rail.group(&first).unwrap().read(cx).toggle_focus().clone()
     });
     assert!(r.win(cx, |w, _| toggle.is_focused(w)

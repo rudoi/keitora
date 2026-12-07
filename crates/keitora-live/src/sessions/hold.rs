@@ -131,6 +131,6 @@ impl Sessions {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 #[path = "hold_tests.rs"]
 mod tests;

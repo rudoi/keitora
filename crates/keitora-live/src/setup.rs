@@ -29,7 +29,8 @@ fn project(s: &State, key: &str) -> Result<ProjectConfig, BackendError> {
 pub(crate) fn onboard(s: &State, path: &str) -> Result<ProjectSummary, BackendError> {
     let registry = s.registry_for_write()?;
     #[allow(clippy::disallowed_methods)] // through registry_for_write
-    let onboarded = registry::onboard_at(registry, path).map_err(BackendError::Invalid)?;
+    let onboarded =
+        registry::onboard_at(registry, path, s.view.roots()).map_err(BackendError::Invalid)?;
     registry::emit_project_reseed(s);
     registry::emit_projects_reordered(s);
     let mut summary = onboarded.summary;
@@ -64,8 +65,8 @@ pub(crate) fn migrate_legacy(s: &State) -> Result<Option<ProjectSummary>, Backen
         return Ok(None);
     };
     #[allow(clippy::disallowed_methods)] // through registry_for_write
-    let (config, _) =
-        keitora_tasks::migrate_legacy(registry, &legacy).map_err(|e| failed(e.to_string()))?;
+    let (config, _) = keitora_tasks::migrate_legacy(registry, &legacy, s.view.roots())
+        .map_err(|e| failed(e.to_string()))?;
     // The migration registered it; onboarding the root again (a no-op on the registry, the
     // same key) activates it and names it as the rail expects.
     onboard(s, &config.root.to_string_lossy()).map(Some)
@@ -82,7 +83,7 @@ pub(crate) fn discover(s: &State, root: &str) -> Result<Vec<WorktreeCandidate>, 
         .find(|(_, p)| keitora_tasks::path_key::same_path(&p.path, &root))
         .and_then(|(key, _)| s.view.project_config(key));
     let tracked = registered
-        .or_else(|| ProjectConfig::load(&root).ok())
+        .or_else(|| ProjectConfig::load(&root, s.view.roots()).ok())
         .map(|pc| pc.worktrees())
         .unwrap_or_default();
     let found =

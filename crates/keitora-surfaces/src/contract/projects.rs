@@ -186,26 +186,20 @@ pub fn remove_drops_a_project(make: Make) {
     );
 }
 
-/// Removing the active project leaves none active, and says so.
-pub fn remove_of_the_active_project_clears_it(make: Make) {
-    let s = make(&World::standard());
+/// Removing the active project is refused (`Invalid`, in the seam rule's words): the
+/// projects and the active one stay as they were, and nothing is announced.
+pub fn remove_refuses_the_active_project(make: Make) {
+    let world = World::standard();
+    let s = make(&world);
     let mut rx = s.keitora.subscribe();
-    block_on(s.keitora.projects.remove_project("proj")).unwrap();
-    assert_eq!(keys(&s.keitora), ["other-proj", "shared-tools"]);
-    assert_eq!(current_key(&s.keitora), None);
-    let w = block_on(s.keitora.projects.worktrees()).unwrap();
-    assert_eq!((w.project, w.worktrees.len()), (None, 0));
-    let ev = drain(&mut rx);
-    assert!(ev.contains(&Event::ProjectChanged(None)), "{ev:?}");
-    assert!(ev.contains(&Event::WorktreesChanged), "{ev:?}");
-    assert!(ev.contains(&Event::SessionsChanged), "{ev:?}");
-    assert!(
-        ev.contains(&Event::ProjectsReordered(vec![
-            "other-proj".into(),
-            "shared-tools".into()
-        ])),
-        "{ev:?}"
+    let err = block_on(s.keitora.projects.remove_project("proj")).unwrap_err();
+    assert_eq!(
+        err,
+        BackendError::Invalid(crate::rules::REMOVE_ACTIVE_PROJECT.to_string())
     );
+    assert_eq!(keys(&s.keitora), world.keys());
+    assert_eq!(current_key(&s.keitora).as_deref(), Some("proj"));
+    assert_eq!(drain_told(&mut rx), []);
 }
 
 /// Removing a key that isn't registered is `NotFound`.
@@ -383,8 +377,8 @@ macro_rules! projects_contract {
                 c::projects::remove_drops_a_project(&make);
             }
             #[test]
-            fn remove_of_the_active_project_clears_it() {
-                c::projects::remove_of_the_active_project_clears_it(&make);
+            fn remove_refuses_the_active_project() {
+                c::projects::remove_refuses_the_active_project(&make);
             }
             #[test]
             fn remove_refuses_an_unknown_key() {

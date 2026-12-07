@@ -61,7 +61,6 @@ pub(crate) struct FakeLauncher {
 /// folder, how the registry is written and the Codex home it resolved. Recorded on every
 /// platform, read only by the Windows live-flow tests.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) struct Handed {
     pub call: String,
     pub exe: std::path::PathBuf,
@@ -95,13 +94,11 @@ impl FakeLauncher {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn calls(&self) -> Vec<String> {
         lock(&self.calls).clone()
     }
 
     /// What every call so far was handed (the Windows live-flow tests read it).
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn handed(&self) -> Vec<Handed> {
         lock(&self.handed).clone()
     }
@@ -234,7 +231,6 @@ impl PaneControl for FakePaneControl {
 }
 
 /// A pane reader that answers `text` (or fails with it) and records what it read.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) struct FakeReader {
     pub answer: Result<String, String>,
     pub reads: Mutex<Vec<(String, String, u32)>>,
@@ -242,7 +238,6 @@ pub(crate) struct FakeReader {
     pub hold: Option<Arc<Gate>>,
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 impl FakeReader {
     pub(crate) fn answering(answer: Result<String, String>) -> FakeReader {
         FakeReader {
@@ -272,7 +267,6 @@ impl PaneReader for FakeReader {
 }
 
 /// A pane reader with a bug: every read panics.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) struct PanickingReader;
 
 impl PaneReader for PanickingReader {

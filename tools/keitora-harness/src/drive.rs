@@ -943,8 +943,14 @@ async fn typing_env(
     env.insert("pane_agent".into(), value_name(opts.pane_agent));
     env.insert("scenario".into(), opts.scenario.clone());
     let rail = shell.read_with(cx, |s, _| s.rail().clone());
-    let expanded = rail.read_with(cx, |r, _| {
-        r.store().props().iter().filter(|p| p.expanded).count()
+    let expanded = rail.read_with(cx, |r, cx| {
+        r.model()
+            .read(cx)
+            .store()
+            .props()
+            .iter()
+            .filter(|p| p.expanded)
+            .count()
     });
     env.insert("expanded_groups".into(), expanded.to_string());
     env.insert("screen".into(), value_name(opts.screen));

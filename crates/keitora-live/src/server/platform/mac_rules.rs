@@ -1,8 +1,10 @@
 //! The Mac rules: plain Unix paths compared byte for byte, Unix sockets, the user's shell.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use keitora_core::run::login_env::{is_plain_abs, is_shell_path};
 
 use super::{OwnershipProof, PlatformRules};
 use crate::server::agent::{is_unix_run_line, unix_agent_shell, unix_run_line, AgentShell, Flavor};
@@ -23,29 +25,9 @@ fn agent_socket_for(api: &Path) -> PathBuf {
     p.into()
 }
 
-/// Whether `s` is an absolute Unix path with no `.` or `..` part and no control character.
-pub(crate) fn is_plain_abs(s: &str) -> bool {
-    s.starts_with('/')
-        && !s.split('/').any(|part| part == "." || part == "..")
-        && !s.chars().any(char::is_control)
-}
-
-/// Whether `p`, judged on its text, can be a pane's shell: a plain absolute path with no
-/// `'` (the config quotes it in them), and not a shell that only refuses a login.
-pub fn is_shell_path(p: &OsStr) -> bool {
-    p.to_str().is_some_and(|s| {
-        let name = s.rsplit('/').next().unwrap_or_default();
-        is_plain_abs(s)
-            && !s.contains('\'')
-            && !name.is_empty()
-            && name != "false"
-            && name != "nologin"
-    })
-}
-
 /// Whether `p` is a file this user may run (off Unix: a file).
 pub fn is_executable(p: &Path) -> bool {
-    keitora_tasks::is_executable_file(p)
+    keitora_core::run::tools::is_executable_file(p)
 }
 
 /// The shell `vars` name, once `runs` says it can be run.
@@ -225,6 +207,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_socket_path_that_is_not_utf_8_is_refused() {
+        use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         let p = Path::new(OsStr::from_bytes(b"/t/\xff.sock"));
         assert!(MacRules.endpoint(p).is_err());

@@ -294,11 +294,17 @@ fn commit_writes_the_project_file(cx: &mut TestAppContext) {
     assert_eq!(r.notice(cx).map(|t| t.body), Some(COMMITTED.to_string()));
 }
 
-/// Remove asks Confirm / Cancel in place; Confirm removes and the list follows. The
-/// active project's Remove is disabled.
+/// Remove asks Confirm / Cancel in place; Confirm removes and the list follows, and the
+/// rail forgets the removed project's open group. The active project's Remove is
+/// disabled.
 #[gpui::test]
 fn remove_asks_in_place_then_removes(cx: &mut TestAppContext) {
     let r = open_tall(cx);
+    r.model.update(cx, |m, cx| m.toggle_group("proj", cx));
+    let expanded = |cx: &mut TestAppContext| {
+        cx.read(|cx| r.model.read(cx).store().ui.expanded.contains("proj"))
+    };
+    assert!(expanded(cx));
     r.mock.clear_log();
     r.click(cx, ids::settings_remove("my-game"));
     assert!(
@@ -319,6 +325,7 @@ fn remove_asks_in_place_then_removes(cx: &mut TestAppContext) {
     );
     assert!(!r.exists(cx, ids::settings_remove("proj")));
     assert!(r.exists(cx, ids::settings_remove("other-proj")));
+    assert!(!expanded(cx), "no stale open group is left");
 }
 
 /// An autonomy toggle persists at once and raises the shared prompt while the stored value
@@ -458,8 +465,8 @@ fn a_project_switch_reseeds_the_project_section(cx: &mut TestAppContext) {
     let r = open_tall(cx);
     let form = r.form(cx);
     // No edits: a quiet re-seed.
-    r.rail
-        .update(cx, |v, cx| v.switch_project("shared-tools", cx));
+    r.model
+        .update(cx, |v, cx| v.switch_project("shared-tools", false, cx));
     r.settle(cx);
     assert_eq!(
         cx.read(|cx| form.read(cx).seeded_key().map(str::to_string)),
@@ -474,7 +481,8 @@ fn a_project_switch_reseeds_the_project_section(cx: &mut TestAppContext) {
     // With edits (and a user edit, which stays).
     r.fill(cx, ids::SETTINGS_ARCHIVE_DAYS, "5");
     r.fill(cx, ids::settings_user_path("claude"), "/u/claude");
-    r.rail.update(cx, |v, cx| v.switch_project("my-game", cx));
+    r.model
+        .update(cx, |v, cx| v.switch_project("my-game", false, cx));
     r.settle(cx);
     assert_eq!(
         r.notice(cx).map(|t| t.body),

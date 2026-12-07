@@ -550,7 +550,9 @@ mod tests {
         assert_eq!(registry.ordered_project_names(), world.keys());
         assert_eq!(registry.active.as_deref(), Some("proj"));
         for project in &world.projects {
-            let pc = keitora_tasks::effective_config(&registry.projects[&project.key]).unwrap();
+            let pc =
+                keitora_tasks::effective_config(&registry.projects[&project.key], &sb.path_roots())
+                    .unwrap();
             assert_eq!(pc.project.name, project.resolved_name);
             assert!(
                 inside(sb.root(), &pc.tasks.db_path),
@@ -582,7 +584,9 @@ mod tests {
         let sb = standard(tmp.path());
         let registry = UserConfig::load_from(&sb.registry()).unwrap();
         for project in &world.projects {
-            let pc = keitora_tasks::effective_config(&registry.projects[&project.key]).unwrap();
+            let pc =
+                keitora_tasks::effective_config(&registry.projects[&project.key], &sb.path_roots())
+                    .unwrap();
             let want: Vec<(String, String)> = world
                 .sessions_of(&project.key)
                 .iter()

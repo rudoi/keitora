@@ -32,9 +32,10 @@ fn on_path(path: Option<&OsStr>, shipped_dir: Option<&Path>) -> bool {
     let Some(path) = path else {
         return false;
     };
-    keitora_tasks::keitora_in_path(&path.to_string_lossy()).is_some()
-        || std::env::split_paths(path)
-            .any(|dir| shipped_dir.is_some_and(|s| keitora_tasks::same_file_name(&dir, s)))
+    keitora_core::run::tools::keitora_in_path(&path.to_string_lossy()).is_some()
+        || std::env::split_paths(path).any(|dir| {
+            shipped_dir.is_some_and(|s| keitora_core::run::tools::same_file_name(&dir, s))
+        })
 }
 
 /// The notice for a build shipping its CLI at `bundled` (`None`: none), with the process

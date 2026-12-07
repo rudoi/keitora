@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use keitora_core::hooks::claude::KeitoraBinSources;
 use keitora_core::hooks::fill::{fill_worktree_hooks, AgyTargets, HookEnv};
-use keitora_tasks::{Config, UserConfig};
+use keitora_tasks::{Config, PathRoots, UserConfig};
 
 use crate::real::HostEnv;
 use crate::registry_view::RegistryView;
@@ -64,7 +64,7 @@ impl LivePaths {
     /// with no Antigravity targets.
     pub(crate) fn binaries(host: &HostEnv) -> LivePaths {
         let shipped = shipped_cli();
-        let on_path = crate::real::keitora_on_path(&host.spawn, host.login_shell_path);
+        let on_path = crate::real::keitora_on_path(&host.spawn, host.login_tools());
         let text = |p: PathBuf| p.to_string_lossy().into_owned();
         LivePaths {
             on_path: ours_on_path(cfg!(target_os = "macos"), shipped.as_deref(), on_path).map(text),
@@ -97,7 +97,7 @@ pub fn shipped_cli() -> Option<PathBuf> {
     {
         return None;
     }
-    keitora_tasks::bundled_cli(&exe)
+    keitora_core::run::tools::bundled_cli(&exe)
 }
 
 /// The writer's timing and its live lookups (tests inject both).
@@ -191,14 +191,15 @@ pub(crate) struct PassOutcome {
 
 /// The `keitora` binaries a hook in `pc` may run: the project's and registry's override,
 /// the app's own CLI and the one on PATH. What a pass embeds, and what the health checks
-/// resolve.
+/// resolve. A `~` in an override expands under `roots`.
 pub(crate) fn bin_sources(
     live: &LivePaths,
     pc: &keitora_tasks::ProjectConfig,
     user: &UserConfig,
+    roots: &PathRoots,
 ) -> KeitoraBinSources {
     KeitoraBinSources {
-        override_path: keitora_tasks::resolve_keitora_path(Some(pc), user),
+        override_path: keitora_tasks::resolve_keitora_path(Some(pc), user, roots),
         app_cli: live.app_cli.clone(),
         on_path: live.on_path.clone(),
     }
@@ -221,7 +222,7 @@ pub(crate) fn run_pass(
     let Some(pc) = view.project_config(&key) else {
         return PassOutcome::default();
     };
-    let sources = bin_sources(live, &pc, &user);
+    let sources = bin_sources(live, &pc, &user, view.roots());
     let Ok(worktrees) = Config::from_project(pc).resolved_worktrees_with(&user) else {
         return PassOutcome::default();
     };
@@ -309,7 +310,7 @@ pub(crate) fn fill_one(
     if user.active.as_deref() != Some(&key) {
         return Err(FILL_NOT_SHOWN);
     }
-    let sources = bin_sources(live, &pc, &user);
+    let sources = bin_sources(live, &pc, &user, view.roots());
     let Ok(worktrees) = Config::from_project(pc).resolved_worktrees_with(&user) else {
         return Ok(false);
     };
@@ -384,7 +385,7 @@ pub(crate) fn fill_for_launch(
         }
     };
     let env = HookEnv {
-        sources: bin_sources(live, pc, user),
+        sources: bin_sources(live, pc, user, view.roots()),
         agy: (cli == keitora_tasks::CliKind::Antigravity)
             .then(|| live.agy.clone())
             .flatten(),
@@ -505,7 +506,7 @@ pub(crate) fn rewrite_with(view: &RegistryView, live: &LivePaths) -> Result<Hook
             continue;
         };
         let env = HookEnv {
-            sources: bin_sources(live, &pc, &user),
+            sources: bin_sources(live, &pc, &user, view.roots()),
             agy: live.agy.clone(),
             replace_gone: true,
             windows: cfg!(windows),
@@ -542,7 +543,7 @@ pub(crate) fn rewrite_with(view: &RegistryView, live: &LivePaths) -> Result<Hook
     if let (None, Some(agy)) = (agy_seen, &live.agy) {
         if agy.hooks_file.is_file() {
             let sources = KeitoraBinSources {
-                override_path: keitora_tasks::resolve_keitora_path(None, &user),
+                override_path: keitora_tasks::resolve_keitora_path(None, &user, view.roots()),
                 app_cli: live.app_cli.clone(),
                 on_path: live.on_path.clone(),
             };

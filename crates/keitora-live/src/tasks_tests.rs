@@ -265,7 +265,6 @@ fn a_request_is_refused_by_the_lanes_gate_after_the_tasks_own_refusals() {
 // ── On a Test home with its fake agents launched, over the fake host ──────────────────
 
 // It launches agents, which start on Windows only for now.
-#[cfg(any(windows, target_os = "macos"))]
 mod launched {
     use keitora_surfaces::{Sessions as _, Tasks as _};
     use std::sync::Arc;
@@ -761,7 +760,6 @@ mod launched {
 // ── On real projects (a Test home), over the fake host ─────────────────────────────────
 
 // It launches agents, which start on Windows only for now.
-#[cfg(any(windows, target_os = "macos"))]
 mod real_projects {
     use keitora_surfaces::{Sessions as _, Tasks as _};
     use std::sync::Arc;

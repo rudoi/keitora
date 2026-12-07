@@ -76,6 +76,15 @@ pub fn restart_terminated_refusal(resolved: &str, worktree: &str) -> String {
     format!("{resolved}/{worktree} is terminated; launch it instead")
 }
 
+/// Why removing the active project is refused: the user switches to another one first.
+pub const REMOVE_ACTIVE_PROJECT: &str = "Switch to another project first";
+
+/// Why the project registered as `key` may not be removed while `active` is the active
+/// project's key: the active project stays registered.
+pub fn remove_project_refusal(key: &str, active: Option<&str>) -> Option<String> {
+    (active == Some(key)).then(|| REMOVE_ACTIVE_PROJECT.to_string())
+}
+
 /// Why a herdr pin is refused: a blank path (`None` clears the pin and is no refusal).
 pub fn herdr_path_refusal(path: Option<&str>) -> Option<String> {
     path.is_some_and(|p| p.trim().is_empty())
@@ -215,6 +224,16 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_the_active_project_is_refused_removal() {
+        assert_eq!(
+            remove_project_refusal("proj", Some("proj")).as_deref(),
+            Some(REMOVE_ACTIVE_PROJECT)
+        );
+        assert_eq!(remove_project_refusal("other-proj", Some("proj")), None);
+        assert_eq!(remove_project_refusal("proj", None), None);
     }
 
     #[test]

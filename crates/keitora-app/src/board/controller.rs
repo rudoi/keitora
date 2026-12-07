@@ -1,11 +1,14 @@
-//! The board's controller: the one place a board intent becomes a Surface call. It holds
-//! no state and raises no toast; `BoardStore::begin` decides whether an intent runs and
-//! `BoardStore::settle` folds its result (`store/intents.rs`).
+//! The board's controller: the one place a board intent, or a task call of the inspector
+//! or the task form, becomes a Surface call. It holds no state and raises no toast;
+//! `BoardStore::begin` decides whether an intent runs and `BoardStore::settle` folds its
+//! result (`store/intents.rs`), and `task_calls::fold` reads a task call's answer.
 
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use keitora_surfaces::tasks::{BoardSnapshot, ClaimResult, DispatchOutcome};
 use keitora_surfaces::{BackendError, EventReceiver, Keitora};
+
+use super::task_calls::{TaskCall, TaskCallDone};
 
 /// Something the board asks the backend to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +67,39 @@ impl BoardController {
                 .boxed(),
         };
         async move { (intent, done.await) }.boxed()
+    }
+
+    /// Run a task call (the inspector's and the task form's; see `task_calls`). Only
+    /// whether an action went through is read.
+    pub fn call(&self, call: &TaskCall) -> BoxFuture<'static, TaskCallDone> {
+        let t = &self.keitora.tasks;
+        match call {
+            TaskCall::Get { id } => t
+                .task_get(*id)
+                .map(|r| TaskCallDone::Detail(r.map(|d| d.map(Box::new))))
+                .boxed(),
+            TaskCall::Done { id, actor } => t
+                .task_done(*id, actor)
+                .map(|r| TaskCallDone::Unit(r.map(drop)))
+                .boxed(),
+            TaskCall::Unclaim { id, actor } => {
+                t.task_unclaim(*id, actor).map(TaskCallDone::Unit).boxed()
+            }
+            TaskCall::Delete { id } => t.task_delete(*id).map(TaskCallDone::Unit).boxed(),
+            TaskCall::Create {
+                title,
+                description,
+                priority,
+                tags,
+            } => t
+                .task_new(title, description, *priority, tags.clone())
+                .map(|r| TaskCallDone::Unit(r.map(drop)))
+                .boxed(),
+            TaskCall::Update { id, patch } => t
+                .task_update(*id, patch.clone())
+                .map(TaskCallDone::Unit)
+                .boxed(),
+        }
     }
 }
 

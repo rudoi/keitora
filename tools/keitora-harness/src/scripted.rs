@@ -21,7 +21,16 @@ pub fn input_move(at: Point<Pixels>, pressed: bool) -> PlatformInput {
 
 /// Press on the header of the group at `index`, and move past the drag threshold.
 pub fn lift(window: &mut Window, cx: &mut App, rail: &Entity<RailView>, index: usize) -> bool {
-    let Some(head) = rail.read(cx).store().layout().heads.get(index).copied() else {
+    let Some(head) = rail
+        .read(cx)
+        .model()
+        .read(cx)
+        .store()
+        .layout()
+        .heads
+        .get(index)
+        .copied()
+    else {
         return false;
     };
     let at = point(px(150.), px((head.top + head.bottom) / 2.0));

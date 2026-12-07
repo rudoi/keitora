@@ -85,8 +85,8 @@ fn sessions_host_contract() {
     the_fake_host_keeps_the_contract();
 }
 
-/// The same, over the server with a Mac's rules.
-#[cfg(target_os = "macos")]
+/// The same, over the server with a Mac's rules (a fake system, so on every Unix).
+#[cfg(unix)]
 #[test]
 fn sessions_host_contract() {
     let (server, lane, env) = crate::server::lifecycle::mac_tests::fake_server();
@@ -94,11 +94,27 @@ fn sessions_host_contract() {
     the_fake_host_keeps_the_contract();
 }
 
-/// No server runs elsewhere: only the test host runs it.
+/// Where no server runs, no server host is built: without one a home has no sessions and
+/// so no live flows, which is what keeps them off such a system.
 #[cfg(not(any(windows, target_os = "macos")))]
 #[test]
-fn sessions_host_contract() {
-    the_fake_host_keeps_the_contract();
+fn no_server_host_is_built_where_no_server_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sb = keitora_test_home::TestHome::create(
+        &tmp.path().join("home"),
+        &keitora_surfaces::contract::World::standard(),
+    )
+    .unwrap();
+    let settings = sb.run_settings().unwrap();
+    let lanes = crate::ServerLanes {
+        lanes: Vec::new(),
+        pane_vars: Vec::new(),
+        herdr_home: tmp.path().join("herdr"),
+        herdr_pin: None,
+        login_tools: None,
+    };
+    let refused = home_host(&lanes, None, &[], &settings, None).err();
+    assert!(refused.is_some_and(|why| why.contains("Windows and macOS")));
 }
 
 #[test]
@@ -175,7 +191,6 @@ fn a_slow_stop_is_left_to_finish_on_its_own_thread() {
     let _ = tx.send(());
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 mod on_a_fake_os {
     use super::*;
     use crate::server::herdr::{HerdrError, RawOutput};
@@ -275,6 +290,11 @@ mod on_a_fake_os {
         let vars = vars();
         let data = root.join("data");
         let spec = LiveShellSpec {
+            rules: if cfg!(windows) {
+                &crate::server::platform::WindowsRules
+            } else {
+                &crate::server::platform::MacRules
+            },
             server: crate::server::ServerSettings::for_tests(
                 BIN.into(),
                 keitora_core::run::DataLayout::new(&data).herdr_home,

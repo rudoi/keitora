@@ -16,10 +16,10 @@ impl Rig {
     }
 
     fn lane_action(&self, cx: &mut TestAppContext, key: &str, wt: &str, action: PendingAction) {
-        let rail = self.rail.clone();
+        let model = self.model.clone();
         let (key, wt) = (key.to_string(), wt.to_string());
         self.act(cx, move |_, cx| {
-            rail.update(cx, |r, cx| r.lane_action(&key, Some(&wt), action, cx))
+            model.update(cx, |m, cx| m.lane_action(&key, Some(&wt), action, cx))
         });
     }
 }
@@ -50,14 +50,14 @@ fn typing_and_clicks_never_reach_what_the_overlay_covers(cx: &mut TestAppContext
     let r = open(cx, "normal");
     let lane = r.visible_lane(cx).expect("a lane");
     let line = r.input_line(&lane);
-    let selected = cx.read(|cx| r.rail.read(cx).store().focus_target().worktree);
+    let selected = cx.read(|cx| r.model.read(cx).store().focus_target().worktree);
     r.click(cx, ids::lane_diff("my-game", "alpha"));
     r.type_text(cx, "zz");
     assert_eq!(r.input_line(&lane), line, "the pane got no keys");
     // A click on a lane under the overlay doesn't select it.
     r.click(cx, ids::lane("my-game", "charlie"));
     assert_eq!(
-        cx.read(|cx| r.rail.read(cx).store().focus_target().worktree),
+        cx.read(|cx| r.model.read(cx).store().focus_target().worktree),
         selected
     );
     assert!(r.diff_open(cx).is_some());
@@ -87,9 +87,9 @@ fn a_switch_away_closes_it_and_a_switch_to_open_keeps_it(cx: &mut TestAppContext
     assert_eq!(open.0, "shared-tools");
     assert_eq!(r.mock.diff_watchers("my-game", "alpha"), 0);
     // A plain switch away closes it.
-    let rail = r.rail.clone();
+    let model = r.model.clone();
     r.act(cx, move |_, cx| {
-        rail.update(cx, |rl, cx| rl.select_lane("my-game", "main", cx))
+        model.update(cx, |m, cx| m.select_lane("my-game", "main", cx))
     });
     for _ in 0..6 {
         r.settle(cx);
@@ -102,9 +102,9 @@ fn a_switch_away_closes_it_and_a_switch_to_open_keeps_it(cx: &mut TestAppContext
 fn a_lane_shown_under_the_overlay_doesnt_take_the_keyboard(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.lane_action(cx, "my-game", "alpha", PendingAction::Diff);
-    let rail = r.rail.clone();
+    let model = r.model.clone();
     r.act(cx, move |_, cx| {
-        rail.update(cx, |rl, cx| rl.select_lane("my-game", "charlie", cx))
+        model.update(cx, |m, cx| m.select_lane("my-game", "charlie", cx))
     });
     assert_eq!(r.visible_lane(cx).as_deref(), Some("my-game/charlie"));
     // Escape still reaches the diff view, which closes.

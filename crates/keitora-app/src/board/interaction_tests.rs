@@ -297,13 +297,12 @@ fn a_drop_on_open_releases_an_assigned_card(cx: &mut TestAppContext) {
 fn refused_drops_call_nothing_and_snap_back(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.mock.clear_log();
-    // Blocked; active; reserved on main dropped on bravo; on its own assignee; an
-    // unassigned card on Open; anything on an offline row.
+    // Blocked; active; reserved on main dropped on bravo; an unassigned card on Open;
+    // anything on an offline row.
     for (id, lane) in [
         (21, "bravo"),
         (12, "bravo"),
         (15, "bravo"),
-        (16, "bravo"),
         (20, "open"),
         (20, "charlie"),
     ] {
@@ -314,6 +313,25 @@ fn refused_drops_call_nothing_and_snap_back(cx: &mut TestAppContext) {
     assert_eq!(r.row_ids(cx, "main"), [12, 15]);
     assert_eq!(r.row_ids(cx, "bravo"), [16, 24]);
     assert_eq!(r.open_ids(cx), [18, 19, 20, 21, 22]);
+    assert!(!r.exists(cx, ids::BOARD_ERROR));
+}
+
+/// A card dropped on the worktree that already holds it is applied as the store allows
+/// (the backend's idempotent re-apply), and stays where it is.
+#[gpui::test]
+fn a_drop_on_its_own_assignee_reapplies_it(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.mock.clear_log();
+    r.drag_drop(cx, 16, "bravo");
+    assert_eq!(
+        r.actions(),
+        [Action::DispatchApply {
+            worktree: "bravo".into(),
+            task_id: 16
+        }]
+    );
+    assert!(!r.dragging(cx));
+    assert_eq!(r.row_ids(cx, "bravo"), [16, 24]);
     assert!(!r.exists(cx, ids::BOARD_ERROR));
 }
 
@@ -686,13 +704,13 @@ fn an_open_menu_follows_its_targets_and_a_stale_pick_does_nothing(cx: &mut TestA
     r.press(cx, "d");
     assert!(targets(&r.texts(cx)).contains(&"@bravo → dispatch".to_string()));
     // bravo goes offline while the menu is open.
-    let mut sessions = cx.read(|cx| r.rail.read(cx).store().snap.sessions.clone());
+    let mut sessions = cx.read(|cx| r.model.read(cx).store().snap.sessions.clone());
     for s in &mut sessions {
         if s.worktree == "bravo" {
             s.state = keitora_surfaces::SessionState::Offline;
         }
     }
-    r.rail.update(cx, |rail, cx| {
+    r.model.update(cx, |rail, cx| {
         rail.apply(vec![crate::store::Update::Sessions(sessions)], cx)
     });
     cx.run_until_parked();

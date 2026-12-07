@@ -68,6 +68,7 @@ use crate::drag::GroupDrag;
 use crate::ids;
 use crate::marquee::{self, HeldMarquee, MarqueeClock};
 use crate::menu::{fill, OnPick};
+use crate::model::AppModel;
 use crate::motion::{
     self, block_pulses, sprite_motion, PulseClock, BLOCK_GLOW, BLOCK_SHAPE, WORK_DOT,
 };
@@ -151,15 +152,29 @@ const LANE_GROUP: &str = "rail-lane";
 /// The header and lane action buttons (`.rail-group-act`, `.lane-diff-btn`).
 const ACT_SIZE: f32 = 22.0;
 
-/// The way back to the rail from a group's handlers.
+/// The way back to the rail (its UI) and the App model (its actions) from a group's
+/// handlers.
 #[derive(Clone)]
 struct Hooks {
     rail: WeakEntity<RailView>,
+    model: WeakEntity<AppModel>,
 }
 
 impl Hooks {
     fn run(&self, cx: &mut App, f: impl FnOnce(&mut RailView, &mut Context<RailView>)) {
         let _ = self.rail.update(cx, f);
+    }
+
+    /// A click handler that runs `f` on the App model and stops the click there.
+    fn act(
+        &self,
+        f: impl Fn(&mut AppModel, &mut Context<AppModel>) + 'static,
+    ) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static {
+        let model = self.model.clone();
+        move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = model.update(cx, &f);
+        }
     }
 
     /// A click handler that runs `f` on the rail and stops the click there, so a button
@@ -185,7 +200,11 @@ impl Hooks {
         let Some(rail) = self.rail.upgrade() else {
             return menu;
         };
-        let Some(rows) = rail.read(cx).store().project_menu(key) else {
+        let Some(rows) = self
+            .model
+            .upgrade()
+            .and_then(|m| m.read(cx).store().project_menu(key))
+        else {
             return menu;
         };
         let opened = OpenedMenu::Project {
@@ -201,7 +220,11 @@ impl Hooks {
         let Some(rail) = self.rail.upgrade() else {
             return menu;
         };
-        let Some(rows) = rail.read(cx).store().worktree_menu(key, name) else {
+        let Some(rows) = self
+            .model
+            .upgrade()
+            .and_then(|m| m.read(cx).store().worktree_menu(key, name))
+        else {
             return menu;
         };
         let opened = OpenedMenu::Worktree {
@@ -626,13 +649,14 @@ impl GroupView {
     pub fn new(
         props: GroupProps,
         rail: WeakEntity<RailView>,
+        model: WeakEntity<AppModel>,
         rail_focus: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut v = GroupView {
             cache: Cache::new(&props, RailTheme::of(cx)),
             props,
-            hooks: Hooks { rail },
+            hooks: Hooks { rail, model },
             more_focus: cx.focus_handle().tab_stop(true),
             grip_focus: cx.focus_handle().tab_stop(true),
             toggle_focus: cx.focus_handle().tab_stop(true),
@@ -783,7 +807,7 @@ impl GroupView {
             .hooks
             .rail
             .upgrade()
-            .filter(|r| r.read(cx).wants_reorder_key(&k))
+            .filter(|r| r.read(cx).wants_reorder_key(&k, cx))
         else {
             cx.propagate();
             return;
@@ -1306,9 +1330,9 @@ fn head_toggle(
         .bg(hsla(head_bg))
         .shadow(edges)
         .cursor_pointer()
-        .on_click(h.click({
+        .on_click(h.act({
             let key = key.clone();
-            move |r, cx| r.toggle_group(&key, cx)
+            move |m, cx| m.toggle_group(&key, cx)
         }))
         // Past GPUI's drag threshold the press becomes a reorder drag, and the click
         // (the toggle) never fires.
@@ -1578,7 +1602,7 @@ fn head_actions(
                 .role(Role::Button)
                 .aria_label(c.c.names.add.clone())
                 .when(p.dragging, |d| d.invisible())
-                .on_click(h.click(move |r, cx| r.new_worktree(&key, cx)))
+                .on_click(h.act(move |m, cx| m.new_worktree(&key, cx)))
                 .test_support(),
             focus.add,
             c.ring,
@@ -2017,18 +2041,18 @@ fn lane_actions(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
         .gap(px(1.))
         .child(stop(
             button(&l.folder, "folder-open", "Open folder", &l.folder_name)
-                .on_click(h.click({
+                .on_click(h.act({
                     let (k, n) = (k.clone(), n.clone());
-                    move |r, cx| r.open_lane(&k, &n, OpenTarget::Folder, cx)
+                    move |m, cx| m.open_lane(&k, &n, OpenTarget::Folder, cx)
                 }))
                 .test_support(),
             focus.map(|f| &f.folder),
         ))
         .child(stop(
             button(&l.shell, "square-terminal", shell, &l.shell_name)
-                .on_click(h.click({
+                .on_click(h.act({
                     let (k, n) = (k.clone(), n.clone());
-                    move |r, cx| r.open_lane(&k, &n, OpenTarget::Shell, cx)
+                    move |m, cx| m.open_lane(&k, &n, OpenTarget::Shell, cx)
                 }))
                 .test_support(),
             focus.map(|f| &f.shell),
@@ -2075,7 +2099,7 @@ fn lane_row(row: &LaneRow<'_>, c: &Ctx<'_>) -> AnyElement {
                     let _ = me.update(cx, |g, cx| g.lane_hover(&hovered, *on, cx));
                 })
             })
-            .on_click(c.h.click(move |r, cx| r.select_lane(&k, &n, cx)))
+            .on_click(c.h.act(move |m, cx| m.select_lane(&k, &n, cx)))
             .context_menu(move |menu, _, cx| h2.worktree_menu(menu, &k2, &n2, cx))
             .into_any_element()
     } else {
@@ -2468,7 +2492,7 @@ impl Render for DragPreview {
             .rail
             .as_ref()
             .and_then(|r| r.upgrade())
-            .and_then(|rail| rail.read(cx).drop_line_in_window())
+            .and_then(|rail| rail.read(cx).drop_line_in_window(cx))
             .map(|(y, left, width)| {
                 let mouse = window.mouse_position();
                 let origin = (

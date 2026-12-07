@@ -1,11 +1,8 @@
 //! Writes to the project registry (the user config listing every registered project) and
 //! the change events that tell the UI to reload.
 //!
-//! The registry is the user config at [`keitora_tasks::user_config_path`]. The writers
-//! this module owns (reorder, set active, onboarding's register step) have an `_at` form
-//! over an explicit registry file, which the production form calls with that path; tests
-//! use a temp file. Legacy migration and removal write through `keitora_tasks`' own
-//! registry path, so tests keep off them.
+//! Every writer takes the registry file it writes (`registry`): the host passes its
+//! home's registry, and tests pass a temp file.
 //!
 //! **Locking.** [`UserConfig::write_lock`] serializes load → change → save cycles and is
 //! not reentrant. Each writer documents whether it takes it; never call one that does
@@ -13,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use keitora_tasks::{ProjectConfig, UserConfig};
+use keitora_tasks::{PathRoots, ProjectConfig, UserConfig};
 
 use super::summary::{project_summary, ProjectSummary};
 use crate::EmitSink;
@@ -47,25 +44,14 @@ pub fn emit_worktrees_changed(sink: &dyn EmitSink) {
     sink.emit(WORKTREES_CHANGED, serde_json::Value::Null);
 }
 
-fn registry_path() -> Result<PathBuf, String> {
-    keitora_tasks::user_config_path().map_err(|e| e.to_string())
-}
-
 /// Tell the UI that only the projects' display order changed: a dedicated event, so
 /// consumers of [`PROJECT_CHANGED`] (project reload, diff refresh) are not re-run.
 pub fn emit_projects_reordered(sink: &dyn EmitSink) {
     sink.emit(PROJECTS_REORDERED, serde_json::Value::Null);
 }
 
-/// Persist a new project display order, then [`emit_projects_reordered`]. `order` may be
-/// partial (see `UserConfig::set_project_order`). Takes the registry write lock.
-pub fn reorder_projects(order: Vec<String>, sink: &dyn EmitSink) -> Result<(), String> {
-    reorder_projects_at(&registry_path()?, order)?;
-    emit_projects_reordered(sink);
-    Ok(())
-}
-
-/// [`reorder_projects`]' write, to the registry at `registry`. Takes the write lock.
+/// Persist a new project display order to the registry at `registry`. `order` may be
+/// partial (see `UserConfig::set_project_order`). Takes the write lock.
 pub fn reorder_projects_at(registry: &Path, order: Vec<String>) -> Result<(), String> {
     UserConfig::update_at(registry, |user_cfg| {
         user_cfg.set_project_order(order);
@@ -75,13 +61,8 @@ pub fn reorder_projects_at(registry: &Path, order: Vec<String>) -> Result<(), St
     .map_err(|e| e.to_string())
 }
 
-/// Make the project registered as `name` the active one. Refused when no such project is
-/// registered. Takes the registry write lock.
-pub fn set_active(name: &str) -> Result<(), String> {
-    set_active_at(&registry_path()?, name)
-}
-
-/// [`set_active`] on the registry at `registry`. Takes the write lock.
+/// Make the project registered as `name` the active one in the registry at `registry`.
+/// Refused when no such project is registered. Takes the write lock.
 pub fn set_active_at(registry: &Path, name: &str) -> Result<(), String> {
     let switched = UserConfig::update_at(registry, |user_cfg| {
         let known = user_cfg.projects.contains_key(name);
@@ -106,8 +87,8 @@ pub struct Onboarded {
     pub summary: ProjectSummary,
 }
 
-/// Register the folder at `path` as a project and make it active: it must be a git
-/// repository; a legacy in-tree `task-config.json` is migrated (writing a
+/// Register the folder at `path` as a project in `registry` and make it active: it must
+/// be a git repository; a legacy in-tree `task-config.json` is migrated (writing a
 /// `keitora.toml`); otherwise no `keitora.toml` is required.
 ///
 /// A folder already registered (as a project's root or one of its configured worktrees)
@@ -115,19 +96,15 @@ pub struct Onboarded {
 /// (see [`keitora_tasks::registration_for`]): two projects with one name would share
 /// sessions, a task DB and a worktrees folder. All of it (the check, registering,
 /// activating and the summary) happens under one registry write, so a refusal or a
-/// failure saves nothing.
+/// failure saves nothing. The legacy migration branch registers (in `registry`) before
+/// the name check runs: on that branch a colliding name is not refused yet.
 ///
 /// Validation, migration and naming run without the registry lock (migration takes it
-/// itself).
-pub fn onboard(path: &str) -> Result<Onboarded, String> {
-    onboard_at(&registry_path()?, path)
-}
-
-/// [`onboard`] against the registry at `registry`. The legacy migration branch registers
-/// (in `registry`) before the name check runs: on that branch a colliding name is not
-/// refused yet.
-pub fn onboard_at(registry: &Path, path: &str) -> Result<Onboarded, String> {
-    onboard_with(registry, path, true, registered_summary)
+/// itself). The project resolves under `roots`.
+pub fn onboard_at(registry: &Path, path: &str, roots: &PathRoots) -> Result<Onboarded, String> {
+    onboard_with(registry, path, true, roots, |user_cfg, key| {
+        registered_summary(user_cfg, key, roots)
+    })
 }
 
 /// Register the git repository at `path` in `registry` as [`onboard_at`] does, but leave
@@ -135,9 +112,9 @@ pub fn onboard_at(registry: &Path, path: &str) -> Result<Onboarded, String> {
 /// the new one), and write nothing but the registry: a folder holding an in-tree legacy
 /// config, which onboarding would migrate into a `keitora.toml`, is refused. The summary
 /// says whether the project is the active one.
-pub fn register_at(registry: &Path, path: &str) -> Result<Onboarded, String> {
-    onboard_with(registry, path, false, |user_cfg, key| {
-        let mut summary = registered_summary(user_cfg, key)?;
+pub fn register_at(registry: &Path, path: &str, roots: &PathRoots) -> Result<Onboarded, String> {
+    onboard_with(registry, path, false, roots, |user_cfg, key| {
+        let mut summary = registered_summary(user_cfg, key, roots)?;
         summary.active = user_cfg.active.as_deref() == Some(key);
         Ok(summary)
     })
@@ -149,6 +126,7 @@ fn onboard_with(
     registry: &Path,
     path: &str,
     activate: bool,
+    roots: &PathRoots,
     summarize: impl FnOnce(&UserConfig, &str) -> Result<ProjectSummary, String>,
 ) -> Result<Onboarded, String> {
     let root = Path::new(path);
@@ -180,7 +158,7 @@ fn onboard_with(
     let toml_path = root.join("keitora.toml");
     let committed = toml_path.exists();
     let project_name = if committed {
-        ProjectConfig::load(root)
+        ProjectConfig::load_raw(root)
             .map_err(|e| e.to_string())?
             .project
             .name
@@ -191,12 +169,12 @@ fn onboard_with(
                 legacy.display()
             ));
         }
-        keitora_tasks::migrate_legacy(registry, &legacy).map_err(|e| e.to_string())?;
+        keitora_tasks::migrate_legacy(registry, &legacy, roots).map_err(|e| e.to_string())?;
         // migrate_legacy may derive a project root other than `root` for unusual
         // layouts; if the keitora.toml didn't land here, fall back to a file-less
         // registration named for the picked folder rather than erroring out.
         if root.join("keitora.toml").exists() {
-            ProjectConfig::load(root)
+            ProjectConfig::load_raw(root)
                 .map_err(|e| e.to_string())?
                 .project
                 .name
@@ -210,28 +188,40 @@ fn onboard_with(
     // 3. Check, register (or reuse), activate and summarize in one registry write; the
     //    check itself runs before the lock. (Migration already registers; the folder then
     //    comes back as its own key.)
-    keitora_tasks::register_checked(registry, &project_name, root, committed, |user_cfg, key| {
-        if activate {
-            user_cfg.set_active(key);
-        }
-        let summary = summarize(user_cfg, key)?;
-        Ok(Onboarded {
-            root: user_cfg.projects[key].path.clone(),
-            name: key.to_string(),
-            summary,
-        })
-    })
+    keitora_tasks::register_checked(
+        registry,
+        &project_name,
+        root,
+        committed,
+        roots,
+        |user_cfg, key| {
+            if activate {
+                user_cfg.set_active(key);
+            }
+            let summary = summarize(user_cfg, key)?;
+            Ok(Onboarded {
+                root: user_cfg.projects[key].path.clone(),
+                name: key.to_string(),
+                summary,
+            })
+        },
+    )
 }
 
 /// The summary of the project just registered as `name` in `user_cfg`, from its effective
 /// config (scaffold defaults for a file-less project, the committed file otherwise, plus
-/// per-machine overrides). Marked active, and named by its resolved name.
-pub fn registered_summary(user_cfg: &UserConfig, name: &str) -> Result<ProjectSummary, String> {
+/// per-machine overrides, resolved under `roots`). Marked active, and named by its
+/// resolved name.
+pub fn registered_summary(
+    user_cfg: &UserConfig,
+    name: &str,
+    roots: &PathRoots,
+) -> Result<ProjectSummary, String> {
     let pref = user_cfg
         .projects
         .get(name)
         .ok_or_else(|| "project missing from registry after register".to_string())?;
-    let pc = keitora_tasks::effective_config(pref).map_err(|e| e.to_string())?;
+    let pc = keitora_tasks::effective_config(pref, roots).map_err(|e| e.to_string())?;
     Ok(project_summary(&pc, true))
 }
 
@@ -250,41 +240,13 @@ pub fn find_in_tree_legacy(root: &Path) -> Option<PathBuf> {
     .find(|p| p.exists())
 }
 
-/// A legacy `task-config.json`, if one exists, so onboarding can offer to import it
-/// rather than silently writing a `keitora.toml`.
-pub fn detect_legacy() -> Option<String> {
-    keitora_tasks::find_legacy_config()
-        .filter(|p| p.exists())
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-/// Migrate the legacy `task-config.json` (if any) into a committed `keitora.toml`,
-/// registering and activating the project. `None` (not an error) when there is no legacy
-/// config. Migration takes the registry write lock itself.
-pub fn migrate_legacy() -> Result<Option<ProjectConfig>, String> {
-    let legacy = match keitora_tasks::find_legacy_config() {
-        Some(p) if p.exists() => p,
-        _ => return Ok(None),
-    };
-    let (pc, _wrote) =
-        keitora_tasks::migrate_legacy(&registry_path()?, &legacy).map_err(|e| e.to_string())?;
-    Ok(Some(pc))
-}
-
-/// Remove the project registered as `name` (clearing `active` if it pointed at it).
-/// Returns its resolved name, read before the entry goes, since session keys carry it.
-/// The removal takes the registry write lock itself.
-pub fn remove_project(name: &str) -> Result<String, String> {
-    remove_project_at(&registry_path()?, name)
-}
-
-/// [`remove_project`] on the registry at `registry`: reads the resolved name, then
-/// removes the entry (clearing `active` if it pointed at it). Takes the registry write
-/// lock; an unknown key changes nothing.
-pub fn remove_project_at(registry: &Path, name: &str) -> Result<String, String> {
+/// Remove the project registered as `name` from the registry at `registry`: reads the
+/// resolved name (session keys carry it), then removes the entry (clearing `active` if it
+/// pointed at it). Takes the registry write lock; an unknown key changes nothing.
+pub fn remove_project_at(registry: &Path, name: &str, roots: &PathRoots) -> Result<String, String> {
     let _registry = UserConfig::write_lock();
     let resolved = UserConfig::load_from(registry)
-        .map(|user| resolved_project_name(&user, name))
+        .map(|user| resolved_project_name(&user, name, roots))
         .unwrap_or_else(|_| name.to_string());
     keitora_tasks::remove_project_from_registry_at(registry, name).map_err(|e| e.to_string())?;
     Ok(resolved)
@@ -293,9 +255,9 @@ pub fn remove_project_at(registry: &Path, name: &str) -> Result<String, String> 
 /// The registry's active project, named by its registry key (as the project list names
 /// it), or `None` when no registered project is active or it can't be resolved. Only the
 /// registry decides: no `$KEITORA_PROJECT`, no working-directory match.
-pub fn active_summary(user: &UserConfig) -> Option<ProjectSummary> {
+pub fn active_summary(user: &UserConfig, roots: &PathRoots) -> Option<ProjectSummary> {
     let (key, pref) = user.active_project()?;
-    let pc = keitora_tasks::effective_config(pref).ok()?;
+    let pc = keitora_tasks::effective_config(pref, roots).ok()?;
     let mut summary = project_summary(&pc, true);
     summary.name = key.to_string();
     Some(summary)
@@ -303,8 +265,12 @@ pub fn active_summary(user: &UserConfig) -> Option<ProjectSummary> {
 
 /// The resolved name (`[project].name`) of the project registered as `registry_name`;
 /// the registry name itself when it cannot be resolved.
-pub(crate) fn resolved_project_name(user: &UserConfig, registry_name: &str) -> String {
-    keitora_tasks::registered_name(user, registry_name)
+pub(crate) fn resolved_project_name(
+    user: &UserConfig,
+    registry_name: &str,
+    roots: &PathRoots,
+) -> String {
+    keitora_tasks::registered_name(user, registry_name, roots)
 }
 
 #[cfg(test)]
@@ -406,16 +372,17 @@ mod tests {
 
     #[test]
     fn onboarding_refuses_a_missing_folder_or_one_without_git() {
+        let roots = keitora_tasks::TempRoots::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = registry(tmp.path());
         let missing = tmp.path().join("nope").to_string_lossy().into_owned();
         assert_eq!(
-            onboard_at(&reg, &missing).unwrap_err(),
+            onboard_at(&reg, &missing, &roots).unwrap_err(),
             format!("Path is not a directory: {missing}")
         );
         let plain = dir(tmp.path(), "plain").to_string_lossy().into_owned();
         assert_eq!(
-            onboard_at(&reg, &plain).unwrap_err(),
+            onboard_at(&reg, &plain, &roots).unwrap_err(),
             format!("Path is not a git repository (no .git): {plain}")
         );
         assert!(!reg.exists(), "a refused folder writes nothing");
@@ -423,12 +390,13 @@ mod tests {
 
     #[test]
     fn onboarding_a_fileless_repo_registers_its_basename_and_activates_it() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = saved_two_projects(tmp.path());
         let repo = dir(tmp.path(), "my-game");
         dir(&repo, ".git");
-        let o = onboard_at(&reg, &repo.to_string_lossy()).unwrap();
+        let o = onboard_at(&reg, &repo.to_string_lossy(), &roots).unwrap();
         let (name, root) = (o.name, o.root);
         let user = UserConfig::load_from(&reg).unwrap();
         assert_eq!(name, "my-game");
@@ -440,23 +408,24 @@ mod tests {
         assert!(saved.projects.contains_key("alpha"), "others are kept");
         assert_eq!(saved.active, user.active);
 
-        let summary = registered_summary(&user, &name).unwrap();
+        let summary = registered_summary(&user, &name, &roots).unwrap();
         assert_eq!(summary.name, "my-game");
         assert!(summary.active);
-        assert!(registered_summary(&user, "gamma").is_err());
+        assert!(registered_summary(&user, "gamma", &roots).is_err());
     }
 
     /// Registering leaves the registry's active project as it was, and writes only the
     /// registry.
     #[test]
     fn registering_a_repo_never_switches_the_active_project() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = saved_two_projects(tmp.path());
         let active = UserConfig::load_from(&reg).unwrap().active;
         let repo = dir(tmp.path(), "my-game");
         dir(&repo, ".git");
-        let o = register_at(&reg, &repo.to_string_lossy()).unwrap();
+        let o = register_at(&reg, &repo.to_string_lossy(), &roots).unwrap();
         assert_eq!(o.name, "my-game");
         assert!(!o.summary.active);
         let saved = UserConfig::load_from(&reg).unwrap();
@@ -469,6 +438,7 @@ mod tests {
     /// registering refuses it and writes nothing.
     #[test]
     fn registering_a_legacy_repo_is_refused_and_writes_nothing() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = saved_two_projects(tmp.path());
@@ -477,7 +447,7 @@ mod tests {
         dir(&repo, ".git");
         let shared = dir(&repo, "shared");
         std::fs::write(shared.join("task-config.json"), b"{}").unwrap();
-        let err = register_at(&reg, &repo.to_string_lossy()).unwrap_err();
+        let err = register_at(&reg, &repo.to_string_lossy(), &roots).unwrap_err();
         assert!(err.contains("import it from your Keitora"), "{err}");
         assert_eq!(std::fs::read(&reg).unwrap(), before);
         assert!(!repo.join("keitora.toml").exists());
@@ -485,6 +455,7 @@ mod tests {
 
     #[test]
     fn onboarding_a_repo_with_a_committed_file_uses_its_name() {
+        let roots = keitora_tasks::TempRoots::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = registry(tmp.path());
         let repo = dir(tmp.path(), "repo-dir");
@@ -494,18 +465,22 @@ mod tests {
             "[project]\nname = \"proj\"\n\n[tasks]\ndb_path = \"tasks.db\"\n",
         )
         .unwrap();
-        let o = onboard_at(&reg, &repo.to_string_lossy()).unwrap();
+        let o = onboard_at(&reg, &repo.to_string_lossy(), &roots).unwrap();
         let name = o.name;
         let user = UserConfig::load_from(&reg).unwrap();
         assert_eq!(name, "proj");
         // The summary is named by the resolved name, as onboarding always returned it.
-        assert_eq!(registered_summary(&user, "proj").unwrap().name, "proj");
+        assert_eq!(
+            registered_summary(&user, "proj", &roots).unwrap().name,
+            "proj"
+        );
     }
 
     /// A second clone whose committed name matches a registered project is refused, and
     /// the registry is left exactly as it was.
     #[test]
     fn onboarding_a_second_clone_with_the_same_name_is_refused() {
+        let roots = keitora_tasks::TempRoots::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = registry(tmp.path());
         let first = dir(&dir(tmp.path(), "repos"), "proj");
@@ -518,9 +493,9 @@ mod tests {
             )
             .unwrap();
         }
-        onboard_at(&reg, &first.to_string_lossy()).unwrap();
+        onboard_at(&reg, &first.to_string_lossy(), &roots).unwrap();
         let before = std::fs::read(&reg).unwrap();
-        let err = onboard_at(&reg, &clone.to_string_lossy()).unwrap_err();
+        let err = onboard_at(&reg, &clone.to_string_lossy(), &roots).unwrap_err();
         assert!(err.contains("already registered"), "{err}");
         assert_eq!(std::fs::read(&reg).unwrap(), before, "nothing was written");
     }
@@ -529,12 +504,13 @@ mod tests {
     /// under its existing key: no second key for the same folder.
     #[test]
     fn onboarding_a_registered_folder_again_reuses_its_key() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = saved_two_projects(tmp.path());
         let alpha = tmp.path().join("alpha-dir");
         dir(&alpha, ".git");
-        let o = onboard_at(&reg, &alpha.to_string_lossy()).unwrap();
+        let o = onboard_at(&reg, &alpha.to_string_lossy(), &roots).unwrap();
         assert_eq!(o.name, "alpha");
         let saved = UserConfig::load_from(&reg).unwrap();
         assert_eq!(saved.projects.len(), 2, "no duplicate key");
@@ -545,13 +521,13 @@ mod tests {
     /// registered nor active, so no caller is left half-switched.
     #[test]
     fn a_failed_summary_leaves_the_registry_untouched() {
-        let _env = keitora_tasks::test_env::EnvOverride::isolated();
+        let roots = keitora_tasks::TempRoots::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = saved_two_projects(tmp.path());
         let before = std::fs::read(&reg).unwrap();
         let repo = dir(tmp.path(), "my-game");
         dir(&repo, ".git");
-        let err = onboard_with(&reg, &repo.to_string_lossy(), true, |_, _| {
+        let err = onboard_with(&reg, &repo.to_string_lossy(), true, &roots, |_, _| {
             Err("keitora.toml changed underneath".to_string())
         })
         .unwrap_err();
@@ -561,6 +537,7 @@ mod tests {
 
     #[test]
     fn onboarding_a_legacy_repo_registers_it_in_the_given_registry() {
+        let roots = keitora_tasks::TempRoots::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let reg = base
@@ -585,7 +562,7 @@ mod tests {
         );
         std::fs::write(shared.join("task-config.json"), json).unwrap();
 
-        let o = onboard_at(&reg, &repo.to_string_lossy()).unwrap();
+        let o = onboard_at(&reg, &repo.to_string_lossy(), &roots).unwrap();
 
         assert_eq!(o.name, "keitora");
         assert!(
@@ -618,17 +595,21 @@ mod tests {
 
     #[test]
     fn removing_at_a_path_drops_the_entry_clears_active_and_reports_the_resolved_name() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = saved_two_projects(tmp.path());
-        assert_eq!(remove_project_at(&reg, "alpha").unwrap(), "alpha-dir");
+        assert_eq!(
+            remove_project_at(&reg, "alpha", &roots).unwrap(),
+            "alpha-dir"
+        );
         let user = UserConfig::load_from(&reg).unwrap();
         assert!(!user.projects.contains_key("alpha"));
         assert!(user.projects.contains_key("beta"));
         assert_eq!(user.active, None, "the active project was removed");
 
         let before = std::fs::read(&reg).unwrap();
-        assert_eq!(remove_project_at(&reg, "gamma").unwrap(), "gamma");
+        assert_eq!(remove_project_at(&reg, "gamma", &roots).unwrap(), "gamma");
         assert_eq!(
             std::fs::read(&reg).unwrap(),
             before,
@@ -638,24 +619,30 @@ mod tests {
 
     #[test]
     fn the_active_summary_is_named_by_its_registry_key() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let reg = saved_two_projects(tmp.path());
         let mut user = UserConfig::load_from(&reg).unwrap();
-        let s = active_summary(&user).unwrap();
+        let s = active_summary(&user, &roots).unwrap();
         assert_eq!(
             (s.name.as_str(), s.resolved_name.as_str()),
             ("alpha", "alpha-dir")
         );
         assert!(s.active);
         user.active = None;
-        assert_eq!(active_summary(&user), None);
+        assert_eq!(active_summary(&user, &roots), None);
         user.active = Some("gone".into());
-        assert_eq!(active_summary(&user), None, "an active key with no entry");
+        assert_eq!(
+            active_summary(&user, &roots),
+            None,
+            "an active key with no entry"
+        );
     }
 
     #[test]
     fn a_removed_projects_resolved_name_falls_back_to_its_key() {
+        let roots = keitora_tasks::TempRoots::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let repo = dir(tmp.path(), "repo-dir");
         std::fs::write(
@@ -665,7 +652,7 @@ mod tests {
         .unwrap();
         let mut user = UserConfig::default();
         user.projects.insert("key".into(), ProjectRef::new(repo));
-        assert_eq!(resolved_project_name(&user, "key"), "proj");
-        assert_eq!(resolved_project_name(&user, "unknown"), "unknown");
+        assert_eq!(resolved_project_name(&user, "key", &roots), "proj");
+        assert_eq!(resolved_project_name(&user, "unknown", &roots), "unknown");
     }
 }

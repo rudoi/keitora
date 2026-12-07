@@ -50,6 +50,7 @@ use keitora_app::harness::board::BoardView;
 use keitora_app::harness::counters::{group_renders, rail_renders};
 use keitora_app::harness::focus::probe::{open_load_panes, ready_pane, Wake, START_TIMEOUT};
 use keitora_app::harness::focus::{FocusShell, View};
+use keitora_app::harness::model::AppModel;
 use keitora_app::harness::motion::pulses;
 use keitora_app::harness::proc_stats;
 use keitora_app::harness::process_metrics::{self, MemorySource};
@@ -123,13 +124,14 @@ impl Scenario for PerfRun {
         };
         let ScenarioCtx {
             window,
+            model,
             rail,
             shell,
             demo,
             ticker,
             ..
         } = ctx;
-        RailView::when_loaded(&rail.clone(), cx, move |cx| {
+        AppModel::when_loaded(&model, cx, move |cx| {
             start(window, rail, shell, demo, ticker, run, cx)
         });
     }
@@ -497,7 +499,7 @@ async fn wait_for_late_phases(rail: &Entity<RailView>, home: bool, cx: &mut Asyn
     let ex = cx.background_executor().clone();
     let deadline = Instant::now() + LATE_PHASES_TIMEOUT;
     while Instant::now() < deadline {
-        let settled = cx.update(|cx| rail.read(cx).activity_settled());
+        let settled = cx.update(|cx| rail.read(cx).model().read(cx).activity_settled());
         if late_phases_in(settled, home, &startup_phases::json()) {
             return;
         }
@@ -518,7 +520,7 @@ fn first_frame(
 ) {
     let first = proc_stats::since_start();
     startup_phases::stamp_at("first_frame", first);
-    let props = rail.read(cx).store().props().to_vec();
+    let props = rail.read(cx).model().read(cx).store().props().to_vec();
     let p = pulses(&props);
     let startup_only = {
         let mut r = report.borrow_mut();
@@ -740,7 +742,8 @@ fn tick_cost(
         }
         let before = group_renders();
         let t = Instant::now();
-        rail.update(cx, |v, cx| v.apply(ups, cx));
+        let model = rail.read(cx).model().clone();
+        model.update(cx, |m, cx| m.apply(ups, cx));
         applies.push(t.elapsed());
         let t = Instant::now();
         window.draw(cx).clear(cx);

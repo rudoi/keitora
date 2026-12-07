@@ -21,6 +21,7 @@ use super::BoardView;
 use crate::focus::metrics::MetricsSource;
 use crate::focus::{FocusOptions, FocusShell, Terminals, View};
 use crate::ids;
+use crate::model::AppModel;
 use crate::rail::{RailOptions, RailView};
 use crate::state_file::tests::TempDir;
 use crate::state_file::StateFile;
@@ -31,6 +32,7 @@ pub(super) struct Rig {
     pub shell: Entity<FocusShell>,
     pub board: Entity<BoardView>,
     pub rail: Entity<RailView>,
+    pub model: Entity<AppModel>,
     pub mock: Demo,
     /// What the mock's delays wait on.
     pub timer: Arc<ManualTimer>,
@@ -61,6 +63,7 @@ pub(super) fn open_sized(
         shell: s.shell,
         board,
         rail: s.rail,
+        model: s.model,
         mock: s.mock,
         timer: s.timer,
         _clip: s.clip,
@@ -72,6 +75,7 @@ pub(super) struct Shell {
     pub handle: AnyWindowHandle,
     pub shell: Entity<FocusShell>,
     pub rail: Entity<RailView>,
+    pub model: Entity<AppModel>,
     pub mock: Demo,
     pub timer: Arc<ManualTimer>,
     clip: TempDir,
@@ -106,6 +110,10 @@ pub(super) fn open_shell(
     let opts = RailOptions::in_memory(false);
     let clip = TempDir::new("board-clip");
     let clip_dir = clip.0.join("clip");
+    let model =
+        cx.update(|cx| cx.new(|cx| AppModel::new(rail_keitora, opts.store(clock), &opts, cx)));
+    let rail_model = model.clone();
+    let shell_model = model.clone();
     let (handle, shell) = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
@@ -118,8 +126,7 @@ pub(super) fn open_shell(
             cx,
             |window, cx| {
                 let rail = cx.new(|cx| {
-                    let store = opts.store(clock);
-                    let mut rail = RailView::new(rail_keitora, store, opts, cx);
+                    let mut rail = RailView::new(rail_model, cx);
                     rail.attach(window, cx);
                     rail
                 });
@@ -141,7 +148,7 @@ pub(super) fn open_shell(
                 crate::toast::host(window, cx);
                 crate::updates::init(updater, cx);
                 crate::pane_overlay_store::init(overlay_keitora, overlay_clock, cx);
-                cx.new(|cx| FocusShell::new(rail, focus, window, cx))
+                cx.new(|cx| FocusShell::new(shell_model, rail, focus, window, cx))
             },
         )
         .unwrap()
@@ -152,6 +159,7 @@ pub(super) fn open_shell(
         handle,
         shell,
         rail,
+        model,
         mock,
         timer,
         clip,
@@ -257,7 +265,7 @@ impl Rig {
     }
 
     pub(super) fn view(&self, cx: &mut TestAppContext) -> View {
-        cx.read(|cx| self.shell.read(cx).view())
+        cx.read(|cx| self.shell.read(cx).view(cx))
     }
 
     pub(super) fn row_ids(&self, cx: &mut TestAppContext, key: &str) -> Vec<i64> {
@@ -638,10 +646,10 @@ fn no_pane_takes_the_keyboard_in_board_view(cx: &mut TestAppContext) {
     );
     // A focus-target change while in board view (the daemon drops) opens nothing.
     let mut daemon = cx
-        .read(|cx| r.rail.read(cx).store().snap.daemon.clone())
+        .read(|cx| r.model.read(cx).store().snap.daemon.clone())
         .unwrap();
     daemon.state = DaemonState::Disconnected;
-    r.rail
+    r.model
         .update(cx, |rail, cx| rail.apply(vec![Update::Daemon(daemon)], cx));
     cx.run_until_parked();
     assert!(cx.read(|cx| r.shell.read(cx).visible_pane().is_none()));
